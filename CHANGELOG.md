@@ -3,6 +3,47 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.8.0
+
+**TL;DR:** Fixed missing Twitch badges, clip previews, viewer seeds, and offline
+last-seen durations after Twitch broke anonymous GraphQL; switched YouTube chat
+from filtered Top chat to unfiltered Live chat; and shipped a broad stability,
+performance, reconnect, and security pass across Twitch, Kick, YouTube, and the
+UI.
+
+### Improvements
+
+- **YouTube unfiltered Live chat:** YouTube chat now automatically switches from
+  filtered "Top chat" to unfiltered "Live chat" on join, so fewer messages get
+  silently hidden by YouTube.
+- **Quieter Kick reconnects:** Routine Kick connection drops now reconnect
+  quietly in the background without spamming reconnect notices in chat.
+- **Faster, smoother rendering:** Improved render and emote/image caching,
+  bounded memory usage on animated emotes and caches, and fixed chat bridge
+  stalls during heavy bursts.
+
+### Fixes
+
+- **Twitch badges restored:** Switched Twitch global and channel badges off
+  Twitch's broken anonymous GraphQL endpoint to IVR, restoring Mod, VIP,
+  Subscriber (including channel tiers), Bits, and shared-chat badges.
+- **Twitch clip previews, viewer counts, and offline tooltips restored:**
+  Replaced the remaining broken anonymous Twitch GraphQL lookups with IVR and
+  Helix — restoring Twitch clip hover/inline previews, initial live viewer-count
+  seeds, and accurate offline "last seen X ago" durations when logged in.
+- **Twitch multi-tab & real-time reliability:** Fixed EventSub sharing across
+  multiple tabs and channels, Hermes viewer/pin reconnects, IRC reconnects, and
+  Helix error handling.
+- **YouTube scheduled streams & resilience:** Scheduled/upcoming YouTube links
+  now stay waiting and connect automatically when the stream goes live, with
+  better live-chat resolution and duplicate-message filtering.
+- **UI, text selection & layout saving:** Fixed text-selection crashes and
+  glitches, mention matching edge cases, and ensured tab/window layout changes
+  are flushed immediately when closing the app.
+- **Security & auth hardening:** Hardened local OAuth login callbacks and
+  credential storage, prevented command/placeholder injection in custom mod
+  templates, and tightened updater checks.
+
 ## v0.7.7
 
 ### Fixes
