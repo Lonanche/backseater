@@ -200,6 +200,11 @@ async fn poll_live_chat(
     // Skip the first page's backlog so we don't dump a wall of old messages on
     // join. History interleaving is handled elsewhere.
     let mut skip_backlog = true;
+    // `next`'s initial continuation defaults to "Top chat" (filtered), and its
+    // own `subMenuItems` only carry stub tokens without the chat id (400 on
+    // `get_live_chat`). Once the first `get_live_chat` response lands with real
+    // view-selector tokens, we switch to unfiltered "Live chat" once.
+    let mut checked_chat_view = false;
     let mut viewers: Option<u64> = None;
     let mut next_viewer_check = tokio::time::Instant::now();
 
@@ -231,6 +236,23 @@ async fn poll_live_chat(
         if live_chat.is_null() {
             // Continuation expired or the broadcast went offline.
             return Ok(Outcome::StreamEnded);
+        }
+
+        // `next`'s initial continuation starts in "Top chat" (filtered). On the
+        // first `get_live_chat` response, inspect the view-selector header once
+        // and reload into unfiltered "Live chat" before delivering messages
+        // (keeping `skip_backlog = true` so the reloaded page's backlog is
+        // skipped too).
+        if !checked_chat_view {
+            checked_chat_view = true;
+            if let Some(LiveChatView::SwitchTo(live_token)) = live_chat_view(live_chat) {
+                tracing::debug!("youtube {source}: switching from Top chat to Live chat");
+                continuation = live_token;
+                if tx.is_closed() {
+                    return Ok(Outcome::Stopped);
+                }
+                continue;
+            }
         }
 
         if !skip_backlog {
@@ -314,11 +336,82 @@ fn moderation_event(action: &Value) -> Option<ChatEvent> {
 
 /// The initial continuation token from the `liveChatRenderer` (its first
 /// `continuations[]` entry, whatever data variant it uses).
+///
+/// Do NOT take tokens from `next`'s `header…subMenuItems`: YouTube emits short
+/// stub tokens there without the chat id that return HTTP 400 on `get_live_chat`
+/// (verified live). Switching to unfiltered "Live chat" happens from the first
+/// `get_live_chat` response's header instead ([`live_chat_view`]).
 fn initial_continuation(renderer: &Value) -> Option<String> {
     renderer["continuations"]
         .as_array()?
         .iter()
         .find_map(continuation_token)
+}
+
+/// Whether a `liveChatContinuation` header's view selector is already on
+/// unfiltered "Live chat" or needs a reload token to switch to it.
+#[derive(Debug, PartialEq, Eq)]
+enum LiveChatView {
+    /// Already on the "Live chat" view.
+    AlreadySelected,
+    /// Currently on another view (typically "Top chat"); reload with this token.
+    SwitchTo(String),
+}
+
+/// Reads `header.liveChatHeaderRenderer.viewSelector.sortFilterSubMenuRenderer.subMenuItems`
+/// on a `liveChatContinuation` response to determine whether we're on unfiltered
+/// "Live chat" or need to reload with its continuation token.
+fn live_chat_view(container: &Value) -> Option<LiveChatView> {
+    let items = container["header"]["liveChatHeaderRenderer"]["viewSelector"]
+        ["sortFilterSubMenuRenderer"]["subMenuItems"]
+        .as_array()?;
+
+    // Primary match: title is "Live chat" (our InnerTube client requests `hl: "en"`).
+    let item = items
+        .iter()
+        .find(|item| submenu_title(item).eq_ignore_ascii_case("live chat"))
+        // Fallback if YouTube ever serves localized titles: in the standard
+        // 2-entry [Top chat (selected), Live chat] menu, pick the unselected 2nd entry.
+        .or_else(|| {
+            if items.len() == 2
+                && items[0]["selected"].as_bool() == Some(true)
+                && items[1]["selected"].as_bool() != Some(true)
+            {
+                Some(&items[1])
+            } else {
+                None
+            }
+        })?;
+
+    if item["selected"].as_bool() == Some(true) {
+        return Some(LiveChatView::AlreadySelected);
+    }
+    submenu_continuation(item).map(LiveChatView::SwitchTo)
+}
+
+/// The label of a `sortFilterSubMenuRenderer` item (plain string or text runs).
+fn submenu_title(item: &Value) -> String {
+    if let Some(s) = item["title"].as_str() {
+        return s.trim().to_string();
+    }
+    parse_runs_text(&item["title"])
+}
+
+/// Extracts the reload continuation token from a `subMenuItems` entry, handling
+/// both the `continuation.reloadContinuationData` shape and the newer
+/// `endpoint`/`serviceEndpoint.continuationCommand` shape.
+fn submenu_continuation(item: &Value) -> Option<String> {
+    if let Some(token) = continuation_token(&item["continuation"]) {
+        return Some(token);
+    }
+    for key in ["endpoint", "serviceEndpoint"] {
+        if let Some(token) = item[key]["continuationCommand"]["token"].as_str() {
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The next continuation token + poll delay from a `liveChatContinuation`, reading
@@ -523,5 +616,178 @@ mod tests {
         )
         .unwrap();
         assert_eq!(viewership_count(&no_digits), None);
+    }
+
+    #[test]
+    fn initial_continuation_uses_renderer_continuations_not_next_submenu_stubs() {
+        // `next`'s subMenuItems carry short stub tokens without the chat id
+        // (400 on get_live_chat); initial_continuation must use continuations[0].
+        let renderer = json!({
+            "continuations": [
+                { "reloadContinuationData": { "continuation": "FULL_INITIAL_TOKEN" } }
+            ],
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                {
+                                    "title": "Top chat",
+                                    "selected": true,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "STUB_TOP" }
+                                    }
+                                },
+                                {
+                                    "title": "Live chat",
+                                    "selected": false,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "STUB_LIVE" }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            initial_continuation(&renderer).as_deref(),
+            Some("FULL_INITIAL_TOKEN")
+        );
+    }
+
+    #[test]
+    fn live_chat_view_extracts_reload_token_from_get_live_chat_header() {
+        let live_chat = json!({
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                {
+                                    "title": "Top chat",
+                                    "selected": true,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "TOP_TOKEN" }
+                                    }
+                                },
+                                {
+                                    "title": "Live chat",
+                                    "selected": false,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "LIVE_TOKEN" }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            live_chat_view(&live_chat),
+            Some(LiveChatView::SwitchTo("LIVE_TOKEN".to_string()))
+        );
+    }
+
+    #[test]
+    fn live_chat_view_handles_already_selected_and_endpoint_command_shape() {
+        let already = json!({
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                { "title": "Top chat", "selected": false },
+                                { "title": "Live chat", "selected": true }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            live_chat_view(&already),
+            Some(LiveChatView::AlreadySelected)
+        );
+
+        let endpoint_shape = json!({
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                {
+                                    "title": "Top chat",
+                                    "selected": true,
+                                    "endpoint": { "continuationCommand": { "token": "TOP_CMD" } }
+                                },
+                                {
+                                    "title": "Live chat",
+                                    "selected": false,
+                                    "endpoint": { "continuationCommand": { "token": "LIVE_CMD" } }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            live_chat_view(&endpoint_shape),
+            Some(LiveChatView::SwitchTo("LIVE_CMD".to_string()))
+        );
+    }
+
+    #[test]
+    fn live_chat_view_falls_back_to_second_item_when_localized_and_skips_ambiguous_menus() {
+        let localized = json!({
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                {
+                                    "title": "上位のチャット",
+                                    "selected": true,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "TOP_JP" }
+                                    }
+                                },
+                                {
+                                    "title": "チャット",
+                                    "selected": false,
+                                    "continuation": {
+                                        "reloadContinuationData": { "continuation": "LIVE_JP" }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            live_chat_view(&localized),
+            Some(LiveChatView::SwitchTo("LIVE_JP".to_string()))
+        );
+
+        let three_unknown = json!({
+            "header": {
+                "liveChatHeaderRenderer": {
+                    "viewSelector": {
+                        "sortFilterSubMenuRenderer": {
+                            "subMenuItems": [
+                                { "title": "Mode A", "selected": true },
+                                { "title": "Mode B", "selected": false },
+                                { "title": "Mode C", "selected": false }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(live_chat_view(&three_unknown), None);
     }
 }

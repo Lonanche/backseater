@@ -1248,8 +1248,13 @@ re-discovered:
     `GET /embed/live_stream?channel=<UC…>` (regex the canonical `watch?v=`). `None` when offline → the
     connector waits + retries (offline is normal, no error row).
   - **`youtubei/v1/next`** `{videoId}` → initial live-chat continuation at
-    `contents…conversationBar.liveChatRenderer.continuations[]`, plus live title / owner `UC…` id / start.
-  - **`youtubei/v1/live_chat/get_live_chat`** `{continuation}`, long-polled: walk
+    `contents…conversationBar.liveChatRenderer.continuations[]` (defaults to `"Top chat"`; ⚠️ do
+    **not** use `next`'s `header…subMenuItems` tokens — they are short stubs without the chat id
+    that return HTTP 400 on `get_live_chat`, verified live), plus live title / owner `UC…` id / start.
+  - **`youtubei/v1/live_chat/get_live_chat`** `{continuation}`, long-polled: the first response's
+    `liveChatContinuation.header.liveChatHeaderRenderer.viewSelector.sortFilterSubMenuRenderer.subMenuItems`
+    carries the real reload token for unfiltered `"Live chat"` — `poll_live_chat` reloads into it
+    once before delivering messages (keeping backlog skipped), then walks
     `continuationContents.liveChatContinuation.actions[].addChatItemAction.item`; each item is a
     single-keyed `{<rendererName>: {…}}`. Next token + delay from
     `continuations[].timedContinuationData`/`invalidationContinuationData` (`continuation` + `timeoutMs`,
