@@ -1,6 +1,6 @@
 //! Twitch clip link-preview provider: resolves a clip link to its title /
-//! curator / view count / thumbnail via an anonymous `gql.twitch.tv` query (the
-//! same public web Client-Id path the badge fetch uses — no auth, no Helix).
+//! curator / view count / thumbnail via IVR's public clip endpoint
+//! (`api.ivr.fi/v2/twitch/clip/{slug}` — no auth, no Helix).
 //!
 //! Registered alongside the YouTube provider in the app's preview list; adding it
 //! needs no other change (the [`LinkPreviewProvider`] seam).
@@ -9,7 +9,9 @@ use async_trait::async_trait;
 use bks_preview::{LinkPreview, LinkPreviewProvider, PreviewKind, PreviewTarget};
 use serde::Deserialize;
 
-use crate::http::{client, GQL_URL, WEB_CLIENT_ID};
+use crate::http::client;
+
+const IVR_CLIP_URL: &str = "https://api.ivr.fi/v2/twitch/clip";
 
 /// The Twitch clip preview provider.
 #[derive(Default)]
@@ -35,60 +37,54 @@ impl LinkPreviewProvider for TwitchClipPreviewProvider {
     }
 
     async fn fetch(&self, target: &PreviewTarget) -> anyhow::Result<LinkPreview> {
-        // A raw GraphQL query (not a persisted-query hash, which drifts) for the
-        // public clip fields. `gql.twitch.tv` accepts these with the web Client-Id.
-        let query = r#"query($slug:ID!){clip(slug:$slug){
-            title viewCount
-            curator{displayName}
-            broadcaster{displayName}
-            thumbnailURL(width:480,height:272)
-        }}"#;
-        let body = serde_json::json!({
-            "query": query,
-            "variables": { "slug": target.id },
-        });
-
-        let resp: GqlResponse = client()
-            .post(GQL_URL)
-            .header("Client-Id", WEB_CLIENT_ID)
-            .json(&body)
+        let url = format!(
+            "{IVR_CLIP_URL}/{}",
+            bks_core::encode_url_component(&target.id)
+        );
+        let resp: IvrClipResponse = client()
+            .get(url)
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
 
-        let clip = resp
-            .data
-            .clip
-            .ok_or_else(|| anyhow::anyhow!("clip not found"))?;
-        let title = clip.title.unwrap_or_default();
-        if title.is_empty() {
-            anyhow::bail!("clip has no title");
-        }
-        // The clip's broadcaster is the channel; the curator is who clipped it.
-        let author = clip
-            .broadcaster
-            .and_then(|b| b.display_name)
-            .unwrap_or_default();
-        let stats = clip
-            .view_count
-            .map(|n| format!("{} views", bks_core::format_count_compact(n)));
-        let byline = clip
-            .curator
-            .and_then(|c| c.display_name)
-            .filter(|s| !s.is_empty())
-            .map(|name| format!("Clipped by {name}"));
-
-        Ok(LinkPreview {
-            kind: PreviewKind::Clip,
-            title,
-            author,
-            thumbnail_url: clip.thumbnail_url.filter(|s| !s.is_empty()),
-            stats,
-            byline,
-        })
+        preview_from_response(resp)
     }
+}
+
+fn preview_from_response(resp: IvrClipResponse) -> anyhow::Result<LinkPreview> {
+    let clip = resp.clip.ok_or_else(|| anyhow::anyhow!("clip not found"))?;
+    let title = clip.title.unwrap_or_default();
+    if title.is_empty() {
+        anyhow::bail!("clip has no title");
+    }
+    // The clip's broadcaster is the channel; the curator is who clipped it.
+    let author = clip
+        .broadcaster
+        .and_then(|b| b.display_name)
+        .unwrap_or_default();
+    let stats = clip
+        .view_count
+        .map(|n| format!("{} views", bks_core::format_count_compact(n)));
+    let byline = clip
+        .curator
+        .and_then(|c| c.display_name)
+        .filter(|s| !s.is_empty())
+        .map(|name| format!("Clipped by {name}"));
+    let thumbnail_url = [clip.medium, clip.small, clip.tiny]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty());
+
+    Ok(LinkPreview {
+        kind: PreviewKind::Clip,
+        title,
+        author,
+        thumbnail_url,
+        stats,
+        byline,
+    })
 }
 
 /// Extracts a clip slug from the Twitch clip URL forms, or `None` if not a clip
@@ -112,30 +108,33 @@ fn clip_slug(url: &str) -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct GqlResponse {
-    data: GqlData,
+struct IvrClipResponse {
+    #[serde(default)]
+    clip: Option<IvrClip>,
 }
 
 #[derive(Deserialize)]
-struct GqlData {
-    clip: Option<GqlClip>,
-}
-
-#[derive(Deserialize)]
-struct GqlClip {
+struct IvrClip {
+    #[serde(default)]
     title: Option<String>,
-    #[serde(rename = "viewCount")]
+    #[serde(default, rename = "viewCount")]
     view_count: Option<u64>,
-    broadcaster: Option<GqlChannel>,
+    #[serde(default)]
+    broadcaster: Option<IvrClipChannel>,
     /// Who made the clip (shown as "Clipped by X").
-    curator: Option<GqlChannel>,
-    #[serde(rename = "thumbnailURL")]
-    thumbnail_url: Option<String>,
+    #[serde(default)]
+    curator: Option<IvrClipChannel>,
+    #[serde(default)]
+    medium: Option<String>,
+    #[serde(default)]
+    small: Option<String>,
+    #[serde(default)]
+    tiny: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct GqlChannel {
-    #[serde(rename = "displayName")]
+struct IvrClipChannel {
+    #[serde(default, rename = "displayName")]
     display_name: Option<String>,
 }
 
@@ -205,24 +204,34 @@ mod tests {
 
     #[test]
     fn parses_clip_response() {
-        let json = r#"{"data":{"clip":{
+        let json = r#"{"clip":{
             "title":"insane play",
             "viewCount":34000,
-            "broadcaster":{"displayName":"SomeStreamer"},
-            "curator":{"displayName":"Clipper"},
-            "thumbnailURL":"https://clips-media.twitch.tv/x-preview-480x272.jpg"
-        }}}"#;
-        let resp: GqlResponse = serde_json::from_str(json).unwrap();
-        let clip = resp.data.clip.unwrap();
-        assert_eq!(clip.title.as_deref(), Some("insane play"));
-        assert_eq!(clip.view_count, Some(34000));
+            "broadcaster":{"id":"1","displayName":"SomeStreamer"},
+            "curator":{"id":"2","displayName":"Clipper"},
+            "medium":"https://clips-media.twitch.tv/x-preview-480x272.jpg"
+        }}"#;
+        let preview = preview_from_response(serde_json::from_str(json).unwrap()).unwrap();
+        assert_eq!(preview.title, "insane play");
+        assert_eq!(preview.author, "SomeStreamer");
+        assert_eq!(preview.stats.as_deref(), Some("34K views"));
+        assert_eq!(preview.byline.as_deref(), Some("Clipped by Clipper"));
         assert_eq!(
-            clip.broadcaster.and_then(|b| b.display_name).as_deref(),
-            Some("SomeStreamer")
+            preview.thumbnail_url.as_deref(),
+            Some("https://clips-media.twitch.tv/x-preview-480x272.jpg")
         );
+    }
+
+    #[test]
+    fn falls_back_to_smaller_thumbnail_and_handles_missing_clip() {
+        let json = r#"{"clip":{"title":"short","medium":"","small":"https://img/small.jpg"}}"#;
+        let preview = preview_from_response(serde_json::from_str(json).unwrap()).unwrap();
         assert_eq!(
-            clip.curator.and_then(|c| c.display_name).as_deref(),
-            Some("Clipper")
+            preview.thumbnail_url.as_deref(),
+            Some("https://img/small.jpg")
         );
+        assert!(preview.byline.is_none());
+
+        assert!(preview_from_response(serde_json::from_str(r#"{"clip":null}"#).unwrap()).is_err());
     }
 }

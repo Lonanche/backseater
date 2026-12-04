@@ -56,6 +56,8 @@ struct Cumulative {
 /// it's broadcasting and (when live) the stream title + start time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveStatus {
+    /// Numeric Twitch broadcaster id, when IVR returned the user record.
+    pub user_id: Option<String>,
     pub live: bool,
     pub title: String,
     /// The game/category being streamed, empty when offline or unknown.
@@ -63,6 +65,8 @@ pub struct LiveStatus {
     /// When the stream started (for an uptime readout), parsed from IVR's
     /// `createdAt`. `None` when offline or the timestamp was missing/unparseable.
     pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Concurrent viewer count reported on IVR's `stream` object while live.
+    pub viewers_count: Option<u64>,
     /// When the most recent past broadcast started (IVR's `lastBroadcast`), for
     /// the offline "last live X ago" tooltip line. Only set when offline — while
     /// live, `lastBroadcast` describes the *current* stream. IVR reports no
@@ -77,6 +81,8 @@ pub struct LiveStatus {
 /// the newest broadcast (the current one while live, the previous one after).
 #[derive(Deserialize)]
 struct UserResponse {
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     stream: Option<StreamInfo>,
     #[serde(default, rename = "lastBroadcast")]
@@ -101,6 +107,8 @@ struct StreamInfo {
     game: Option<Game>,
     #[serde(default, rename = "createdAt")]
     created_at: Option<String>,
+    #[serde(default, rename = "viewersCount")]
+    viewers_count: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -136,12 +144,15 @@ fn status_from_users(resp: Vec<UserResponse>) -> LiveStatus {
     let Some(user) = resp.into_iter().next() else {
         return LiveStatus::default();
     };
+    let user_id = user.id.filter(|id| !id.is_empty());
     match user.stream {
         Some(s) => LiveStatus {
+            user_id,
             live: true,
             title: s.title,
             game: s.game.map(|g| g.display_name).unwrap_or_default(),
             started_at: s.created_at.as_deref().and_then(bks_core::parse_rfc3339),
+            viewers_count: s.viewers_count,
             ..LiveStatus::default()
         },
         None => {
@@ -155,6 +166,7 @@ fn status_from_users(resp: Vec<UserResponse>) -> LiveStatus {
                 })
                 .unwrap_or_default();
             LiveStatus {
+                user_id,
                 last_started_at,
                 last_title,
                 ..LiveStatus::default()
@@ -199,11 +211,13 @@ mod tests {
     #[test]
     fn live_stream_reads_nested_game_object() {
         // Real IVR shape: `game` is an object (`{"displayName": ...}`), not a string.
-        let json = r#"[{"stream":{"title":"SOLOQ A LIL :)","createdAt":"2026-06-28T08:26:22Z","game":{"displayName":"League of Legends"}}}]"#;
+        let json = r#"[{"id":"12345","stream":{"title":"SOLOQ A LIL :)","createdAt":"2026-06-28T08:26:22Z","viewersCount":8340,"game":{"displayName":"League of Legends"}}}]"#;
         let s = parse(json);
+        assert_eq!(s.user_id.as_deref(), Some("12345"));
         assert!(s.live);
         assert_eq!(s.title, "SOLOQ A LIL :)");
         assert_eq!(s.game, "League of Legends");
+        assert_eq!(s.viewers_count, Some(8340));
         assert!(s.started_at.is_some());
     }
 

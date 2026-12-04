@@ -1,20 +1,21 @@
 //! Twitch chat badge images, fetched without authentication.
 //!
-//! Anonymous web viewers see badges, so the data is public: the website's own
-//! GraphQL endpoint (`gql.twitch.tv`, public web client-id) returns every badge
-//! for a channel — global (staff/turbo/...) and channel-specific (subscriber
-//! tiers, VIP, moderator, ...) — each with its image URLs. The IRC `badges` tag
-//! identifies a user's badges as `set-id/version` (e.g. `subscriber/6`), which
-//! we key this map on.
+//! Global and channel-specific badges are fetched from IVR's public badge
+//! endpoints (`api.ivr.fi/v2/twitch/badges/global` and `…/channel?login=…`),
+//! which mirror Twitch's Helix badge schema without requiring OAuth. (Twitch's
+//! anonymous `gql.twitch.tv` `ChatList_Badges` endpoint began returning empty
+//! `data: {}` payloads without browser Client-Integrity tokens.) The IRC
+//! `badges` tag identifies a user's badges as `set-id/version` (e.g.
+//! `subscriber/6`), which we key this map on.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use anyhow::Context;
 use serde::Deserialize;
 
-use crate::http::{GQL_URL, WEB_CLIENT_ID};
-
-/// Persisted-query hash for `ChatList_Badges` (returns global + channel badges).
-const BADGES_QUERY_HASH: &str = "86f43113c04606e6476e39dcd432dee47c994d77a83e54b732e11d4935f0cd08";
+const IVR_GLOBAL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/global";
+const IVR_CHANNEL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/channel";
 
 /// One resolved badge: its image URL and human-readable title (e.g. "Subscriber",
 /// "Moderator", "VIP"), the latter shown as the hover tooltip.
@@ -91,101 +92,131 @@ impl BadgeMap {
             .map(|(_, info)| info)
     }
 
-    /// Inserts each badge keyed on `set/version`, picking the image size for the
-    /// display DPI (1x at 100% scaling, 2x above — matches the emote
+    /// Inserts each badge set keyed on `set_id/version`, picking the image size
+    /// for the display DPI (1x at 100% scaling, 2x above — matches the emote
     /// sizing), falling back to the other size, and skipping any without an image.
     /// Later calls overwrite earlier keys, so extending with channel badges after
     /// globals lets the channel set win.
-    fn extend(&mut self, badges: Vec<GqlBadge>) {
+    fn extend_sets(&mut self, sets: &[IvrBadgeSet]) {
         let prefer_2x = bks_core::preferred_scale() >= 2;
-        for badge in badges {
-            let (first, second) = if prefer_2x {
-                (badge.image_2x, badge.image_1x)
-            } else {
-                (badge.image_1x, badge.image_2x)
-            };
-            if let Some(url) = first.or(second) {
-                let title = badge.title.unwrap_or_default();
-                self.0.insert(
-                    format!("{}/{}", badge.set_id, badge.version),
-                    BadgeInfo { url, title },
-                );
+        for set in sets {
+            for version in &set.versions {
+                let (first, second) = if prefer_2x {
+                    (&version.image_url_2x, &version.image_url_1x)
+                } else {
+                    (&version.image_url_1x, &version.image_url_2x)
+                };
+                if let Some(url) = first.as_deref().or(second.as_deref()) {
+                    if !url.is_empty() {
+                        let title = version.title.clone().unwrap_or_default();
+                        self.0.insert(
+                            format!("{}/{}", set.set_id, version.id),
+                            BadgeInfo {
+                                url: url.to_string(),
+                                title,
+                            },
+                        );
+                    }
+                }
             }
         }
     }
 }
 
-#[derive(Deserialize)]
-struct GqlResponse {
-    data: GqlData,
-}
-
-#[derive(Deserialize)]
-struct GqlData {
-    /// Global badges (staff/turbo/generic subscriber 0–6/...).
-    #[serde(default)]
-    badges: Vec<GqlBadge>,
-    /// The channel, carrying its custom badges (subscriber tiers, VIP, ...).
-    #[serde(default)]
-    user: Option<GqlUser>,
-}
-
-#[derive(Deserialize)]
-struct GqlUser {
-    /// Channel-specific badges — these override globals of the same set/version.
-    #[serde(rename = "broadcastBadges", default)]
-    broadcast_badges: Vec<GqlBadge>,
-}
-
-#[derive(Deserialize)]
-struct GqlBadge {
-    #[serde(rename = "setID")]
+#[derive(Clone, Deserialize)]
+struct IvrBadgeSet {
     set_id: String,
-    version: String,
-    /// Human-readable name ("Subscriber", "Moderator", "VIP", ...) for the tooltip.
+    #[serde(default)]
+    versions: Vec<IvrBadgeVersion>,
+}
+
+#[derive(Clone, Deserialize)]
+struct IvrBadgeVersion {
+    id: String,
     #[serde(default)]
     title: Option<String>,
-    /// 2x image, used at >100% DPI (see [`BadgeMap::extend`]).
-    #[serde(rename = "image2x")]
-    image_2x: Option<String>,
-    #[serde(rename = "image1x")]
-    image_1x: Option<String>,
+    #[serde(default)]
+    image_url_1x: Option<String>,
+    #[serde(default)]
+    image_url_2x: Option<String>,
+}
+
+/// Returns the process-wide cached global Twitch badge sets, fetching once from
+/// IVR on first use (and retrying if a prior startup attempt failed/was empty).
+async fn global_badge_sets() -> anyhow::Result<Arc<Vec<IvrBadgeSet>>> {
+    static CACHE: tokio::sync::Mutex<Option<Arc<Vec<IvrBadgeSet>>>> =
+        tokio::sync::Mutex::const_new(None);
+    let mut slot = CACHE.lock().await;
+    if let Some(sets) = slot.as_ref() {
+        return Ok(sets.clone());
+    }
+    let sets: Vec<IvrBadgeSet> = crate::http::client()
+        .get(IVR_GLOBAL_BADGES_URL)
+        .send()
+        .await
+        .context("fetching global Twitch badges")?
+        .error_for_status()
+        .context("global Twitch badges HTTP error")?
+        .json()
+        .await
+        .context("parsing global Twitch badges")?;
+    anyhow::ensure!(!sets.is_empty(), "IVR returned no global Twitch badges");
+    let sets = Arc::new(sets);
+    *slot = Some(sets.clone());
+    Ok(sets)
+}
+
+async fn channel_badge_sets(channel_login: &str) -> anyhow::Result<Vec<IvrBadgeSet>> {
+    let login = bks_core::channel_login(channel_login);
+    if login.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = format!(
+        "{IVR_CHANNEL_BADGES_URL}?login={}",
+        bks_core::encode_url_component(&login)
+    );
+    let resp = crate::http::client()
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("fetching Twitch channel badges for {login}"))?;
+    // 400/404 means the channel doesn't exist or has no channel badges; don't
+    // discard global badges over it.
+    if matches!(
+        resp.status(),
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::NOT_FOUND
+    ) {
+        return Ok(Vec::new());
+    }
+    resp.error_for_status()
+        .with_context(|| format!("Twitch channel badges HTTP error for {login}"))?
+        .json()
+        .await
+        .with_context(|| format!("parsing Twitch channel badges for {login}"))
 }
 
 /// Fetches the global + channel badge map for `channel_login` (no auth).
 ///
-/// The response splits badges in two: `data.badges` (global: staff, turbo, the
-/// generic subscriber 0–6, ...) and `data.user.broadcastBadges` (the channel's
-/// own subscriber tiers, VIP, etc.). We merge both, letting the channel set
-/// override globals of the same `set/version`.
+/// Globals are cached app-wide; channel badges (`subscriber` tiers, `bits`, …)
+/// are fetched per channel and merged on top so channel overrides win on
+/// collision.
 pub async fn fetch_badges(channel_login: &str) -> anyhow::Result<BadgeMap> {
-    let body = serde_json::json!([{
-        "operationName": "ChatList_Badges",
-        "variables": { "channelLogin": channel_login },
-        "extensions": {
-            "persistedQuery": { "version": 1, "sha256Hash": BADGES_QUERY_HASH }
-        }
-    }]);
-
-    // The endpoint returns a JSON array (batched query); take the first response.
-    let responses: Vec<GqlResponse> = crate::http::client()
-        .post(GQL_URL)
-        .header("Client-Id", WEB_CLIENT_ID)
-        .json(&body)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
+    let (globals, channel) = tokio::join!(global_badge_sets(), channel_badge_sets(channel_login));
+    let globals = globals?;
     let mut map = BadgeMap::default();
-    for resp in responses {
-        // Globals first, then channel badges so the channel's win on collision.
-        map.extend(resp.data.badges);
-        if let Some(user) = resp.data.user {
-            map.extend(user.broadcast_badges);
+    map.extend_sets(&globals);
+    match channel {
+        Ok(sets) => map.extend_sets(&sets),
+        Err(err) => {
+            tracing::warn!(
+                "failed to load channel-specific Twitch badges for {channel_login} (using globals): {err:#}"
+            );
         }
     }
+    anyhow::ensure!(
+        !map.is_empty(),
+        "no Twitch badges resolved for {channel_login}"
+    );
     Ok(map)
 }
 
@@ -193,32 +224,31 @@ pub async fn fetch_badges(channel_login: &str) -> anyhow::Result<BadgeMap> {
 mod tests {
     use super::*;
 
-    fn parse(json: &str) -> BadgeMap {
-        let responses: Vec<GqlResponse> = serde_json::from_str(json).unwrap();
+    fn parse(global_json: &str, channel_json: Option<&str>) -> BadgeMap {
+        let globals: Vec<IvrBadgeSet> = serde_json::from_str(global_json).unwrap();
         let mut map = BadgeMap::default();
-        for resp in responses {
-            map.extend(resp.data.badges);
-            if let Some(user) = resp.data.user {
-                map.extend(user.broadcast_badges);
-            }
+        map.extend_sets(&globals);
+        if let Some(ch) = channel_json {
+            let channel: Vec<IvrBadgeSet> = serde_json::from_str(ch).unwrap();
+            map.extend_sets(&channel);
         }
         map
     }
 
     #[test]
     fn picks_size_by_dpi_and_falls_back() {
-        let json = r#"[{"data":{"badges":[
-            {"setID":"subscriber","version":"6","image1x":"a1","image2x":"a2"},
-            {"setID":"vip","version":"1","image1x":"v1","image2x":null}
-        ]}}]"#;
+        let json = r#"[
+            {"set_id":"subscriber","versions":[{"id":"6","image_url_1x":"a1","image_url_2x":"a2"}]},
+            {"set_id":"vip","versions":[{"id":"1","image_url_1x":"v1","image_url_2x":null}]}
+        ]"#;
         // 100% DPI → prefer 1x.
         bks_core::set_preferred_scale(1);
-        let map = parse(json);
+        let map = parse(json, None);
         assert_eq!(map.url("subscriber/6"), Some("a1"));
         assert_eq!(map.url("vip/1"), Some("v1"));
         // HiDPI → prefer 2x, falling back to 1x when 2x is absent.
         bks_core::set_preferred_scale(2);
-        let map = parse(json);
+        let map = parse(json, None);
         assert_eq!(map.url("subscriber/6"), Some("a2"));
         assert_eq!(map.url("vip/1"), Some("v1")); // no 2x → 1x
         bks_core::set_preferred_scale(1); // restore default
@@ -227,16 +257,16 @@ mod tests {
 
     #[test]
     fn channel_broadcast_badges_are_included_and_override_globals() {
-        // Mirrors the real response: generic subscriber/6 in global `badges`,
-        // the channel's own subscriber/6 + high tiers in `user.broadcastBadges`.
+        // Mirrors the real response: generic subscriber/6 in globals,
+        // the channel's own subscriber/6 + high tiers in channel badges.
         let map = parse(
-            r#"[{"data":{
-                "badges":[{"setID":"subscriber","version":"6","image2x":"global6"}],
-                "user":{"broadcastBadges":[
-                    {"setID":"subscriber","version":"6","image2x":"chan6"},
-                    {"setID":"subscriber","version":"3120","image2x":"chan3120"}
-                ]}
-            }}]"#,
+            r#"[{"set_id":"subscriber","versions":[{"id":"6","image_url_2x":"global6"}]}]"#,
+            Some(
+                r#"[{"set_id":"subscriber","versions":[
+                    {"id":"6","image_url_2x":"chan6"},
+                    {"id":"3120","image_url_2x":"chan3120"}
+                ]}]"#,
+            ),
         );
         // High channel tier resolves (the original bug).
         assert_eq!(map.url("subscriber/3120"), Some("chan3120"));
@@ -248,11 +278,12 @@ mod tests {
     fn subscriber_falls_back_to_nearest_lower_tier() {
         // Channel defines tier images at 0, 12, 72; IRC sends exact month counts.
         let map = parse(
-            r#"[{"data":{"badges":[
-                {"setID":"subscriber","version":"0","image2x":"t0"},
-                {"setID":"subscriber","version":"12","image2x":"t12"},
-                {"setID":"subscriber","version":"72","image2x":"t72"}
-            ]}}]"#,
+            r#"[{"set_id":"subscriber","versions":[
+                {"id":"0","image_url_2x":"t0"},
+                {"id":"12","image_url_2x":"t12"},
+                {"id":"72","image_url_2x":"t72"}
+            ]}]"#,
+            None,
         );
         assert_eq!(map.url("subscriber/72"), Some("t72")); // exact
         assert_eq!(map.url("subscriber/117"), Some("t72")); // → highest ≤ 117
@@ -265,11 +296,14 @@ mod tests {
     #[test]
     fn title_is_parsed_and_follows_subscriber_tier_fallback() {
         let map = parse(
-            r#"[{"data":{"badges":[
-                {"setID":"moderator","version":"1","title":"Moderator","image2x":"m"},
-                {"setID":"subscriber","version":"0","title":"Subscriber","image2x":"s0"},
-                {"setID":"subscriber","version":"12","title":"1-Year Subscriber","image2x":"s12"}
-            ]}}]"#,
+            r#"[
+                {"set_id":"moderator","versions":[{"id":"1","title":"Moderator","image_url_2x":"m"}]},
+                {"set_id":"subscriber","versions":[
+                    {"id":"0","title":"Subscriber","image_url_2x":"s0"},
+                    {"id":"12","title":"1-Year Subscriber","image_url_2x":"s12"}
+                ]}
+            ]"#,
+            None,
         );
         assert_eq!(map.title("moderator/1").as_deref(), Some("Moderator"));
         assert_eq!(

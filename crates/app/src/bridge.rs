@@ -256,7 +256,10 @@ fn start_source(session: Session, key: SourceKey) -> Arc<SharedSource> {
     match key.platform {
         Platform::Twitch => {
             controller.start();
-            spawn_connection(tx, poll_twitch_live(key.channel.clone(), tx.clone()));
+            spawn_connection(
+                tx,
+                poll_twitch_live(key.channel.clone(), tx.clone(), session.clone()),
+            );
         }
         Platform::Kick => {
             controller.start();
@@ -354,9 +357,10 @@ type LiveSnapshot = (
 /// Polls Twitch live status (via IVR, anonymous) and emits a `Live` event on
 /// every transition — including the first observation if the channel is live, so
 /// opening a tab on an already-live stream still shows the notice.
-async fn poll_twitch_live(channel: String, tx: Sink) {
+async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
     let mut previous: Option<LiveSnapshot> = None;
     let mut last_cache: Option<Option<LastStream>> = None;
+    let mut last_cache_authed = false;
     let mut seeded = false;
     let mut live_seen = false;
     while !tx.is_closed() {
@@ -365,41 +369,63 @@ async fn poll_twitch_live(channel: String, tx: Sink) {
             if status.live {
                 // Wait one poll so the Live event precedes its viewer-count seed.
                 if live_seen && !seeded {
-                    match bks_twitch::fetch_viewer_count(&channel).await {
-                        Ok(Some(count)) => {
-                            seeded = true;
-                            let _ = tx
-                                .send(ChatEvent::Viewers {
-                                    platform: bks_core::Platform::Twitch,
-                                    count: Some(count),
-                                })
-                                .await;
+                    let auth = session.twitch_connect_auth().await.1;
+                    let count = if let Some(auth) = auth.as_ref() {
+                        match bks_twitch::fetch_viewer_count(&channel, Some(auth)).await {
+                            Ok(Some(count)) => Some(count),
+                            Ok(None) => status.viewers_count,
+                            Err(err) => {
+                                tracing::debug!(
+                                    "twitch Helix viewer-count seed failed for {channel}: {err:#}"
+                                );
+                                status.viewers_count
+                            }
                         }
-                        Ok(None) => {}
-                        Err(err) => tracing::debug!(
-                            "twitch viewer-count seed failed for {channel}: {err:#}"
-                        ),
+                    } else {
+                        status.viewers_count
+                    };
+                    if let Some(count) = count {
+                        seeded = true;
+                        let _ = tx
+                            .send(ChatEvent::Viewers {
+                                platform: bks_core::Platform::Twitch,
+                                count: Some(count),
+                            })
+                            .await;
                     }
                 }
                 live_seen = true;
                 last_cache = None;
+                last_cache_authed = false;
             } else {
                 seeded = false;
                 live_seen = false;
-                if last_cache.is_none() {
-                    last_cache = Some(
-                        bks_twitch::fetch_last_stream(&channel)
-                            .await
-                            .unwrap_or_default()
-                            .or_else(|| {
-                                status.last_started_at.map(|started_at| LastStream {
-                                    started_at,
-                                    ended_at: None,
-                                    title: status.last_title.clone(),
-                                    game: String::new(),
-                                })
-                            }),
-                    );
+                let auth = session.twitch_connect_auth().await.1;
+                let needs_upgrade = !last_cache_authed && auth.is_some();
+                if last_cache.is_none() || needs_upgrade {
+                    let from_helix = match (auth.as_ref(), status.user_id.as_deref()) {
+                        (Some(auth), Some(user_id)) => {
+                            last_cache_authed = true;
+                            match bks_twitch::fetch_last_stream(user_id, auth).await {
+                                Ok(last) => last,
+                                Err(err) => {
+                                    tracing::debug!(
+                                        "twitch Helix last-stream fetch failed for {channel}: {err:#}"
+                                    );
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    last_cache = Some(from_helix.or_else(|| {
+                        status.last_started_at.map(|started_at| LastStream {
+                            started_at,
+                            ended_at: None,
+                            title: status.last_title.clone(),
+                            game: String::new(),
+                        })
+                    }));
                 }
             }
             Ok((

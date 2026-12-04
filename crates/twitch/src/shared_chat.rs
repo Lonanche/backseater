@@ -4,7 +4,7 @@
 //! channel's avatar before the line (like twitch.tv), and the badges must be
 //! resolved against the source channel's set (its subscriber tiers differ). So
 //! the id is resolved once per channel to name + avatar (IVR, no auth) + badge
-//! set (GQL, no auth) and cached process-wide — a shared session has only a
+//! set (IVR, no auth) and cached process-wide — a shared session has only a
 //! handful of channels. Messages are never held for it: the bridge loads it in
 //! the background and the UI re-renders the relayed rows when it lands.
 

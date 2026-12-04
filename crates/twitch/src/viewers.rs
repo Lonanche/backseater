@@ -1,72 +1,69 @@
-﻿//! Live concurrent viewer count, fetched without authentication.
+//! Live concurrent viewer count, used as the **one-time seed** for the status
+//! bar when a stream is first observed live.
 //!
-//! The **one-time seed** for the status bar: the live count is pushed by Hermes
-//! (`video-playback-by-id`, see [`crate::pubsub`]), but Twitch only sends a
-//! frame every ~30s — so the bar would sit at a bare "LIVE" until the first
-//! push. When the live poll first sees a stream live, it fetches this once. Not
-//! polled beyond that: GQL's `viewersCount` only moves in coarse (~1min+)
-//! buckets, so re-fetching it would flap stale values against the fresh pushes.
-//! (IVR's `viewersCount` is worse still — cached for minutes.) Uses the same
-//! public web client-id as [`crate::badges`] / [`crate::videos`].
+//! Ongoing live counts are pushed by Hermes (`video-playback-by-id`, see
+//! [`crate::pubsub`]), but Twitch only sends a frame every ~30s — so the bar
+//! would sit at a bare "LIVE" until the first push. When authenticated, we ask
+//! Twitch Helix (`GET /helix/streams?user_login=…`) for a fresh count; when
+//! unauthenticated, callers can use the cached `viewersCount` already returned
+//! by IVR's `/v2/twitch/user` endpoint. (Anonymous `gql.twitch.tv` queries now
+//! return empty `data: {}` without browser Client-Integrity tokens.)
 
 use anyhow::Context;
 use serde::Deserialize;
 
-use crate::http::{GQL_URL, WEB_CLIENT_ID};
-
-const VIEWERS_QUERY: &str =
-    "query($login: String!) { user(login: $login) { stream { viewersCount } } }";
+const HELIX_STREAMS_URL: &str = "https://api.twitch.tv/helix/streams";
 
 #[derive(Deserialize)]
-struct GqlResponse {
+struct StreamsResponse {
     #[serde(default)]
-    data: Option<Data>,
-}
-#[derive(Deserialize)]
-struct Data {
-    #[serde(default)]
-    user: Option<User>,
-}
-#[derive(Deserialize)]
-struct User {
-    #[serde(default)]
-    stream: Option<Stream>,
-}
-#[derive(Deserialize)]
-struct Stream {
-    #[serde(default, rename = "viewersCount")]
-    viewers_count: Option<u64>,
+    data: Vec<HelixStream>,
 }
 
-/// Fetches the channel's current concurrent viewer count. `Ok(None)` when
-/// offline (`stream` is null) or the count is missing.
-pub async fn fetch_viewer_count(channel: &str) -> anyhow::Result<Option<u64>> {
+#[derive(Deserialize)]
+struct HelixStream {
+    #[serde(default)]
+    viewer_count: Option<u64>,
+}
+
+/// Fetches the channel's current concurrent viewer count.
+///
+/// Uses Helix when `auth` is provided (authoritative, fresh count), and falls
+/// back to IVR's `/v2/twitch/user` when `auth` is `None`. `Ok(None)` when
+/// offline or the count is missing.
+pub async fn fetch_viewer_count(
+    channel: &str,
+    auth: Option<&crate::EventsubAuth>,
+) -> anyhow::Result<Option<u64>> {
     let login = bks_core::channel_login(channel);
-    let body = serde_json::json!({
-        "query": VIEWERS_QUERY,
-        "variables": { "login": login },
-    });
-    let resp: GqlResponse = crate::http::client()
-        .post(GQL_URL)
-        .header("Client-Id", WEB_CLIENT_ID)
-        .json(&body)
+    if login.is_empty() {
+        return Ok(None);
+    }
+    let Some(auth) = auth else {
+        return Ok(crate::ivr::fetch_live_status(&login).await?.viewers_count);
+    };
+    let resp: StreamsResponse = crate::http::client()
+        .get(HELIX_STREAMS_URL)
+        .query(&[("user_login", login.as_str())])
+        .header("Client-Id", &auth.client_id)
+        .bearer_auth(&auth.token)
         .send()
         .await
-        .context("requesting viewer count")?
+        .context("requesting Helix stream viewer count")?
         .error_for_status()
-        .context("viewer-count request failed")?
+        .context("Helix stream viewer-count request failed")?
         .json()
         .await
-        .context("parsing viewer-count response")?;
+        .context("parsing Helix stream viewer-count response")?;
 
     let count = viewer_count_from(resp);
     tracing::debug!("twitch viewer count for {login}: {count:?}");
     Ok(count)
 }
 
-/// Pure mapping from the GQL shape, so it's unit-testable without the network.
-fn viewer_count_from(resp: GqlResponse) -> Option<u64> {
-    resp.data?.user?.stream?.viewers_count
+/// Pure mapping from the Helix shape, so it's unit-testable without the network.
+fn viewer_count_from(resp: StreamsResponse) -> Option<u64> {
+    resp.data.into_iter().next()?.viewer_count
 }
 
 #[cfg(test)]
@@ -79,15 +76,14 @@ mod tests {
 
     #[test]
     fn live_stream_yields_count() {
-        // Real shape (verified live).
-        let json = r#"{"data":{"user":{"stream":{"viewersCount":8564}}}}"#;
+        let json = r#"{"data":[{"id":"123","viewer_count":8564}]}"#;
         assert_eq!(parse(json), Some(8564));
     }
 
     #[test]
     fn offline_or_missing_yields_none() {
-        assert_eq!(parse(r#"{"data":{"user":{"stream":null}}}"#), None);
-        assert_eq!(parse(r#"{"data":{"user":null}}"#), None);
+        assert_eq!(parse(r#"{"data":[]}"#), None);
+        assert_eq!(parse(r#"{"data":[{}]}"#), None);
         assert_eq!(parse(r#"{}"#), None);
     }
 }
