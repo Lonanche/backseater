@@ -333,9 +333,9 @@ impl RawChatroom {
         bks_platform::ChatModes {
             emote_only: self.emotes_mode,
             subscribers_only: self.subscribers_mode,
-            followers_only: self
-                .followers_mode
-                .then(|| Duration::from_secs(self.following_min_duration.unwrap_or(0) * 60)),
+            followers_only: self.followers_mode.then(|| {
+                Duration::from_secs(self.following_min_duration.unwrap_or(0).saturating_mul(60))
+            }),
             slow: (self.slow_mode && interval > 0).then(|| Duration::from_secs(interval)),
             unique: false,
         }

@@ -467,7 +467,7 @@ impl ChatroomUpdatedEvent {
             followers_only: self
                 .followers_mode
                 .enabled
-                .then(|| Duration::from_secs(self.followers_mode.min_duration * 60)),
+                .then(|| Duration::from_secs(self.followers_mode.min_duration.saturating_mul(60))),
             slow: (self.slow_mode.enabled && self.slow_mode.message_interval > 0)
                 .then(|| Duration::from_secs(self.slow_mode.message_interval)),
             unique: false,
@@ -985,8 +985,12 @@ pub(crate) fn pin_event(
 ) -> ChatEvent {
     let explicit = pin.finish_at.as_deref().and_then(parse_kick_time);
     let ends_at = explicit.or_else(|| {
-        (live && pin.duration > 0)
-            .then(|| chrono::Utc::now() + chrono::Duration::seconds(pin.duration as i64))
+        if !(live && pin.duration > 0) {
+            return None;
+        }
+        let secs = i64::try_from(pin.duration).ok()?;
+        let delta = chrono::TimeDelta::try_seconds(secs)?;
+        chrono::Utc::now().checked_add_signed(delta)
     });
     let message = build_message(channel, sub_badges, pin.message);
     ChatEvent::PinMessage {

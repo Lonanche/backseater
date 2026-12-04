@@ -263,8 +263,9 @@ impl Controller {
         if self.twitch_channel.is_empty() {
             return;
         }
-        let auth = self.session.twitch_auth().await;
-        self.connect_twitch(session::twitch_source(auth)).await;
+        let (auth, eventsub) = self.session.twitch_connect_auth().await;
+        self.connect_twitch(session::twitch_source(auth), eventsub)
+            .await;
     }
 
     /// Source owners reconcile their connection and moderation status once per
@@ -279,7 +280,7 @@ impl Controller {
                 // Initial connect with whatever's logged in right now.
                 if this.owns_sources {
                     this.reconnect_twitch().await;
-                    this.refresh_kick_mod_status().await;
+                    this.refresh_kick_mod_status(false).await;
                 }
                 while rx.changed().await.is_ok() {
                     let now = rx.borrow_and_update().clone();
@@ -296,7 +297,7 @@ impl Controller {
                     // Compare the account, not just the flag, so a re-login as a
                     // different Kick user re-resolves too.
                     if this.owns_sources && now.kick != prev.kick {
-                        this.refresh_kick_mod_status().await;
+                        this.refresh_kick_mod_status(prev.kick.is_some()).await;
                     }
                     prev = now;
                 }
@@ -322,24 +323,39 @@ impl Controller {
     /// Cloudflare hiccup shouldn't strip a real mod's buttons — and mid-session
     /// grants/removals are corrected from our own messages' badges
     /// (`sync_kick_mod_from_message`).
-    async fn refresh_kick_mod_status(&self) {
+    async fn refresh_kick_mod_status(&self, switched_account: bool) {
         if self.kick_channel.is_empty() {
             return;
         }
         let (is_mod, is_broadcaster) = match self.session.login_state().kick {
             None => (false, false),
             Some(_) if self.kick_is_broadcaster() => (true, true),
-            Some(login) => match bks_kick::fetch_user_info(&self.kick_channel, &login).await {
-                Ok(info) => (info.is_moderator, false),
-                Err(err) => {
-                    tracing::warn!(
-                        "kick mod-status lookup for {} in {} failed: {err:#}",
-                        login,
-                        self.kick_channel
-                    );
-                    return;
+            Some(login) => {
+                // If switching directly from another Kick account, clear the
+                // old account's mod status first so a failed lookup cannot
+                // leave stale mod controls active for the new account.
+                if switched_account {
+                    let _ = self
+                        .events
+                        .send(ChatEvent::ModStatus {
+                            platform: bks_core::Platform::Kick,
+                            is_mod: false,
+                            is_broadcaster: false,
+                        })
+                        .await;
                 }
-            },
+                match bks_kick::fetch_user_info(&self.kick_channel, &login).await {
+                    Ok(info) => (info.is_moderator, false),
+                    Err(err) => {
+                        tracing::warn!(
+                            "kick mod-status lookup for {} in {} failed: {err:#}",
+                            login,
+                            self.kick_channel
+                        );
+                        return;
+                    }
+                }
+            }
         };
         let _ = self
             .events
@@ -423,12 +439,15 @@ impl Controller {
     }
 
     /// Records a Kick chatter's id once at the producer so `/ban`/`/timeout`
-    /// from any subscribed feed can resolve the target.
+    /// from any subscribed feed can resolve the target. Bounded so a 24x7
+    /// channel can't grow unboundedly.
     pub fn note_kick_user(&self, login: String, user_id: u64) {
-        self.kick_user_ids
-            .lock()
-            .unwrap()
-            .insert(login.to_lowercase(), user_id);
+        const MAX_KICK_USER_IDS: usize = 10_000;
+        let mut ids = self.kick_user_ids.lock().unwrap();
+        if ids.len() >= MAX_KICK_USER_IDS && !ids.contains_key(&login.to_lowercase()) {
+            ids.clear();
+        }
+        ids.insert(login.to_lowercase(), user_id);
     }
 
     /// Account actions for the settings UI. Each only mutates the shared
@@ -775,7 +794,14 @@ impl Controller {
                 return;
             };
             let channel = this.twitch_channel.clone();
-            let had_cache = match emote_cache::load(actions.own_user_id(), &channel) {
+            let own_id = actions.own_user_id().to_string();
+            let cache_channel = channel.clone();
+            let cached =
+                tokio::task::spawn_blocking(move || emote_cache::load(&own_id, &cache_channel))
+                    .await
+                    .ok()
+                    .flatten();
+            let had_cache = match cached {
                 Some(cached) => reply.send(cached).await.is_ok(),
                 None => false,
             };
@@ -832,7 +858,12 @@ impl Controller {
             // A failed channel listing keeps the previous cache entry (the
             // fresh send below still updates the screen with what we got).
             if channel_ok {
-                emote_cache::save(actions.own_user_id(), &this.twitch_channel, &emotes);
+                let own_id = actions.own_user_id().to_string();
+                let cache_channel = this.twitch_channel.clone();
+                let emotes_copy = emotes.clone();
+                tokio::task::spawn_blocking(move || {
+                    emote_cache::save(&own_id, &cache_channel, &emotes_copy)
+                });
             }
             let _ = reply.send(emotes).await;
         });
@@ -1364,10 +1395,13 @@ impl Controller {
             if matches!(target, SendTarget::Twitch | SendTarget::Both)
                 && !this.twitch_channel.is_empty()
             {
-                if let Some(src) = twitch {
-                    if let Err(err) = src.send(&this.twitch_channel, &text, None).await {
-                        this.notice(format!("twitch: {err:#}"));
+                match twitch {
+                    Some(src) => {
+                        if let Err(err) = src.send(&this.twitch_channel, &text, None).await {
+                            this.notice(format!("twitch: {err:#}"));
+                        }
                     }
+                    None => this.notice("Twitch is connecting — try again in a moment"),
                 }
             }
             if matches!(target, SendTarget::Kick | SendTarget::Both)
@@ -1433,13 +1467,18 @@ impl Controller {
                         None => this.notice("log into Twitch to reply (Settings → Account)"),
                     }
                 }
-                bks_core::Platform::Kick => match this.session.kick_actions().await {
-                    Some(actions) => {
-                        this.send_kick(&actions, &text, Some(&reply.message_id))
-                            .await
+                bks_core::Platform::Kick => {
+                    if this.kick_channel.is_empty() {
+                        return this.notice("this tab has no Kick channel");
                     }
-                    None => this.notice("log into Kick to reply (Settings → Account)"),
-                },
+                    match this.session.kick_actions().await {
+                        Some(actions) => {
+                            this.send_kick(&actions, &text, Some(&reply.message_id))
+                                .await
+                        }
+                        None => this.notice("log into Kick to reply (Settings → Account)"),
+                    }
+                }
                 // YouTube chat has no threads — mention the author instead.
                 bks_core::Platform::YouTube => {
                     let name = reply.parent.author.trim_start_matches('@');
@@ -1656,9 +1695,12 @@ impl Controller {
     /// socket + read task) and starts a fresh `run_twitch` for the new one. The
     /// session's EventSub credentials (if logged in) ride along so the moderator
     /// feed connects as this user; a login flip lands back here with the new ones.
-    async fn connect_twitch(&self, source: Arc<TwitchSource>) {
+    async fn connect_twitch(
+        &self,
+        source: Arc<TwitchSource>,
+        eventsub: Option<bks_twitch::EventsubAuth>,
+    ) {
         self.stop_twitch().await;
-        let eventsub = self.session.twitch_eventsub().await;
         let events = self.events.clone();
         let mut state = self.state.lock().await;
         state.twitch = Some(source.clone());

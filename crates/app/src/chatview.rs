@@ -687,7 +687,7 @@ pub(crate) struct ChatView {
     /// replying) doesn't re-scan the whole buffer each time. Keyed by
     /// `(seed_id, rows_generation)` — rebuilt only when the seed or the buffer
     /// changes. `RefCell` because `build_thread` takes `&self` (render path).
-    thread_cache: std::cell::RefCell<Option<(String, u64, crate::thread::Thread)>>,
+    thread_cache: std::cell::RefCell<Option<(String, u64, Option<crate::thread::Thread>)>>,
     mentions_panel: filtered::FilteredMessages,
     /// While dragging a layout divider: which one, the two adjacent shares, and
     /// the pointer position at grab time, so each move applies a delta. `None`
@@ -1957,7 +1957,7 @@ impl ChatView {
                 _ => None,
             });
         match seen {
-            Some(id) => self.open_usercard(&id, cx),
+            Some(id) => self.open_usercard(platform, &id, cx),
             None => {
                 let card = usercard::UserCard::new(
                     name.to_lowercase(),
@@ -2034,8 +2034,14 @@ impl ChatView {
     /// Starts a reply to the message with `msg_id`: stashes its reply identity so
     /// the next sent line threads under it, focuses the input, and shows the
     /// "replying to" bar. No-op if the row is gone.
-    fn start_reply(&mut self, msg_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+    fn start_reply(
+        &mut self,
+        platform: bks_core::Platform,
+        msg_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
         if !matches!(
@@ -2166,8 +2172,14 @@ impl ChatView {
     /// gets the row's target inserted right after the command name, per the
     /// registry's usage shape (`commands::implicit_target`) — "/timeout 600
     /// spam" acts on the message's author, a bare "/delete" on the message.
-    fn run_mod_button(&mut self, msg_id: &str, command: &str, cx: &mut Context<Self>) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+    fn run_mod_button(
+        &mut self,
+        platform: bks_core::Platform,
+        msg_id: &str,
+        command: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
         let is_cmd = command.trim_start().starts_with('/');
@@ -2245,8 +2257,14 @@ impl ChatView {
     /// shown as it will appear pinned, with duration chips (Twitch-web style —
     /// timed, or "Until stream ends" where the platform supports it), and only
     /// Pin actually pins it.
-    fn confirm_pin(&mut self, msg_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+    fn confirm_pin(
+        &mut self,
+        platform: bks_core::Platform,
+        msg_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
         self.pin_duration_choice = Some(controller::Controller::PIN_DURATION_SECS);
@@ -2273,7 +2291,7 @@ impl ChatView {
                 .on_ok(move |_, _, cx| {
                     entity.update(cx, |this, cx| {
                         let duration = this.pin_duration_choice;
-                        this.pin_message(&id, duration, cx);
+                        this.pin_message(platform, &id, duration, cx);
                     });
                     true
                 })
@@ -2334,8 +2352,14 @@ impl ChatView {
     /// Pins `msg_id` for `duration` seconds (`None` = until the stream ends).
     /// Twitch-only, by message id (Helix) — [`can_pin`](Self::can_pin) keeps the
     /// 📌 button off other platforms' rows.
-    fn pin_message(&self, msg_id: &str, duration: Option<u32>, cx: &App) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+    fn pin_message(
+        &self,
+        platform: bks_core::Platform,
+        msg_id: &str,
+        duration: Option<u32>,
+        cx: &App,
+    ) {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
         if msg.platform == bks_core::Platform::Twitch {
@@ -2708,12 +2732,13 @@ impl ChatView {
     /// ages out of the buffer while the menu is up is a no-op.
     fn open_row_menu(
         &mut self,
+        platform: bks_core::Platform,
         msg_id: &str,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
         let selected = self.selection.selected_text();
@@ -2746,22 +2771,24 @@ impl ChatView {
             if can_reply {
                 let view = view.clone();
                 let id = msg.id.clone();
+                let platform = msg.platform;
                 menu = menu.item(PopupMenuItem::new("Reply").on_click(move |_, window, cx| {
                     // Deferred past the menu's own dismiss, which restores the
                     // previous focus and would take it back off the composer.
                     let view = view.clone();
                     let id = id.clone();
                     window.defer(cx, move |window, cx| {
-                        view.update(cx, |this, cx| this.start_reply(&id, window, cx))
+                        view.update(cx, |this, cx| this.start_reply(platform, &id, window, cx))
                             .ok();
                     });
                 }));
             }
             let id = msg.id.clone();
+            let platform = msg.platform;
             menu.item(
                 PopupMenuItem::new("Open usercard").on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| {
-                        this.open_usercard(&id, cx);
+                        this.open_usercard(platform, &id, cx);
                         cx.notify();
                     })
                     .ok();
@@ -3148,8 +3175,13 @@ impl ChatView {
     /// `msg_id`, then kicks off the async account-stats fetch (Twitch only). The
     /// clicked name passes only the message id; the chatter's identity is read
     /// from that message here (no need to clone it onto every row's click).
-    pub(crate) fn open_usercard(&mut self, msg_id: &str, cx: &mut Context<Self>) {
-        let Some(msg) = self.message_by_id(msg_id, cx) else {
+    pub(crate) fn open_usercard(
+        &mut self,
+        platform: bks_core::Platform,
+        msg_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return; // Message scrolled out of the buffer before the click landed.
         };
         let mut card = usercard::UserCard::new(
@@ -3371,15 +3403,23 @@ impl ChatView {
         }
     }
 
-    /// Finds a message row by its id (for a clicked name to resolve its author).
-    fn message_by_id(&self, id: &str, cx: &App) -> Option<std::sync::Arc<Message>> {
+    /// Finds a message row by `(platform, id)` so merged multi-platform tabs
+    /// never collide across platforms with matching or empty IDs.
+    fn message_by_id(
+        &self,
+        platform: bks_core::Platform,
+        id: &str,
+        cx: &App,
+    ) -> Option<std::sync::Arc<Message>> {
         self.channel
             .read(cx)
             .rows
             .iter()
             .rev()
             .find_map(|row| match row {
-                Row::Message { msg } if msg.id == id => Some(msg.clone()),
+                Row::Message { msg } if msg.platform == platform && msg.id == id => {
+                    Some(msg.clone())
+                }
                 _ => None,
             })
     }
@@ -5159,10 +5199,11 @@ impl ChatView {
     fn build_thread(&self, seed_id: &str, cx: &App) -> Option<crate::thread::Thread> {
         let model = self.channel.read(cx);
         let generation = model.rows_generation();
-        // Serve from cache when the seed + buffer are unchanged.
+        // Serve from cache when the seed + buffer are unchanged (including
+        // cached `None` so an aged-out seed doesn't rescan all rows per frame).
         if let Some((cached_seed, cached_gen, thread)) = self.thread_cache.borrow().as_ref() {
             if cached_seed == seed_id && *cached_gen == generation {
-                return Some(thread.clone());
+                return thread.clone();
             }
         }
         let messages = model.rows.iter().filter_map(|row| match row {
@@ -5170,11 +5211,7 @@ impl ChatView {
             _ => None,
         });
         let thread = crate::thread::reconstruct(messages, seed_id);
-        // Cache the result (only a successful reconstruction — a missing seed is
-        // transient and cheap to retry, and caching `None` would need its own key).
-        if let Some(t) = &thread {
-            *self.thread_cache.borrow_mut() = Some((seed_id.to_string(), generation, t.clone()));
-        }
+        *self.thread_cache.borrow_mut() = Some((seed_id.to_string(), generation, thread.clone()));
         thread
     }
 
@@ -5264,7 +5301,7 @@ impl ChatView {
             .iter()
             .find(|m| m.id == seed_id)
             .or_else(|| thread.messages.last())
-            .map(|m| m.id.clone());
+            .map(|m| (m.platform, m.id.clone()));
 
         let header = h_flex()
             .w_full()
@@ -5284,7 +5321,7 @@ impl ChatView {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .when_some(reply_target, |row, target| {
+                    .when_some(reply_target, |row, (platform, target)| {
                         row.child(
                             div()
                                 .id("thread-reply")
@@ -5300,7 +5337,7 @@ impl ChatView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         this.close_thread_panel(cx);
-                                        this.start_reply(&target, window, cx);
+                                        this.start_reply(platform, &target, window, cx);
                                     }),
                                 ),
                         )
@@ -5784,20 +5821,22 @@ fn row_menu_click_for(
     msg: &Message,
 ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
     let entity = entity.clone();
+    let platform = msg.platform;
     let msg_id = msg.id.clone();
     move |ev, window, cx| {
         entity.update(cx, |this, cx| {
-            this.open_row_menu(&msg_id, ev.position, window, cx);
+            this.open_row_menu(platform, &msg_id, ev.position, window, cx);
         });
     }
 }
 
 fn name_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::NameClick {
     let entity = entity.clone();
+    let platform = msg.platform;
     let msg_id = SharedString::from(msg.id.clone());
     Box::new(move |_window: &mut Window, cx: &mut App| {
         entity.update(cx, |this, cx| {
-            this.open_usercard(&msg_id, cx);
+            this.open_usercard(platform, &msg_id, cx);
             cx.notify();
         });
     })
@@ -5848,10 +5887,11 @@ fn mention_click_for_platform(
 /// identity is resolved from the still-present row when clicked.
 fn reply_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ReplyClick {
     let entity = entity.clone();
+    let platform = msg.platform;
     let msg_id = msg.id.clone();
     std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
         entity.update(cx, |this, cx| {
-            this.start_reply(&msg_id, window, cx);
+            this.start_reply(platform, &msg_id, window, cx);
         });
     })
 }
@@ -5877,11 +5917,12 @@ fn thread_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ThreadC
 /// the author from the still-present row and dispatches at the row's platform.
 fn mod_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ModClick {
     let entity = entity.clone();
+    let platform = msg.platform;
     let msg_id = msg.id.clone();
     std::rc::Rc::new(move |command: &str, _window: &mut Window, cx: &mut App| {
         let command = command.to_string();
         entity.update(cx, |this, cx| {
-            this.run_mod_button(&msg_id, &command, cx);
+            this.run_mod_button(platform, &msg_id, &command, cx);
         });
     })
 }
@@ -5891,10 +5932,11 @@ fn mod_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ModClick {
 /// owning [`ChatView`], which resolves the message from the still-present row.
 fn pin_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::PinClick {
     let entity = entity.clone();
+    let platform = msg.platform;
     let msg_id = msg.id.clone();
     std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
         entity.update(cx, |this, cx| {
-            this.confirm_pin(&msg_id, window, cx);
+            this.confirm_pin(platform, &msg_id, window, cx);
         });
     })
 }

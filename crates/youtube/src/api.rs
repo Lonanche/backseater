@@ -92,12 +92,15 @@ impl InnertubeContext {
     /// Scrapes a fresh context from the bootstrap embed page. Errors if any of the
     /// three fields is missing (YouTube changed the page or served a consent wall).
     pub async fn bootstrap() -> anyhow::Result<Self> {
-        let html = CLIENT
+        let resp = CLIENT
             .get(BOOTSTRAP_URL)
             .header(reqwest::header::REFERER, "https://www.youtube.com/")
             .send()
             .await
             .context("fetching YouTube bootstrap page")?
+            .error_for_status()
+            .context("YouTube bootstrap page returned HTTP error")?;
+        let html = resp
             .text()
             .await
             .context("reading YouTube bootstrap page")?;

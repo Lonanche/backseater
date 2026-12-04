@@ -187,9 +187,13 @@ pub(crate) fn ensure_crypto_provider() {
 pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
     ensure_crypto_provider();
 
-    let (ws, _) = tokio_tungstenite::connect_async(HERMES_URL)
-        .await
-        .context("connecting to Twitch Hermes")?;
+    let (ws, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio_tungstenite::connect_async(HERMES_URL),
+    )
+    .await
+    .context("connecting to Twitch Hermes timed out")?
+    .context("connecting to Twitch Hermes")?;
     let (mut write, mut read) = ws.split();
 
     // Subscribe to the channel's community-points + pinned-chat + video-playback
@@ -212,12 +216,35 @@ pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
             .with_context(|| format!("subscribing to {topic}"))?;
     }
 
-    while let Some(frame) = read.next().await {
+    // Hermes sends periodic keepalive frames; if silent for 90s (half-open TCP
+    // after sleep/wake), probe with a WebSocket Ping and bail 30s later.
+    const IDLE_PING: std::time::Duration = std::time::Duration::from_secs(90);
+    const PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut ping_sent = false;
+
+    loop {
         // The UI dropped the receiver (tab closed / reconnected): close the
         // socket instead of holding it open for the rest of the session.
         if tx.is_closed() {
             break;
         }
+        let wait = if ping_sent { PONG_GRACE } else { IDLE_PING };
+        let frame = match tokio::time::timeout(wait, read.next()).await {
+            Ok(Some(frame)) => {
+                ping_sent = false;
+                frame
+            }
+            Ok(None) => break,
+            Err(_) if !ping_sent => {
+                write
+                    .send(WsMessage::Ping(Vec::new()))
+                    .await
+                    .context("sending Hermes keepalive ping")?;
+                ping_sent = true;
+                continue;
+            }
+            Err(_) => anyhow::bail!("Twitch Hermes connection timed out"),
+        };
         let text = match frame.context("hermes websocket error")? {
             WsMessage::Text(t) => t,
             WsMessage::Ping(p) => {

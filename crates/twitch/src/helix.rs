@@ -247,9 +247,11 @@ impl Helix {
         base_url: String,
         what: &'static str,
     ) -> anyhow::Result<Vec<Emote>> {
+        const MAX_EMOTE_PAGES: usize = 100;
         let mut emotes = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_EMOTE_PAGES {
             let mut url = base_url.clone();
             if let Some(c) = &cursor {
                 // The cursor is an opaque string; percent-encode it so a '+' or
@@ -276,7 +278,10 @@ impl Helix {
                 });
             }
             cursor = resp.pagination.cursor;
-            if cursor.is_none() {
+            let Some(next) = cursor.as_ref() else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
                 break;
             }
         }
@@ -475,9 +480,10 @@ impl Helix {
         duration_secs: Option<u32>,
     ) -> anyhow::Result<()> {
         let broadcaster_id = self.user_id(broadcaster).await?;
+        let encoded_id = bks_core::encode_url_component(message_id);
         let mut url = format!(
             "{HELIX}/chat/pins?broadcaster_id={broadcaster_id}\
-             &moderator_id={}&message_id={message_id}",
+             &moderator_id={}&message_id={encoded_id}",
             self.moderator_id
         );
         if let Some(secs) = duration_secs {
@@ -490,9 +496,10 @@ impl Helix {
     /// Unpins the pinned message with `message_id` in `broadcaster`'s chat.
     pub async fn unpin_message(&self, broadcaster: &str, message_id: &str) -> anyhow::Result<()> {
         let broadcaster_id = self.user_id(broadcaster).await?;
+        let encoded_id = bks_core::encode_url_component(message_id);
         let url = format!(
             "{HELIX}/chat/pins?broadcaster_id={broadcaster_id}\
-             &moderator_id={}&message_id={message_id}",
+             &moderator_id={}&message_id={encoded_id}",
             self.moderator_id
         );
         let resp = self.delete(url).send().await.context("unpin request")?;

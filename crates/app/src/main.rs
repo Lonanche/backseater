@@ -306,6 +306,9 @@ pub(crate) struct BackseaterApp {
     /// the bold-name unread cue on its chip (like a normal tab's `unread`);
     /// cleared when the Mentions tab is selected.
     mentions_unread: bool,
+    /// Debounced persistence task for live panel-layout drags so `sync_layouts`
+    /// never writes `tabs.json` synchronously inside `Render::render`.
+    layout_save_task: Option<Task<()>>,
     /// Whether a chip-flash tick timer is currently scheduled (coalesces
     /// multiple `TabWentLive` events onto one 50ms loop).
     tab_flash_armed: bool,
@@ -532,6 +535,7 @@ impl BackseaterApp {
             mentions_tab_selected: false,
             mentions_feed: mentions::FeedList::default(),
             mentions_unread: false,
+            layout_save_task: None,
             tab_flash_armed: false,
             _mention_subs,
         }
@@ -847,8 +851,8 @@ impl BackseaterApp {
     }
 
     /// Pulls each tab's live view-owned layout (divider drags, header-arrow
-    /// moves) back into the persisted config, saving if any changed. Cheap: a
-    /// compare per tab, only writing on an actual change.
+    /// moves) back into the persisted config, scheduling a debounced persist
+    /// off the synchronous `Render::render` hot path.
     fn sync_layouts(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for tab in &mut self.tabs {
@@ -858,7 +862,17 @@ impl BackseaterApp {
             }
         }
         if changed {
-            self.persist(cx);
+            // Defer/debounce so dragging a panel divider doesn't do synchronous
+            // disk I/O + `SettingsChanged` emits on every single frame.
+            self.layout_save_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(250))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.layout_save_task = None;
+                    this.persist(cx);
+                });
+            }));
         }
     }
 
@@ -987,7 +1001,9 @@ impl BackseaterApp {
             self.active = ix;
             self.mentions_tab_selected = false;
             self.tabs[ix].unread = false;
-            tabs::save_active(self.active);
+            if self.persistence_enabled() {
+                tabs::save_active(self.active);
+            }
             // Focus the now-active tab's composer so typing / Ctrl+F work
             // without clicking into the view first (the old tab's focused
             // input is no longer rendered, leaving keys dispatching nowhere).

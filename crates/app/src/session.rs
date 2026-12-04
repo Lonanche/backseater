@@ -195,20 +195,22 @@ impl Session {
         self.changes.subscribe()
     }
 
-    /// The current Twitch auth, if logged in — a tab uses it to join authed.
+    /// The current Twitch auth, if logged in (used in tests).
+    #[cfg(test)]
     pub async fn twitch_auth(&self) -> Option<TwitchAuth> {
         self.state.lock().await.twitch_auth.clone()
     }
 
-    pub async fn twitch_actions(&self) -> Option<Arc<TwitchActions>> {
-        self.state.lock().await.twitch_actions.clone()
+    /// Snapshots IRC and EventSub auth atomically under one lock so a reconnect
+    /// can never start IRC and EventSub with mismatched credentials across a
+    /// concurrent login/logout.
+    pub async fn twitch_connect_auth(&self) -> (Option<TwitchAuth>, Option<EventsubAuth>) {
+        let s = self.state.lock().await;
+        (s.twitch_auth.clone(), s.twitch_eventsub.clone())
     }
 
-    /// Credentials for the EventSub moderator feed, if logged into Twitch. The
-    /// scopes let the feed decide locally what it can subscribe to (an old token
-    /// from before the feed's scopes just leaves it off).
-    pub async fn twitch_eventsub(&self) -> Option<EventsubAuth> {
-        self.state.lock().await.twitch_eventsub.clone()
+    pub async fn twitch_actions(&self) -> Option<Arc<TwitchActions>> {
+        self.state.lock().await.twitch_actions.clone()
     }
 
     pub async fn kick_actions(&self) -> Option<Arc<KickActions>> {

@@ -318,7 +318,7 @@ fn moderate_notice(event: &Value, now: DateTime<Utc>) -> Option<String> {
             Some(mins) if mins > 0 => {
                 format!(
                     "{moderator} enabled followers-only mode ({})",
-                    format_secs(mins * 60)
+                    format_secs(mins.saturating_mul(60))
                 )
             }
             _ => format!("{moderator} enabled followers-only mode"),

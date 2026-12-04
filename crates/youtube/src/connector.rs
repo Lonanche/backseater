@@ -79,6 +79,7 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
     // tab) is sent once per offline stretch — on the first failed resolve and on a
     // stream ending — not on every retry poll, so waiting offline costs no extra
     // requests.
+    let fixed_video = crate::resolve::extract_video_id(&source).is_some();
     let mut offline_sent = false;
     loop {
         let video_id = match crate::resolve::resolve_live_video_id(&source).await {
@@ -104,6 +105,12 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                 offline_sent = true;
                 let last = crate::streams::fetch_last_stream(&source).await;
                 let _ = tx.send(offline_live(last)).await;
+                // A fixed video URL (`watch?v=...`) will never go live again
+                // once ended; stop polling instead of re-bootstrapping every 15s.
+                if fixed_video {
+                    tx.closed().await;
+                    return Ok(());
+                }
                 if sleep_or_stop(&tx, OFFLINE_RETRY).await {
                     return Ok(());
                 }
@@ -180,12 +187,17 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
         })
         .await;
 
-    // The send/moderate actions target this video's chat (cleared when the
-    // session ends — `run` re-resolves before the next).
+    // The send/moderate actions target this video's chat (cleared on drop too,
+    // so cancelling this future on tab close never leaks a stale video id).
+    struct LiveVideoGuard<'a>(&'a str);
+    impl Drop for LiveVideoGuard<'_> {
+        fn drop(&mut self) {
+            crate::seen::set_live_video(self.0, None);
+        }
+    }
     crate::seen::set_live_video(source, Some(video_id));
-    let outcome = poll_live_chat(source, video_id, &ctx, continuation, tx).await;
-    crate::seen::set_live_video(source, None);
-    outcome
+    let _live_guard = LiveVideoGuard(source);
+    poll_live_chat(source, video_id, &ctx, continuation, tx).await
 }
 
 /// The chat poll loop of one live session (see [`watch_live_chat`]).

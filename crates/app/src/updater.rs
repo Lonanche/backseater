@@ -88,10 +88,29 @@ pub(crate) fn version_label() -> &'static str {
     })
 }
 
+/// Prevents overlapping `check_and_download` runs (e.g. toggling beta updates
+/// while a download is already in progress on a background thread).
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+struct CheckingGuard;
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        CHECKING.store(false, Ordering::Release);
+    }
+}
+
 /// Checks GitHub Releases for a newer build and downloads it, returning its
 /// version once it's ready to apply. Blocking (network + disk) — call from a
 /// background thread, never the UI thread.
 pub(crate) fn check_and_download() -> Option<String> {
+    if CHECKING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        tracing::debug!("update check already in progress; skipping duplicate run");
+        return None;
+    }
+    let _guard = CheckingGuard;
     let manager = match manager() {
         Ok(m) => m,
         // Not a Velopack install (dev build / portable) — normal, updater off.
@@ -122,6 +141,7 @@ pub(crate) fn check_and_download() -> Option<String> {
 /// Applies the downloaded update and restarts the app (exits this process).
 /// On failure the update is kept so the banner's button can retry.
 pub(crate) fn restart_to_update() {
+    crate::window_state::flush();
     let Some(update) = READY.lock().unwrap().take() else {
         return;
     };

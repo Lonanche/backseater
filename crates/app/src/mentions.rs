@@ -235,11 +235,12 @@ fn feed_row(
     let mut ordinal = 0;
     let name_click: render::NameClick = {
         let view = entry.view.clone();
+        let platform = entry.msg.platform;
         let msg_id = SharedString::from(entry.msg.id.clone());
         Box::new(move |_window, cx| {
             cx.stop_propagation();
             let _ = view.update(cx, |this, cx| {
-                this.open_usercard(&msg_id, cx);
+                this.open_usercard(platform, &msg_id, cx);
                 cx.notify();
             });
         })

@@ -23,6 +23,7 @@
 //! don't share locks across await points.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use bks_core::Platform;
@@ -39,20 +40,25 @@ use crate::eventsub::{
 
 /// Commands the socket task reacts to.
 enum Command {
-    /// Add a channel's feed (subscribe on the live session if there is one).
+    /// Add a channel's feed (subscribe on the live session if it isn't already).
     Register {
         broadcaster_id: String,
+        id: u64,
         sink: ChatSink,
     },
-    /// Remove a channel's feed and delete its subscriptions.
-    Unregister { broadcaster_id: String },
+    /// Remove one registration; deletes Twitch subscriptions only when the last
+    /// registration for `broadcaster_id` drops.
+    Unregister { broadcaster_id: String, id: u64 },
 }
 
+static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
+
 /// A live channel registration on the shared socket. The channel's feed stays up
-/// as long as this guard lives; dropping it unregisters the channel (which also
-/// tells the UI to restore its generic moderation notices).
+/// as long as this guard lives; dropping it unregisters this registration (and
+/// deletes the channel's subscriptions once no registration remains).
 pub struct Registration {
     broadcaster_id: String,
+    id: u64,
     manager: Arc<ManagerInner>,
 }
 
@@ -60,6 +66,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.manager.send(Command::Unregister {
             broadcaster_id: std::mem::take(&mut self.broadcaster_id),
+            id: self.id,
         });
     }
 }
@@ -143,25 +150,37 @@ pub fn register(
         }
     }
 
+    let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
     manager.send(Command::Register {
         broadcaster_id: broadcaster_id.clone(),
+        id,
         sink,
     });
 
     Some(Registration {
         broadcaster_id,
+        id,
         manager: manager.clone(),
     })
 }
 
-/// One channel's routing state on the shared socket.
+/// One channel's routing state on the shared socket. Multiple tabs/edits may
+/// overlap on the same `broadcaster_id`, each keyed by its unique `id`.
 struct Channel {
-    sink: ChatSink,
+    sinks: HashMap<u64, ChatSink>,
     /// Subscription ids created for this channel on the *current* session (for
-    /// deletion on unregister). Rebuilt on each reconnect.
+    /// deletion when the last sink unregisters). Rebuilt on each reconnect.
     sub_ids: Vec<String>,
     /// Whether `channel.moderate` is active — gates the `ModFeed` on/off signal.
     moderate_active: bool,
+}
+
+impl Channel {
+    async fn fan_out(&self, event: ChatEvent) {
+        for sink in self.sinks.values() {
+            let _ = sink.send(event.clone()).await;
+        }
+    }
 }
 
 /// Drives the shared socket for one auth until the command sender is dropped
@@ -182,13 +201,11 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
         for ch in channels.values_mut() {
             if ch.moderate_active {
                 ch.moderate_active = false;
-                let _ = ch
-                    .sink
-                    .send(ChatEvent::ModFeed {
-                        platform: Platform::Twitch,
-                        active: false,
-                    })
-                    .await;
+                ch.fan_out(ChatEvent::ModFeed {
+                    platform: Platform::Twitch,
+                    active: false,
+                })
+                .await;
             }
             if !shutting_down {
                 ch.sub_ids.clear();
@@ -287,13 +304,11 @@ async fn run_session(
                 ch.sub_ids = sub_ids;
                 if moderate_active && !ch.moderate_active {
                     ch.moderate_active = true;
-                    let _ = ch
-                        .sink
-                        .send(ChatEvent::ModFeed {
-                            platform: Platform::Twitch,
-                            active: true,
-                        })
-                        .await;
+                    ch.fan_out(ChatEvent::ModFeed {
+                        platform: Platform::Twitch,
+                        active: true,
+                    })
+                    .await;
                 }
             }
             Err(err) if is_transport_limit(&err) => return SessionOutcome::TransportLimit,
@@ -302,56 +317,84 @@ async fn run_session(
     }
 
     // Pump: notifications from the socket, plus register/unregister commands.
+    // Track the keepalive deadline explicitly so Register/Unregister commands
+    // don't reset the socket keepalive timer.
     let frame_timeout = std::time::Duration::from_secs(keepalive_secs + 15);
+    let mut frame_deadline = tokio::time::Instant::now() + frame_timeout;
     loop {
         tokio::select! {
             cmd = commands.recv() => match cmd {
                 None => return SessionOutcome::Shutdown,
-                Some(Command::Register { broadcaster_id, sink }) => {
-                    // Subscribe the new channel on the live session right away.
-                    let mut ch = Channel { sink, sub_ids: Vec::new(), moderate_active: false };
-                    match subscribe_channel(&client, auth, &session_id, &broadcaster_id).await {
-                        Ok((sub_ids, moderate_active)) => {
-                            ch.sub_ids = sub_ids;
-                            if moderate_active {
-                                ch.moderate_active = true;
-                                let _ = ch.sink.send(ChatEvent::ModFeed {
-                                    platform: Platform::Twitch,
-                                    active: true,
-                                }).await;
+                Some(Command::Register { broadcaster_id, id, sink }) => {
+                    if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                        // Already subscribed on this session: attach the second
+                        // sink without issuing duplicate Helix POSTs (409).
+                        if ch.moderate_active {
+                            let _ = sink.send(ChatEvent::ModFeed {
+                                platform: Platform::Twitch,
+                                active: true,
+                            }).await;
+                        }
+                        ch.sinks.insert(id, sink);
+                    } else {
+                        // First registration for this broadcaster: subscribe now.
+                        let mut sinks = HashMap::new();
+                        sinks.insert(id, sink);
+                        let mut ch = Channel { sinks, sub_ids: Vec::new(), moderate_active: false };
+                        match subscribe_channel(&client, auth, &session_id, &broadcaster_id).await {
+                            Ok((sub_ids, moderate_active)) => {
+                                ch.sub_ids = sub_ids;
+                                if moderate_active {
+                                    ch.moderate_active = true;
+                                    ch.fan_out(ChatEvent::ModFeed {
+                                        platform: Platform::Twitch,
+                                        active: true,
+                                    }).await;
+                                }
+                                channels.insert(broadcaster_id, ch);
                             }
-                            channels.insert(broadcaster_id, ch);
-                        }
-                        Err(err) if is_transport_limit(&err) => {
-                            channels.insert(broadcaster_id, ch);
-                            return SessionOutcome::TransportLimit;
-                        }
-                        Err(err) => {
-                            channels.insert(broadcaster_id, ch);
-                            return SessionOutcome::Transient(err);
+                            Err(err) if is_transport_limit(&err) => {
+                                channels.insert(broadcaster_id, ch);
+                                return SessionOutcome::TransportLimit;
+                            }
+                            Err(err) => {
+                                channels.insert(broadcaster_id, ch);
+                                return SessionOutcome::Transient(err);
+                            }
                         }
                     }
                 }
-                Some(Command::Unregister { broadcaster_id }) => {
-                    if let Some(ch) = channels.remove(&broadcaster_id) {
-                        for id in ch.sub_ids {
-                            delete_subscription(&client, auth, &id).await;
+                Some(Command::Unregister { broadcaster_id, id }) => {
+                    let remove_channel = if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                        ch.sinks.remove(&id);
+                        ch.sinks.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_channel {
+                        if let Some(ch) = channels.remove(&broadcaster_id) {
+                            for sub_id in ch.sub_ids {
+                                delete_subscription(&client, auth, &sub_id).await;
+                            }
                         }
                     }
                 }
             },
-            frame = tokio::time::timeout(frame_timeout, read.next()) => {
+            _ = tokio::time::sleep_until(frame_deadline) => {
+                return SessionOutcome::Transient(
+                    anyhow::anyhow!("EventSub keepalive missed"),
+                );
+            }
+            frame = read.next() => {
+                frame_deadline = tokio::time::Instant::now() + frame_timeout;
                 let frame = match frame {
-                    Err(_) => return SessionOutcome::Transient(
-                        anyhow::anyhow!("EventSub keepalive missed"),
-                    ),
-                    Ok(None) => return SessionOutcome::Transient(
+                    None => return SessionOutcome::Transient(
                         anyhow::anyhow!("EventSub socket closed"),
                     ),
-                    Ok(Some(Err(err))) => return SessionOutcome::Transient(
+                    Some(Err(err)) => return SessionOutcome::Transient(
                         anyhow::Error::new(err).context("EventSub socket error"),
                     ),
-                    Ok(Some(Ok(f))) => f,
+                    Some(Ok(f)) => f,
                 };
                 match frame {
                     WsMessage::Text(t) => {
@@ -391,7 +434,7 @@ async fn handle_frame(
             if let Some(ch) = channels.get(broadcaster_id) {
                 let event = &frame.payload["event"];
                 for ev in notification_events(sub_type, event, Utc::now()) {
-                    let _ = ch.sink.send(ev).await;
+                    ch.fan_out(ev).await;
                 }
             }
             None
@@ -528,18 +571,27 @@ async fn sleep_or_shutdown(
             _ = tokio::time::sleep_until(deadline) => return false,
             cmd = commands.recv() => match cmd {
                 None => return true,
-                Some(Command::Register { broadcaster_id, sink }) => {
-                    channels.insert(
-                        broadcaster_id,
-                        Channel {
-                            sink,
+                Some(Command::Register { broadcaster_id, id, sink }) => {
+                    channels
+                        .entry(broadcaster_id)
+                        .or_insert_with(|| Channel {
+                            sinks: HashMap::new(),
                             sub_ids: Vec::new(),
                             moderate_active: false,
-                        },
-                    );
+                        })
+                        .sinks
+                        .insert(id, sink);
                 }
-                Some(Command::Unregister { broadcaster_id }) => {
-                    channels.remove(&broadcaster_id);
+                Some(Command::Unregister { broadcaster_id, id }) => {
+                    let empty = if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                        ch.sinks.remove(&id);
+                        ch.sinks.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        channels.remove(&broadcaster_id);
+                    }
                 }
             },
         }

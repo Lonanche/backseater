@@ -159,9 +159,9 @@ fn gui_tiktok_rows_cannot_be_replied_to_in_a_merged_tab(cx: &mut TestAppContext)
                 channel.push(ChatEvent::Message(tiktok), cx);
                 channel.push(ChatEvent::Message(chat_message(2)), cx);
             });
-            view.start_reply("1", window, cx);
+            view.start_reply(Platform::TikTok, "1", window, cx);
             assert!(view.replying_to.is_none());
-            view.start_reply("2", window, cx);
+            view.start_reply(Platform::Twitch, "2", window, cx);
             assert_eq!(
                 view.replying_to.as_ref().unwrap().platform,
                 Platform::Twitch

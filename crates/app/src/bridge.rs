@@ -578,8 +578,19 @@ pub async fn run_twitch(
     // (`Channel` re-arriving with `history_done` set means the connector
     // reconnected; everything since this instant was missed).
     let mut last_seen = chrono::Utc::now();
+    // Live events drained from `stream` while initial/reconnect HTTP fetches
+    // (emotes, badges, history, cheermotes) run — keeps `stream` moving so a
+    // busy channel can never backpressure `irc_manager`'s app-wide socket.
+    let mut pending: std::collections::VecDeque<ChatEvent> = std::collections::VecDeque::new();
 
-    while let Some(event) = stream.recv().await {
+    loop {
+        let event = match pending.pop_front() {
+            Some(ev) => ev,
+            None => match stream.recv().await {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         let forward = match event {
             // Channel identity isn't shown in chat; use it to load 3rd-party
             // emotes + badge images, start the channel-point feed, then carry on
@@ -600,7 +611,7 @@ pub async fn run_twitch(
                     // happen while connected still arrive anonymously via Hermes.
                     if let Some(auth) = eventsub.clone() {
                         let (tx, channel_id) = (tx.clone(), meta.id.clone());
-                        runtime().spawn(async move {
+                        side_feeds.add(runtime().spawn(async move {
                             match bks_twitch::fetch_pinned_message(&auth, &channel_id).await {
                                 Ok(Some((message, pinned_by, ends_at))) => {
                                     let _ = tx
@@ -617,16 +628,13 @@ pub async fn run_twitch(
                                     tracing::debug!("twitch pinned-message seed skipped: {err:#}")
                                 }
                             }
-                        });
+                        }));
                     }
                 }
-                // Emotes, badges, and the raw history backlog are three independent
-                // network fetches; run them concurrently so the slowest one (not
-                // their sum) gates the backlog. History is resolved *after* — it
-                // needs the emote/badge results — but fetching it in parallel is
-                // what makes Twitch history appear about as fast as Kick's (which
-                // loads off its own task). The 7TV cache makes emotes near-instant
-                // on a warm start, so a single history round-trip dominates.
+                // Emotes, badges, and the raw history backlog are independent
+                // network fetches; run them concurrently while continuing to
+                // drain `stream` into `pending` so `irc_manager`'s shared socket
+                // never stalls on a busy channel during join/reconnect.
                 let raw_history;
                 {
                     let badge_fut = load_badges(&meta.name);
@@ -659,7 +667,25 @@ pub async fn run_twitch(
                             }
                         }
                     };
-                    let (_, b, h, _) = tokio::join!(emote_fut, badge_fut, history_fut, cheer_fut);
+                    let load_all =
+                        async { tokio::join!(emote_fut, badge_fut, history_fut, cheer_fut) };
+                    tokio::pin!(load_all);
+                    const MAX_PENDING_LIVE: usize = 2048;
+                    let mut stream_open = true;
+                    let (_, b, h, _) = loop {
+                        tokio::select! {
+                            res = &mut load_all => break res,
+                            ev = stream.recv(), if stream_open => match ev {
+                                Some(ev) => {
+                                    if pending.len() >= MAX_PENDING_LIVE {
+                                        pending.pop_front();
+                                    }
+                                    pending.push_back(ev);
+                                }
+                                None => stream_open = false,
+                            }
+                        }
+                    };
                     badges = b;
                     raw_history = h;
                 }
@@ -1144,7 +1170,9 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 // Harvest any native Kick emotes in this message into the picker
                 // set; re-emit when something new shows up so the picker/completion
                 // pick them up live.
-                if harvest_emotes(&msg, &mut kick_emotes, &mut seen_emote_names) {
+                if kick_emotes.len() < 1024
+                    && harvest_emotes(&msg, &mut kick_emotes, &mut seen_emote_names)
+                {
                     emit_emotes(bks_core::Platform::Kick, &kick_emotes, &tx).await;
                 }
                 ChatEvent::Message(msg)
@@ -1243,7 +1271,13 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
 async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, session: Session) {
     let emote_providers = youtube_providers();
     let mut login = session.subscribe();
+    let mut last_yt_id = login.borrow_and_update().youtube_channel_id.clone();
     let mut mod_status = YoutubeModStatus::default();
+    if let Some(status) = mod_status.login_changed(last_yt_id.clone()) {
+        if tx.send(status).await.is_err() {
+            return;
+        }
+    }
     let mut registry = EmoteRegistry::with_globals(youtube_globals().await);
     let mut yt_emotes: Vec<bks_core::Emote> = Vec::new();
     let mut seen_emote_names: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1278,6 +1312,12 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                     break;
                 }
                 let me = login.borrow_and_update().youtube_channel_id.clone();
+                // Ignore unrelated Twitch/Kick login changes so they don't
+                // restart YouTube feeds or clear owner/mod state.
+                if me == last_yt_id {
+                    continue;
+                }
+                last_yt_id = me.clone();
                 // A different (or no) account: drop the feed bound to the old one.
                 official.stop(&channel, &tx).await;
                 official.reset();
@@ -1298,7 +1338,9 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                 // The official feed spells custom channel emojis as their
                 // `:shortcut:` text; show the images InnerTube already taught us.
                 msg.elements = resolve_youtube_emojis(msg.elements, &yt_emotes);
-                if harvest_emotes(&msg, &mut yt_emotes, &mut seen_emote_names) {
+                if yt_emotes.len() < 1024
+                    && harvest_emotes(&msg, &mut yt_emotes, &mut seen_emote_names)
+                {
                     emit_emotes(bks_core::Platform::YouTube, &yt_emotes, &tx).await;
                 }
                 let me = session.login_state().youtube_channel_id;
@@ -1360,6 +1402,14 @@ struct OfficialChat {
     /// The live video whose chat the feed reported ended — not restarted for
     /// it, so a premature "ended" can't loop reconnects (each costs quota).
     ended_video: Option<String>,
+}
+
+impl Drop for OfficialChat {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl OfficialChat {
@@ -1640,26 +1690,39 @@ fn youtube_providers() -> Vec<Box<dyn EmoteProvider>> {
 /// reloads/clones the global sets N times (the source of the startup log spam).
 type GlobalMap = std::sync::Arc<bks_emotes::EmoteMap>;
 
-/// Returns the shared Twitch global set, loading it once on first use.
+/// Returns a cached global emote set, retrying on future calls if a transient
+/// startup network failure previously yielded an empty map.
+async fn cached_globals(
+    cache: &tokio::sync::Mutex<Option<GlobalMap>>,
+    build: impl FnOnce() -> Vec<Box<dyn EmoteProvider>>,
+) -> GlobalMap {
+    let mut slot = cache.lock().await;
+    if let Some(map) = slot.as_ref() {
+        return map.clone();
+    }
+    let map = load_globals(build()).await;
+    if !map.is_empty() {
+        *slot = Some(map.clone());
+    }
+    map
+}
+
+/// Returns the shared Twitch global set, loading it once on first successful fetch.
 async fn twitch_globals() -> GlobalMap {
-    static CELL: tokio::sync::OnceCell<GlobalMap> = tokio::sync::OnceCell::const_new();
-    CELL.get_or_init(|| load_globals(providers())).await.clone()
+    static CACHE: tokio::sync::Mutex<Option<GlobalMap>> = tokio::sync::Mutex::const_new(None);
+    cached_globals(&CACHE, providers).await
 }
 
-/// Returns the shared Kick global set, loading it once on first use.
+/// Returns the shared Kick global set, loading it once on first successful fetch.
 async fn kick_globals() -> GlobalMap {
-    static CELL: tokio::sync::OnceCell<GlobalMap> = tokio::sync::OnceCell::const_new();
-    CELL.get_or_init(|| load_globals(kick_providers()))
-        .await
-        .clone()
+    static CACHE: tokio::sync::Mutex<Option<GlobalMap>> = tokio::sync::Mutex::const_new(None);
+    cached_globals(&CACHE, kick_providers).await
 }
 
-/// Returns the shared YouTube global set, loading it once on first use.
+/// Returns the shared YouTube global set, loading it once on first successful fetch.
 async fn youtube_globals() -> GlobalMap {
-    static CELL: tokio::sync::OnceCell<GlobalMap> = tokio::sync::OnceCell::const_new();
-    CELL.get_or_init(|| load_globals(youtube_providers()))
-        .await
-        .clone()
+    static CACHE: tokio::sync::Mutex<Option<GlobalMap>> = tokio::sync::Mutex::const_new(None);
+    cached_globals(&CACHE, youtube_providers).await
 }
 
 /// Builds a shared global map by loading every provider's global set once.

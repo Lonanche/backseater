@@ -168,15 +168,15 @@ static STREAMED_AGO_RE: Lazy<Regex> = Lazy::new(|| {
 fn parse_streamed_ago(text: &str) -> Option<chrono::Duration> {
     let caps = STREAMED_AGO_RE.captures(text)?;
     let n: i64 = caps[1].parse().ok()?;
-    Some(match &caps[2] {
-        "second" => chrono::Duration::seconds(n),
-        "minute" => chrono::Duration::minutes(n),
-        "hour" => chrono::Duration::hours(n),
-        "day" => chrono::Duration::days(n),
-        "week" => chrono::Duration::days(7 * n),
-        "month" => chrono::Duration::days(30 * n),
-        _ => chrono::Duration::days(365 * n),
-    })
+    match &caps[2] {
+        "second" => chrono::TimeDelta::try_seconds(n),
+        "minute" => chrono::TimeDelta::try_minutes(n),
+        "hour" => chrono::TimeDelta::try_hours(n),
+        "day" => chrono::TimeDelta::try_days(n),
+        "week" => n.checked_mul(7).and_then(chrono::TimeDelta::try_days),
+        "month" => n.checked_mul(30).and_then(chrono::TimeDelta::try_days),
+        _ => n.checked_mul(365).and_then(chrono::TimeDelta::try_days),
+    }
 }
 
 /// Parses a length badge — "8:31:48", "51:48", or "0:48" — into a duration.
@@ -187,9 +187,10 @@ fn parse_hms(text: &str) -> Option<chrono::Duration> {
     }
     let mut secs: i64 = 0;
     for part in &parts {
-        secs = secs * 60 + part.trim().parse::<i64>().ok()?;
+        let v = part.trim().parse::<i64>().ok()?;
+        secs = secs.checked_mul(60)?.checked_add(v)?;
     }
-    Some(chrono::Duration::seconds(secs))
+    chrono::TimeDelta::try_seconds(secs)
 }
 
 #[cfg(test)]

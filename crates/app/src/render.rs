@@ -612,9 +612,28 @@ pub(crate) fn author_name_color(author: &bks_core::Author) -> u32 {
 }
 
 /// [`readable_color`] against an explicit background, so the algorithm is testable
-/// independent of the active theme. The adjust direction (toward white on a dark
-/// bg, toward black on a light bg) is chosen from the background's luminance.
+/// independent of the active theme. Memoized per `(color, bg)` on the UI thread
+/// so hot 50fps repaints don't repeat up to 78 `powf` calls per dark username.
 fn readable_color_on(color: u32, bg: u32) -> u32 {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<(u32, u32), u32>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|cache| {
+        if let Some(&cached) = cache.borrow().get(&(color, bg)) {
+            return cached;
+        }
+        let result = compute_readable_color_on(color, bg);
+        let mut map = cache.borrow_mut();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert((color, bg), result);
+        result
+    })
+}
+
+fn compute_readable_color_on(color: u32, bg: u32) -> u32 {
     if contrast_ratio(color, bg) >= MIN_NAME_CONTRAST {
         return color;
     }
@@ -1631,17 +1650,24 @@ fn resolved_paint<'a>(
         .or(author.paint.as_ref())
 }
 
-/// Prepend the resolved badge unless its ID is already on the author. Both the
-/// optional badge and platform badges stay borrowed until their elements build.
-fn resolved_badges<'a>(
-    author: &'a Author,
+/// Prepend the resolved badge unless its ID is already in `badges`.
+fn resolved_badges_slice<'a>(
+    badges: &'a [Badge],
     cosmetics: Option<&'a bks_emotes::Cosmetics>,
 ) -> impl Iterator<Item = &'a Badge> {
     cosmetics
         .and_then(|c| c.badge.as_ref())
-        .filter(|badge| !author.badges.iter().any(|existing| existing.id == badge.id))
+        .filter(|badge| !badges.iter().any(|existing| existing.id == badge.id))
         .into_iter()
-        .chain(author.badges.iter())
+        .chain(badges.iter())
+}
+
+#[cfg(test)]
+fn resolved_badges<'a>(
+    author: &'a Author,
+    cosmetics: Option<&'a bks_emotes::Cosmetics>,
+) -> impl Iterator<Item = &'a Badge> {
+    resolved_badges_slice(&author.badges, cosmetics)
 }
 
 /// One chat message as a wrapping row: platform · time · name · tokens. When
@@ -1885,44 +1911,43 @@ pub fn render_message(
         .source
         .as_ref()
         .and_then(|source| bks_twitch::shared_source(&source.id));
-    let relayed_author = msg.source.as_ref().map(|_| Author {
-        badges: shared_source
+    let relayed_badges = msg.source.as_ref().map(|_| {
+        shared_source
             .as_ref()
             .map(|source| source.resolve_badges(&msg.author.badges))
-            .unwrap_or_default(),
-        ..msg.author.clone()
+            .unwrap_or_default()
     });
-    let author_badges: Vec<gpui::AnyElement> =
-        resolved_badges(relayed_author.as_ref().unwrap_or(&msg.author), cosmetics)
-            .enumerate()
-            .map(|(i, badge)| {
-                let image = animated_img(ids.badge(i), badge.url.clone(), px(scale.badge));
-                // Twitch fills the badge title; Kick leaves it None (no tooltip yet).
-                // When present, hovering shows a larger preview + the title.
-                let tip = badge.title.clone().map(|title| {
-                    (
-                        SharedString::from(badge.url.clone()),
-                        SharedString::from(title),
-                    )
-                });
-                image_line_box(scale, scale.badge)
-                    .id(ids.badge(i))
-                    .mr_1()
-                    .when_some(tip, |b, (url, title)| {
-                        b.tooltip(move |window, cx| {
-                            image_tooltip(
-                                url.clone(),
-                                title.clone(),
-                                TOOLTIP_BADGE_PREVIEW_HEIGHT,
-                                window,
-                                cx,
-                            )
-                        })
+    let badge_slice: &[Badge] = relayed_badges.as_deref().unwrap_or(&msg.author.badges);
+    let author_badges: Vec<gpui::AnyElement> = resolved_badges_slice(badge_slice, cosmetics)
+        .enumerate()
+        .map(|(i, badge)| {
+            let image = animated_img(ids.badge(i), badge.url.clone(), px(scale.badge));
+            // Twitch fills the badge title; Kick leaves it None (no tooltip yet).
+            // When present, hovering shows a larger preview + the title.
+            let tip = badge.title.clone().map(|title| {
+                (
+                    SharedString::from(badge.url.clone()),
+                    SharedString::from(title),
+                )
+            });
+            image_line_box(scale, scale.badge)
+                .id(ids.badge(i))
+                .mr_1()
+                .when_some(tip, |b, (url, title)| {
+                    b.tooltip(move |window, cx| {
+                        image_tooltip(
+                            url.clone(),
+                            title.clone(),
+                            TOOLTIP_BADGE_PREVIEW_HEIGHT,
+                            window,
+                            cx,
+                        )
                     })
-                    .child(image)
-                    .into_any_element()
-            })
-            .collect();
+                })
+                .child(image)
+                .into_any_element()
+        })
+        .collect();
 
     // The left-side moderation-button strip. The view supplies the context only
     // when the strip should show on this row (visibility mode + hover tracking
