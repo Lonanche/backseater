@@ -102,16 +102,36 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
 
         match watch_live_chat(&source, &video_id, &tx).await {
             Ok(Outcome::StreamEnded) => {
-                offline_sent = true;
-                let last = crate::streams::fetch_last_stream(&source).await;
-                let _ = tx.send(offline_live(last)).await;
-                // A fixed video URL (`watch?v=...`) will never go live again
-                // once ended; stop polling instead of re-bootstrapping every 15s.
+                if !offline_sent {
+                    offline_sent = true;
+                    let last = crate::streams::fetch_last_stream(&source).await;
+                    let _ = tx.send(offline_live(last)).await;
+                }
+                // A fixed video URL (`watch?v=...`) whose live broadcast has
+                // actually ended will never go live again; stop polling.
                 if fixed_video {
                     tx.closed().await;
                     return Ok(());
                 }
                 if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                    return Ok(());
+                }
+            }
+            Ok(Outcome::NotLive) => {
+                // No live chat continuation yet: could be an ended VOD or an
+                // upcoming scheduled broadcast. Emit offline once and poll
+                // slowly for fixed videos so scheduled streams still connect.
+                if !offline_sent {
+                    offline_sent = true;
+                    let last = crate::streams::fetch_last_stream(&source).await;
+                    let _ = tx.send(offline_live(last)).await;
+                }
+                let wait = if fixed_video {
+                    OFFLINE_RETRY * 4
+                } else {
+                    OFFLINE_RETRY
+                };
+                if sleep_or_stop(&tx, wait).await {
                     return Ok(());
                 }
             }
@@ -128,8 +148,10 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
 
 /// Why the inner watch loop returned.
 enum Outcome {
-    /// The live session ended (continuation gone, broadcast offline) — wait for next.
+    /// A live session ran and ended (continuation gone, broadcast offline).
     StreamEnded,
+    /// The video currently has no live chat (VOD, ended, or upcoming stream).
+    NotLive,
     /// The UI dropped the stream; stop entirely.
     Stopped,
 }
@@ -146,8 +168,8 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
     let live_chat_renderer =
         &next["contents"]["twoColumnWatchNextResults"]["conversationBar"]["liveChatRenderer"];
     let Some(continuation) = initial_continuation(live_chat_renderer) else {
-        // No live chat continuation → not a live stream (VOD/ended).
-        return Ok(Outcome::StreamEnded);
+        // No live chat continuation → VOD, ended, or scheduled/upcoming stream.
+        return Ok(Outcome::NotLive);
     };
 
     let owner_id = live_owner_channel_id(&next).unwrap_or_default();

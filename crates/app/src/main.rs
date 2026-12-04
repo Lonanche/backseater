@@ -876,6 +876,14 @@ impl BackseaterApp {
         }
     }
 
+    /// Flushes any debounced layout save immediately (called on window close so
+    /// a quit within 250ms of dragging a divider doesn't lose the final layout).
+    fn flush_layout_save(&mut self, cx: &mut Context<Self>) {
+        if self.layout_save_task.take().is_some() {
+            self.persist(cx);
+        }
+    }
+
     fn add_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let config = TabConfig::empty();
         let mentions = self.tab_mentions(&config);
@@ -3089,6 +3097,7 @@ fn main() {
             // falling back to defaults when nothing is saved or the saved
             // display is gone.
             let options = cx.update(window_state::main_window_options);
+            let mut app_weak = None;
             let handle = cx
                 .open_window(options, |window, cx| {
                     // Pick emote image sizes for this display's DPI:
@@ -3097,6 +3106,7 @@ fn main() {
                     let scale = if window.scale_factor() > 1.25 { 2 } else { 1 };
                     bks_core::set_preferred_scale(scale);
                     let app = cx.new(|cx| BackseaterApp::new(window, cx));
+                    app_weak = Some(app.downgrade());
                     cx.new(|cx| Root::new(app, window, cx).bg(cx.theme().background))
                 })
                 .expect("failed to open window");
@@ -3106,10 +3116,13 @@ fn main() {
             let main_id = gpui::AnyWindowHandle::from(handle).window_id();
             cx.update(|cx| {
                 cx.on_window_closed(move |cx, id| {
-                    // A close can outrun the debounced bounds save; write the
-                    // final position now (also catches quit, right below).
+                    // A close can outrun debounced saves; flush window bounds
+                    // and any pending divider-drag layout now.
                     window_state::flush();
                     if id == main_id {
+                        if let Some(app) = app_weak.as_ref().and_then(WeakEntity::upgrade) {
+                            app.update(cx, |app, cx| app.flush_layout_save(cx));
+                        }
                         cx.quit();
                     }
                 })
