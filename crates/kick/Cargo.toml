@@ -31,3 +31,6 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # The dep tree has both `ring` and `aws-lc-rs`, so rustls can't auto-pick a
 # crypto provider; we install `ring` explicitly before connecting (see connector).
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+tracing-subscriber = { workspace = true, features = ["env-filter"] }

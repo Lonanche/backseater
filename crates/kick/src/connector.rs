@@ -45,7 +45,7 @@ impl ChatSource for KickSource {
         // (bounded by `last_seen`, parsed as live — see `run_client`).
         tokio::spawn(async move {
             let connection = async {
-                let mut attempt: u32 = 0;
+                let mut outage = Outage::default();
                 let mut first_attempt = true;
                 // When the last chat message arrived — the `after` bound for a
                 // reconnect's gap-fill (everything since was missed).
@@ -62,20 +62,10 @@ impl ChatSource for KickSource {
                     if tx.is_closed() {
                         break; // tab gone — no retry
                     }
-                    // A socket that ends without a close reason still needs a
-                    // reconnect, even though there is no error to show.
-                    let err = result.err();
-                    // A connection that held for a while is a fresh outage, not a
-                    // continuation of the previous backoff.
-                    if started.elapsed() > std::time::Duration::from_secs(60) {
-                        attempt = 0;
-                    }
-                    let delay = bks_core::reconnect_delay(attempt);
-                    match (&err, attempt) {
-                        // First failure of an outage is user-visible; the retries
-                        // behind it are just logged so a flapping network doesn't
-                        // fill the chat with error rows.
-                        (Some(err), 0) => {
+                    let held = started.elapsed();
+                    let (delay, report) = outage.next(held, result.is_err());
+                    match (result, report) {
+                        (Err(err), Report::Show) => {
                             let _ = tx
                                 .send(ChatEvent::Error(format!(
                                     "kick error: {err:#} — reconnecting in {}s",
@@ -83,14 +73,14 @@ impl ChatSource for KickSource {
                                 )))
                                 .await;
                         }
-                        (Some(err), _) => {
-                            tracing::warn!("kick reconnect attempt {attempt} failed: {err:#}")
-                        }
-                        (None, _) => {
+                        (Err(err), Report::Log) => tracing::warn!(
+                            "kick connection to {channel} ended after {}s: {err:#}; reconnecting",
+                            held.as_secs()
+                        ),
+                        (Ok(()), _) => {
                             tracing::warn!("kick connection to {channel} closed; reconnecting")
                         }
                     }
-                    attempt += 1;
                     tokio::time::sleep(delay).await;
                 }
             };
@@ -101,6 +91,47 @@ impl ChatSource for KickSource {
         });
 
         Ok(rx)
+    }
+}
+
+/// A connection that stayed up this long was healthy, so its end starts a new
+/// outage rather than continuing the previous backoff.
+const HEALTHY_CONNECTION: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    /// Post an error row in chat.
+    Show,
+    /// Log only.
+    Log,
+}
+
+/// Reconnect pacing and what to tell the user. Kick's servers reset healthy
+/// sockets now and then (kick.com reconnects silently too), and the reconnect
+/// gap-fills from history, so a drop after a healthy connection is only logged.
+/// A connect that fails is shown once per outage; the retries behind it are
+/// logged so a flapping network doesn't fill the chat with error rows.
+#[derive(Default)]
+struct Outage {
+    attempt: u32,
+    shown: bool,
+}
+
+impl Outage {
+    fn next(&mut self, held: std::time::Duration, failed: bool) -> (std::time::Duration, Report) {
+        let healthy = held >= HEALTHY_CONNECTION;
+        if healthy {
+            *self = Self::default();
+        }
+        let delay = bks_core::reconnect_delay(self.attempt);
+        self.attempt += 1;
+        let report = if failed && !healthy && !self.shown {
+            self.shown = true;
+            Report::Show
+        } else {
+            Report::Log
+        };
+        (delay, report)
     }
 }
 
@@ -1576,6 +1607,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ev.custom_message.as_deref(), Some("hi [emote:1:x]"));
+    }
+
+    #[test]
+    fn healthy_drops_reconnect_quietly_and_failed_connects_show_once() {
+        use std::time::Duration;
+        let mut outage = Outage::default();
+        let long = Duration::from_secs(30 * 60);
+        let short = Duration::from_secs(1);
+        // A long-lived socket reset by the server: quick, quiet reconnect.
+        assert_eq!(
+            outage.next(long, true),
+            (Duration::from_secs(2), Report::Log)
+        );
+        // That reconnect fails: shown once, then backed off quietly.
+        assert_eq!(
+            outage.next(short, true),
+            (Duration::from_secs(4), Report::Show)
+        );
+        assert_eq!(
+            outage.next(short, true),
+            (Duration::from_secs(8), Report::Log)
+        );
+        // Recovered and held again: the next outage can show its first failure.
+        assert_eq!(outage.next(long, true).1, Report::Log);
+        assert_eq!(outage.next(short, true).1, Report::Show);
+        // A failed first connect is shown straight away.
+        let mut fresh = Outage::default();
+        assert_eq!(
+            fresh.next(short, true),
+            (Duration::from_secs(2), Report::Show)
+        );
+        // A clean close is never an error row.
+        assert_eq!(Outage::default().next(short, false).1, Report::Log);
     }
 
     #[test]

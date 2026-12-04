@@ -1,10 +1,18 @@
 //! Read-only smoke test of the same Kick connector used by the desktop app.
+//! Connector warnings (quiet reconnects included) print with timestamps;
+//! `RUST_LOG` overrides the default `bks_kick=warn`.
 use bks_kick::KickSource;
 use bks_platform::{ChatEvent, ChatSource};
 use std::{collections::HashSet, process::ExitCode, time::Duration};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<ExitCode> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "bks_kick=warn".into()),
+        )
+        .init();
     let channel = std::env::args().nth(1).ok_or_else(|| {
         anyhow::anyhow!(
             "Usage: cargo run -p bks-kick --example read_kick_chat -- <channel> [seconds]"
@@ -14,7 +22,7 @@ async fn main() -> anyhow::Result<ExitCode> {
         .nth(2)
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(60)
-        .clamp(1, 300);
+        .clamp(1, 12 * 60 * 60);
     let mut stream = KickSource::new().join(&channel).await?;
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
@@ -43,7 +51,7 @@ async fn main() -> anyhow::Result<ExitCode> {
             }
             Some(ChatEvent::Error(error)) => {
                 errors += 1;
-                eprintln!("{error}");
+                tracing::error!("chat error row: {error}");
             }
             None => break,
             _ => {}
