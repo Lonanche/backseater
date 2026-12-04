@@ -652,8 +652,9 @@ platform = implement one trait + one message builder, with zero UI changes**.
   title is "Backseater - {active tab}", set in `BackseaterApp::render` (memoized in `window_title`,
   so select/rename/close/restore are all covered with no per-call-site hooks).
 - **Windows installer + auto-update (Velopack)**: `.github/workflows/ci.yml` **auto-releases** —
-  on every push to main (after formatting, clippy + tests pass) a serialized release job checks whether the workspace version in
-  `Cargo.toml` has a GitHub release yet; if not it packs the exe with the `vpk` CLI
+  on every push to main a `build` job (parallel with the `clippy`/`test` jobs) checks whether the workspace version in
+  `Cargo.toml` has a GitHub release yet; if not it builds the optimized exe, and once clippy + tests pass a
+  serialized `publish` job re-checks and packs the exe with the `vpk` CLI
   (`Backseater-win-Setup.exe` + portable zip + delta packages) and publishes to **GitHub
   Releases** (the `vX.Y.Z` tag is created by the publish — never push tags by hand). The in-app
   updater (`app/src/updater.rs`) reads the same feed via the `velopack` crate's `GithubSource`. `updater::startup()` (`VelopackApp::build().run()`) is the **first line

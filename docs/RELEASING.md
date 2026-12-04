@@ -3,9 +3,10 @@
 Releases are built with [Velopack](https://velopack.io) and published to GitHub Releases
 **automatically by CI** (`.github/workflows/ci.yml`): every push to `main` runs formatting,
 Clippy, and tests using the same `scripts/check.ps1` and pinned Rust toolchain as local
-development. After validation, a separate release job checks whether the workspace version
-in `Cargo.toml` already has a GitHub release. If it doesn't, the job builds the optimized
-executable, packs the Windows installer, and publishes it. The `vX.Y.Z` tag is created
+development. Clippy, tests, and a release build run as parallel jobs. The build job checks
+whether the workspace version in `Cargo.toml` already has a GitHub release; if it doesn't, it
+builds the optimized executable alongside validation, and once Clippy and tests pass a publish
+job packs the Windows installer and publishes it. The `vX.Y.Z` tag is created
 by the publish step; tags are never pushed by hand. The app updates itself from the published
 releases (banner appears when a new version has been downloaded; it also applies pending updates
 on the next launch).
@@ -29,19 +30,18 @@ On green, the release appears at `https://github.com/Lonanche/backseater/release
 
 Once the version has been published, later pushes skip the optimized build and packaging.
 PRs only run validation, and new pushes cancel obsolete runs for the same PR.
-Release jobs are serialized and never cancel an active publication. The version check runs
-inside that serialization slot, so a waiting job sees releases published by an earlier job.
-GitHub retains only the newest pending release job when several pushes queue up; let a
-release finish before bumping to another version that must be published separately.
+Publish jobs are serialized and never cancel an active publication. The publish job re-checks
+the version inside that serialization slot, so a waiting job sees releases published by an
+earlier job. GitHub retains only the newest pending publish job when several pushes queue up;
+let a release finish before bumping to another version that must be published separately.
 Only a 404 from the release lookup means the version is unpublished; other API failures
 stop the job.
 
-Validation and release builds have separate dependency caches. Validation restores a
-fallback cache on a miss and saves partial work there on failure; only a successful check
-run populates the main cache. This prevents a failed Clippy run from leaving an immutable
-cache that never acquires compiled test dependencies. A first successful run on a new key
-may save both caches; subsequent exact hits only use the main cache. Release dependencies
-are saved even if packaging or publication fails. All Clippy, test, and release commands
+Clippy, tests, and the release build each have their own dependency cache. Clippy and test
+caches are only saved by successful runs on `main`; PRs restore them read-only. Release
+dependencies are saved even if the build fails. GitHub evicts caches unused for 7 days, so a
+twice-weekly scheduled run (validation plus a release build, never a publish) keeps all three
+warm between releases. CI compiles debug and test builds without debug info. All Clippy, test, and release commands
 use `--locked`; an outdated lockfile must be fixed locally. Release notes are checked before
 the optimized build starts.
 

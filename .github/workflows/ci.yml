@@ -1,12 +1,23 @@
-# CI + auto-release. Every push/PR runs formatting, clippy and tests. On main,
-# a separate job builds and publishes the Windows installer only when the
-# workspace version in Cargo.toml has no GitHub release — so releasing is just:
-# bump the version (append -beta.N for a beta pre-release), update
-# CHANGELOG.md, commit, push. The vX.Y.Z tag is created by the publish step;
-# tags are never pushed by hand. A failed build releases nothing.
+# CI + auto-release. Every push/PR runs formatting, Clippy and tests. On main,
+# the Windows installer is built and published only when the workspace version
+# in Cargo.toml has no GitHub release — so releasing is just: bump the version
+# (append -beta.N for a beta pre-release), update CHANGELOG.md, commit, push.
+# The vX.Y.Z tag is created by the publish step; tags are never pushed by hand.
+# A failed build releases nothing.
+#
+# Job layout (all on separate runners, so the slow parts overlap):
+#
+#   clippy ─┐
+#   test   ─┼─> publish   (only when build reports an unreleased version)
+#   build  ─┘
+#
+# `build` compiles the optimized exe in parallel with validation and hands it
+# to `publish` as an artifact; `publish` still only runs once Clippy and the
+# tests pass, so a red run publishes nothing.
 #
 # Releases ship unsigned. If code signing is added later, it slots in at two
-# points: backseater.exe before `vpk pack`, and the Setup.exe after it.
+# points: backseater.exe before `vpk pack` (in publish), and the Setup.exe
+# after it.
 
 name: CI
 
@@ -14,110 +25,114 @@ on:
   push:
     branches: [main]
   pull_request:
+  # GitHub evicts caches unused for 7 days, and releases are often further
+  # apart than that. A twice-weekly run touches the validation and release
+  # caches so a release push starts warm. Scheduled runs never publish.
+  schedule:
+    - cron: '17 5 * * 1,4'
 
 permissions:
   contents: read
+
+# New pushes to a PR cancel its obsolete run; main runs never cancel each other
+# (each has its own run_id group; publication is serialized separately below).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
     shell: pwsh
 
+env:
+  # CI never reads debug info. Skipping it makes debug/test compiles and links
+  # (PDB generation on MSVC) noticeably faster and the test cache much smaller;
+  # panic messages still report file:line. Release builds are unaffected.
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  # bks-kick's `wreq` compiles BoringSSL from source: NASM for its x64
+  # assembly (setup-nasm below), libclang for bindgen (LLVM is preinstalled).
+  LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
+
 jobs:
-  test:
+  check:
+    name: ${{ matrix.check }}
     runs-on: windows-latest
-    concurrency:
-      group: ${{ github.workflow }}-test-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      # Report both Clippy and test results even if one of them fails.
+      fail-fast: false
+      matrix:
+        check: [clippy, test]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install the repository Rust toolchain
         run: |
-          rustup show
+          rustup toolchain install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo --version
 
       - name: Check formatting
+        if: matrix.check == 'clippy'
         run: ./scripts/check.ps1 -Check fmt
 
-      # bks-kick's `wreq` compiles BoringSSL from source: NASM for its x64
-      # assembly, libclang for bindgen (LLVM is preinstalled on the runner).
       - uses: ilammy/setup-nasm@v1
-      - name: Point bindgen at the runner's libclang
-        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
 
+      # One cache per check: Clippy only produces metadata, tests need full
+      # codegen, so they share nothing useful. Only main saves (PRs restore
+      # main's cache read-only), which keeps PR runs from spending minutes
+      # uploading caches that main can never use. The toolchain is pinned in
+      # rust-toolchain.toml (already part of the key), so the runner-env hash
+      # is dropped — it changed between otherwise identical runs and caused
+      # needless misses.
       - uses: Swatinem/rust-cache@v2
-        id: check-cache
-        # rust-cache exports this globally; keep each post hook's policy scoped
-        # to its own step when two cache instances share the job.
-        env:
-          CACHE_ON_FAILURE: 'false'
         with:
-          shared-key: checks
-          cache-on-failure: false
+          shared-key: ${{ matrix.check }}
+          add-rust-environment-hash-key: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # A failed Clippy run has no compiled test dependencies yet. Keep that
-      # partial cache separate so it cannot occupy the immutable complete key.
-      - uses: Swatinem/rust-cache@v2
-        if: steps.check-cache.outputs.cache-hit != 'true'
-        env:
-          CACHE_ON_FAILURE: 'true'
-        with:
-          shared-key: checks-partial
-          cache-on-failure: true
+      - name: ${{ matrix.check == 'clippy' && 'Clippy' || 'Unit and headless GUI tests' }}
+        run: ./scripts/check.ps1 -Check ${{ matrix.check }}
 
-      - name: Clippy
-        run: ./scripts/check.ps1 -Check clippy
-      - name: Unit and headless GUI tests
-        run: ./scripts/check.ps1 -Check test
-
-  release:
-    needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  build:
+    if: github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: windows-latest
-    permissions:
-      contents: write
-    concurrency:
-      group: ${{ github.workflow }}-release
-      cancel-in-progress: false
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+      pre: ${{ steps.version.outputs.pre }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      # Check inside the concurrency slot so another run cannot publish the
-      # same version between this decision and the upload.
+      # Not authoritative — publish re-checks inside its serialized slot. This
+      # just skips the optimized build when the version is already out.
       - name: Check for an unreleased version
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release-version.ps1
+
+      # A push of an unreleased version builds and publishes. A scheduled run
+      # only builds, to keep the release cache warm.
+      - name: Decide what to run
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          EXISTS: ${{ steps.version.outputs.exists }}
         run: |
-          $m = @(Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$')
-          if ($m.Count -ne 1) { throw 'Expected one workspace version in Cargo.toml' }
-          $v = $m.Matches[0].Groups[1].Value
-          $headers = @{
-            Authorization = "Bearer $env:GH_TOKEN"
-            Accept = 'application/vnd.github+json'
-            'X-GitHub-Api-Version' = '2022-11-28'
-          }
-          try {
-            $null = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/v$v" -Headers $headers
-            $exists = 'true'
-          }
-          catch {
-            if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
-            $exists = 'false'
-          }
-          echo "version=$v" >> $env:GITHUB_OUTPUT
-          echo "pre=$(if ($v.Contains('-')) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
-          echo "exists=$exists" >> $env:GITHUB_OUTPUT
+          $release = $env:EVENT -eq 'push' -and $env:EXISTS -eq 'false'
+          $build = $release -or $env:EVENT -eq 'schedule'
+          "release=$("$release".ToLower())" >> $env:GITHUB_OUTPUT
+          "build=$("$build".ToLower())" >> $env:GITHUB_OUTPUT
 
       # The version's "## vX.Y.Z" section of CHANGELOG.md becomes the release
       # notes. A pre-release version (0.3.0-beta.1) falls back to its stable
       # section (## v0.3.0) — betas inherit the upcoming version's notes, so
       # the changelog keeps one section per stable version, no beta sections.
+      # Runs before the optimized build so a missing section fails fast.
       - name: Extract release notes
-        if: steps.version.outputs.exists == 'false'
+        if: steps.plan.outputs.release == 'true'
         run: |
           $content = Get-Content CHANGELOG.md -Raw
           function Find-Notes($header) {
@@ -134,34 +149,70 @@ jobs:
           Set-Content notes.md $notes -Encoding utf8
 
       - name: Install the repository Rust toolchain
-        if: steps.version.outputs.exists == 'false'
+        if: steps.plan.outputs.build == 'true'
         run: |
-          rustup show
+          rustup toolchain install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo --version
 
       - uses: ilammy/setup-nasm@v1
-        if: steps.version.outputs.exists == 'false'
-      - name: Point bindgen at the runner's libclang
-        if: steps.version.outputs.exists == 'false'
-        run: echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+        if: steps.plan.outputs.build == 'true'
 
       - uses: Swatinem/rust-cache@v2
-        if: steps.version.outputs.exists == 'false'
+        if: steps.plan.outputs.build == 'true'
         with:
           shared-key: release
+          add-rust-environment-hash-key: false
           cache-on-failure: true
 
       # The built-in Google OAuth client for YouTube login is compiled in
       # (bks-auth `option_env!`); unset secrets just mean no built-in client.
       - name: Build release executable
-        if: steps.version.outputs.exists == 'false'
+        if: steps.plan.outputs.build == 'true'
         env:
           BKS_BUILTIN_YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           BKS_BUILTIN_YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
         run: ./scripts/check.ps1 -Check release
+
+      - uses: actions/upload-artifact@v5
+        if: steps.plan.outputs.release == 'true'
+        with:
+          name: release
+          path: |
+            target/release/backseater.exe
+            notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    if: needs.build.outputs.release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: ${{ github.workflow }}-release
+      cancel-in-progress: false
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      # Re-check inside the concurrency slot so another run cannot publish the
+      # same version between this decision and the upload.
+      - name: Check the version is still unreleased
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release-version.ps1
+
+      # Restores target/release/backseater.exe and notes.md from build.
+      - uses: actions/download-artifact@v5
+        if: steps.version.outputs.exists == 'false'
+        with:
+          name: release
 
       # Assets and the icon are embedded in the exe, so the install payload is
       # the single binary.
@@ -179,7 +230,7 @@ jobs:
       # the very first release has nothing to download, which is fine.
       - name: Download previous release
         if: steps.version.outputs.exists == 'false'
-        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }} ${{ steps.version.outputs.pre == 'true' && '--pre' || '' }}
+        run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ secrets.GITHUB_TOKEN }} ${{ needs.build.outputs.pre == 'true' && '--pre' || '' }}
         continue-on-error: true
 
       - name: Build installer
@@ -187,7 +238,7 @@ jobs:
         run: >
           vpk pack
           --packId Backseater
-          --packVersion ${{ steps.version.outputs.version }}
+          --packVersion ${{ env.VERSION }}
           --packDir publish
           --mainExe backseater.exe
           --packTitle Backseater
@@ -202,6 +253,6 @@ jobs:
           --repoUrl https://github.com/${{ github.repository }}
           --token ${{ secrets.GITHUB_TOKEN }}
           --publish
-          --releaseName "Backseater ${{ steps.version.outputs.version }}"
-          --tag v${{ steps.version.outputs.version }}
-          ${{ steps.version.outputs.pre == 'true' && '--pre' || '' }}
+          --releaseName "Backseater ${{ env.VERSION }}"
+          --tag v${{ env.VERSION }}
+          ${{ needs.build.outputs.pre == 'true' && '--pre' || '' }}
