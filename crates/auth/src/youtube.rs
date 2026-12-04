@@ -47,10 +47,19 @@ const SCOPE: &str = "https://www.googleapis.com/auth/youtube.force-ssl";
 const STORE_NAME: &str = "youtube_credentials";
 
 /// A Google OAuth desktop client (id + its non-confidential secret).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoogleClient {
     pub id: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for GoogleClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleClient")
+            .field("id", &self.id)
+            .field("secret", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl GoogleClient {
@@ -61,7 +70,7 @@ impl GoogleClient {
 
 /// A logged-in YouTube session. Access tokens last ~1h, so the refresh token +
 /// the client that minted it are kept to renew them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     pub access_token: String,
     pub refresh_token: String,
@@ -71,6 +80,19 @@ pub struct Credentials {
     pub channel_id: String,
     pub channel_title: String,
     pub client: GoogleClient,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("channel_id", &self.channel_id)
+            .field("channel_title", &self.channel_title)
+            .field("client", &self.client)
+            .finish()
+    }
 }
 
 /// The client to log in with: the env override if set, else the built-in one
@@ -127,7 +149,7 @@ pub async fn login(client: GoogleClient) -> anyhow::Result<Credentials> {
         params
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| percent_decode(v))
+            .map(|(_, v)| v.clone())
     };
     if let Some(err) = get("error") {
         return Err(anyhow!("Google refused the login: {err}"));
@@ -265,33 +287,6 @@ fn code_challenge(verifier: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
-/// Decodes `%XX` escapes and `+` in a redirect query value (Google's codes
-/// contain `/`, sent as `%2F`).
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-                match u8::from_str_radix(hex, 16) {
-                    Ok(b) => {
-                        out.push(b);
-                        i += 3;
-                        continue;
-                    }
-                    Err(_) => out.push(b'%'),
-                }
-            }
-            b'+' => out.push(b' '),
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 pub fn save(creds: &Credentials) -> anyhow::Result<()> {
     crate::store::save_secret(STORE_NAME, creds)
 }
@@ -310,9 +305,9 @@ mod tests {
 
     #[test]
     fn decodes_google_codes() {
-        assert_eq!(percent_decode("4%2F0AbC-d_e"), "4/0AbC-d_e");
-        assert_eq!(percent_decode("a+b%20c"), "a b c");
-        assert_eq!(percent_decode("trailing%2"), "trailing%2");
+        assert_eq!(server::percent_decode("4%2F0AbC-d_e"), "4/0AbC-d_e");
+        assert_eq!(server::percent_decode("a+b%20c"), "a b c");
+        assert_eq!(server::percent_decode("trailing%2"), "trailing%2");
     }
 
     #[test]

@@ -22,9 +22,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    fill, px, quad, App, BorderStyle, Bounds, ElementId, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText, TextLayout,
-    Window,
+    fill, px, quad, App, BorderStyle, Bounds, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, Window,
 };
 
 #[cfg(test)]
@@ -207,8 +206,8 @@ impl Selection {
     fn range_for(&self, ordinal: usize) -> Option<Range<usize>> {
         let inner = self.0.borrow();
         let (start, end) = Self::ordered(&inner)?;
-        let len = inner.tokens.get(&ordinal)?.text.len();
-        let (from, to) = token_span(ordinal, start, end, len)?;
+        let text = inner.tokens.get(&ordinal)?.text.as_ref();
+        let (from, to) = token_span(ordinal, start, end, text)?;
         (from < to).then_some(from..to)
     }
 
@@ -219,13 +218,51 @@ impl Selection {
         let Some((start, end)) = Self::ordered(&inner) else {
             return false;
         };
+        let Some(text) = inner.tokens.get(&ordinal).map(|t| t.text.as_ref()) else {
+            return false;
+        };
         // Any non-empty span means the (all-or-nothing) image is selected.
-        token_span(ordinal, start, end, self.text_len(&inner, ordinal))
-            .is_some_and(|(from, to)| from < to)
+        token_span(ordinal, start, end, text).is_some_and(|(from, to)| from < to)
     }
 
-    fn text_len(&self, inner: &SelectionInner, ordinal: usize) -> usize {
-        inner.tokens.get(&ordinal).map_or(0, |t| t.text.len())
+    /// Keeps selection endpoints aligned with their rows when rows are trimmed
+    /// from the front (`RemovedFront`). Clears the selection if either endpoint
+    /// was on the trimmed row.
+    pub fn on_remove_front(&self, stride: usize) {
+        let mut inner = self.0.borrow_mut();
+        let Some(anchor) = inner.anchor else { return };
+        let Some(cursor) = inner.cursor else { return };
+        if anchor.ordinal < stride || cursor.ordinal < stride {
+            inner.anchor = None;
+            inner.cursor = None;
+            inner.selecting = false;
+        } else {
+            inner.anchor = Some(Endpoint {
+                ordinal: anchor.ordinal - stride,
+                byte: anchor.byte,
+            });
+            inner.cursor = Some(Endpoint {
+                ordinal: cursor.ordinal - stride,
+                byte: cursor.byte,
+            });
+        }
+    }
+
+    /// Keeps selection endpoints aligned when a historical row is inserted at
+    /// `row_index` (`Inserted`). Endpoints at or after `row_index` shift down.
+    pub fn on_insert_row(&self, row_index: usize, stride: usize) {
+        let threshold = row_index.saturating_mul(stride);
+        let mut inner = self.0.borrow_mut();
+        if let Some(ep) = inner.anchor.as_mut() {
+            if ep.ordinal >= threshold {
+                ep.ordinal = ep.ordinal.saturating_add(stride);
+            }
+        }
+        if let Some(ep) = inner.cursor.as_mut() {
+            if ep.ordinal >= threshold {
+                ep.ordinal = ep.ordinal.saturating_add(stride);
+            }
+        }
     }
 
     /// Hit-tests a window point to the nearest endpoint. Prefers a token whose
@@ -233,18 +270,14 @@ impl Selection {
     /// are laid out.
     fn hit(&self, point: Point<Pixels>) -> Option<Endpoint> {
         let inner = self.0.borrow();
-        inner
-            .tokens
-            .iter()
-            .map(|(&ordinal, info)| {
-                let endpoint = Endpoint {
-                    ordinal,
-                    byte: info.index_for_position(point),
-                };
-                (endpoint, distance_to_bounds(info.bounds(), point))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(endpoint, _)| endpoint)
+        let (&ordinal, info) = inner.tokens.iter().min_by(|a, b| {
+            distance_to_bounds(a.1.bounds(), point)
+                .total_cmp(&distance_to_bounds(b.1.bounds(), point))
+        })?;
+        Some(Endpoint {
+            ordinal,
+            byte: info.index_for_position(point),
+        })
     }
 
     /// Begins a selection at `point` (mouse down). Clears any prior selection.
@@ -297,30 +330,43 @@ impl Selection {
     }
 }
 
+/// Clamps a byte index to `text.len()` and backs up to a valid UTF-8 char
+/// boundary so slicing `&text[from..to]` can never panic even if endpoints
+/// drift onto a different token.
+fn clamp_char_boundary(text: &str, byte: usize) -> usize {
+    let mut i = byte.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 /// The selected byte sub-range `[from, to)` within token `ordinal`, clamped to
-/// `len`, given the selection's ordered endpoints — or `None` if the token lies
-/// outside the selection. The single source of truth for which bytes of a token
-/// are selected (highlighting, copy, and image hit-testing all use it).
+/// valid UTF-8 char boundaries in `text`, given the selection's ordered
+/// endpoints — or `None` if the token lies outside the selection. The single
+/// source of truth for which bytes of a token are selected (highlighting, copy,
+/// and image hit-testing all use it).
 fn token_span(
     ordinal: usize,
     start: Endpoint,
     end: Endpoint,
-    len: usize,
+    text: &str,
 ) -> Option<(usize, usize)> {
     if ordinal < start.ordinal || ordinal > end.ordinal {
         return None;
     }
+    let len = text.len();
     let from = if ordinal == start.ordinal {
-        start.byte
+        clamp_char_boundary(text, start.byte)
     } else {
         0
     };
     let to = if ordinal == end.ordinal {
-        end.byte
+        clamp_char_boundary(text, end.byte)
     } else {
         len
     };
-    Some((from.min(len), to.min(len)))
+    Some((from.min(to), to))
 }
 
 /// Pure copy-assembly: given selected tokens in ordinal order (with each token's
@@ -339,7 +385,7 @@ fn assemble_selection<'a>(
             out.push('\n');
         }
         first = false;
-        if let Some((from, to)) = token_span(ordinal, start, end, text.len()) {
+        if let Some((from, to)) = token_span(ordinal, start, end, text) {
             out.push_str(&text[from..to]);
         }
     }
@@ -405,7 +451,7 @@ impl IntoElement for SelectableText {
 
 impl Element for SelectableText {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
         Some(self.id.clone())
@@ -441,10 +487,9 @@ impl Element for SelectableText {
         state: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) {
         self.styled
             .prepaint(None, inspector_id, bounds, state, window, cx);
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
     }
 
     fn paint(
@@ -453,7 +498,7 @@ impl Element for SelectableText {
         inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         state: &mut Self::RequestLayoutState,
-        _hitbox: &mut Hitbox,
+        _prepaint: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -706,5 +751,15 @@ mod tests {
     fn emote_excluded_when_selection_ends_at_its_left_edge() {
         let t = [(0, "say ", true), (1, "Kappa", false)];
         assert_eq!(select(&t, at(0, 0), at(1, 0)), "say ");
+    }
+
+    #[test]
+    fn multibyte_utf8_mid_char_endpoints_clamp_without_panicking() {
+        // "😀" is 4 bytes, "日本語" is 9 bytes. Stale byte indices 1..5 or 2..2
+        // must snap to valid UTF-8 boundaries instead of panicking.
+        let t = [(0, "😀日本語", true)];
+        assert_eq!(select(&t, at(0, 1), at(0, 5)), "😀");
+        assert_eq!(select(&t, at(0, 2), at(0, 6)), "😀");
+        assert_eq!(select(&t, at(0, 5), at(0, 8)), "日");
     }
 }

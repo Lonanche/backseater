@@ -176,7 +176,9 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
         let started = std::time::Instant::now();
         let outcome = run_session(&auth, &mut channels, &mut commands).await;
         // Tell every channel's UI its feed went quiet (a reconnect will re-assert
-        // it if the subscription comes back).
+        // it if the subscription comes back). Keep `sub_ids` intact on Shutdown
+        // so the cleanup loop below can actually delete our active subscriptions.
+        let shutting_down = matches!(outcome, SessionOutcome::Shutdown);
         for ch in channels.values_mut() {
             if ch.moderate_active {
                 ch.moderate_active = false;
@@ -188,7 +190,9 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                     })
                     .await;
             }
-            ch.sub_ids.clear();
+            if !shutting_down {
+                ch.sub_ids.clear();
+            }
         }
         match outcome {
             SessionOutcome::Shutdown => break, // command sender dropped — task retired
@@ -201,7 +205,13 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                      retrying in 60s (the shared socket should keep us under it — \
                      a stale connection or another app may be holding slots)"
                 );
-                if sleep_or_shutdown(std::time::Duration::from_secs(60), &mut commands).await {
+                if sleep_or_shutdown(
+                    std::time::Duration::from_secs(60),
+                    &mut channels,
+                    &mut commands,
+                )
+                .await
+                {
                     break;
                 }
                 attempt = 0;
@@ -211,7 +221,13 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                 if started.elapsed() > std::time::Duration::from_secs(60) {
                     attempt = 0;
                 }
-                if sleep_or_shutdown(bks_core::reconnect_delay(attempt), &mut commands).await {
+                if sleep_or_shutdown(
+                    bks_core::reconnect_delay(attempt),
+                    &mut channels,
+                    &mut commands,
+                )
+                .await
+                {
                     break;
                 }
                 attempt += 1;
@@ -245,9 +261,15 @@ async fn run_session(
     channels: &mut HashMap<String, Channel>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> SessionOutcome {
-    let (ws, _) = match tokio_tungstenite::connect_async(EVENTSUB_URL).await {
-        Ok(ws) => ws,
-        Err(err) => return SessionOutcome::Transient(anyhow::Error::new(err)),
+    let (ws, _) = match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio_tungstenite::connect_async(EVENTSUB_URL),
+    )
+    .await
+    {
+        Ok(Ok(ws)) => ws,
+        Ok(Err(err)) => return SessionOutcome::Transient(anyhow::Error::new(err)),
+        Err(_) => return SessionOutcome::Transient(anyhow::anyhow!("EventSub connect timed out")),
     };
     let (mut write, mut read) = ws.split();
 
@@ -491,14 +513,35 @@ where
     }
 }
 
-/// Sleeps for `dur` but wakes early (returning `true`) if the command channel
-/// closes meanwhile, so a retired manager doesn't dawdle in a backoff sleep.
+/// Sleeps until `dur` elapses while still applying `Register`/`Unregister`
+/// commands to `channels` (so no channel is lost or leaked during backoff, and
+/// a tab open/close cannot abort the 60s 429 cooldown early). Returns `true`
+/// only when the command channel closes (shutdown).
 async fn sleep_or_shutdown(
     dur: std::time::Duration,
+    channels: &mut HashMap<String, Channel>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(dur) => false,
-        cmd = commands.recv() => cmd.is_none(),
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return false,
+            cmd = commands.recv() => match cmd {
+                None => return true,
+                Some(Command::Register { broadcaster_id, sink }) => {
+                    channels.insert(
+                        broadcaster_id,
+                        Channel {
+                            sink,
+                            sub_ids: Vec::new(),
+                            moderate_active: false,
+                        },
+                    );
+                }
+                Some(Command::Unregister { broadcaster_id }) => {
+                    channels.remove(&broadcaster_id);
+                }
+            },
+        }
     }
 }

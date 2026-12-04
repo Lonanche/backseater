@@ -574,6 +574,72 @@ pub fn matching(platform: Platform, stem: &str) -> Vec<CommandMatch> {
     matches
 }
 
+/// The safely-expanded result of a mod-button template. Command vs. plain-text
+/// classification and argument splitting happen *before* placeholder
+/// substitution (and substitution runs in a single pass), so an attacker-
+/// controlled username starting with `/`, containing spaces, or containing
+/// `{msg-id}` can never inject slash commands, split arguments, or re-expand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpandedModTemplate {
+    Command { cmd: String, args: Vec<String> },
+    Message(String),
+}
+
+/// Expands a mod-button `command` template against `user` and an optional
+/// `msg_id` (`None` from the usercard, which has no specific message).
+pub fn expand_mod_template(
+    command: &str,
+    user: &str,
+    msg_id: Option<&str>,
+) -> Option<ExpandedModTemplate> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        let msg = substitute_placeholders(trimmed, user, msg_id).replace(['\r', '\n'], " ");
+        return (!msg.trim().is_empty()).then_some(ExpandedModTemplate::Message(msg));
+    };
+    let mut parts = rest.split_whitespace();
+    let raw_cmd = parts.next()?;
+    let cmd = raw_cmd.to_lowercase();
+    let mut raw_args: Vec<&str> = parts.collect();
+    let has_placeholder =
+        trimmed.contains("{user}") || (msg_id.is_some() && trimmed.contains("{msg-id}"));
+    if !has_placeholder {
+        match implicit_target(&cmd) {
+            Some(ImplicitTarget::User) => raw_args.insert(0, "{user}"),
+            Some(ImplicitTarget::MessageId) if msg_id.is_some() => raw_args.insert(0, "{msg-id}"),
+            _ => {}
+        }
+    }
+    let args = raw_args
+        .into_iter()
+        .map(|arg| substitute_placeholders(arg, user, msg_id).replace(['\r', '\n'], " "))
+        .collect();
+    Some(ExpandedModTemplate::Command { cmd, args })
+}
+
+/// Single-pass replacement of `{user}` and (when `Some`) `{msg-id}`, never
+/// rescanning substituted values.
+fn substitute_placeholders(input: &str, user: &str, msg_id: Option<&str>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{user}") {
+            out.push_str(user);
+            rest = after;
+        } else if let (Some(id), Some(after)) = (msg_id, rest.strip_prefix("{msg-id}")) {
+            out.push_str(id);
+            rest = after;
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,5 +819,45 @@ mod tests {
             .iter()
             .any(|m| m.def.name == "usercard"));
         assert!(matching(Platform::Twitch, "nosuch").is_empty());
+    }
+
+    #[test]
+    fn expand_mod_template_prevents_command_and_placeholder_injection() {
+        // Plain-text template with a YouTube name starting with `/ban` stays a
+        // plain Message — never escalated into a slash command.
+        assert_eq!(
+            expand_mod_template("{user} please read the rules", "/ban victim", Some("m1")),
+            Some(ExpandedModTemplate::Message(
+                "/ban victim please read the rules".into()
+            ))
+        );
+        // A username containing `{msg-id}` is NOT re-expanded by a second pass.
+        assert_eq!(
+            expand_mod_template("hi {user} ({msg-id})", "a{msg-id}b", Some("m99")),
+            Some(ExpandedModTemplate::Message("hi a{msg-id}b (m99)".into()))
+        );
+        // Spaces inside `{user}` stay inside a single argument for slash cmds.
+        assert_eq!(
+            expand_mod_template("/timeout 600 spam", "bad user", Some("m1")),
+            Some(ExpandedModTemplate::Command {
+                cmd: "timeout".into(),
+                args: vec!["bad user".into(), "600".into(), "spam".into()],
+            })
+        );
+        // Implicit message-id target works on row buttons and is ignored on usercards.
+        assert_eq!(
+            expand_mod_template("/delete", "alice", Some("msg-42")),
+            Some(ExpandedModTemplate::Command {
+                cmd: "delete".into(),
+                args: vec!["msg-42".into()],
+            })
+        );
+        assert_eq!(
+            expand_mod_template("/delete", "alice", None),
+            Some(ExpandedModTemplate::Command {
+                cmd: "delete".into(),
+                args: vec![],
+            })
+        );
     }
 }

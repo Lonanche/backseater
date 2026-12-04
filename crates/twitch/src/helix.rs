@@ -534,14 +534,17 @@ impl Helix {
         let mut chatters = Vec::new();
         let mut total: Option<u64> = None;
         let mut cursor: Option<String> = None;
-        loop {
+        const MAX_CHATTER_PAGES: usize = 50;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_CHATTER_PAGES {
             let mut url = format!(
                 "{HELIX}/chat/chatters?broadcaster_id={broadcaster_id}\
                  &moderator_id={}&first=1000",
                 self.moderator_id
             );
             if let Some(c) = &cursor {
-                url.push_str(&format!("&after={c}"));
+                url.push_str("&after=");
+                url.push_str(&bks_core::encode_url_component(c));
             }
             let resp = self.get(url).send().await.context("chatters request")?;
             let status = resp.status();
@@ -566,7 +569,10 @@ impl Helix {
             total.get_or_insert(page.total);
             chatters.extend(page.data);
             cursor = page.pagination.cursor;
-            if cursor.is_none() {
+            let Some(next) = cursor.as_ref() else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
                 break;
             }
         }
@@ -579,9 +585,10 @@ impl Helix {
     /// Deletes a single message by id in `broadcaster`.
     pub async fn delete_message(&self, broadcaster: &str, message_id: &str) -> anyhow::Result<()> {
         let broadcaster_id = self.user_id(broadcaster).await?;
+        let encoded_id = bks_core::encode_url_component(message_id);
         let url = format!(
             "{HELIX}/moderation/chat?broadcaster_id={broadcaster_id}\
-             &moderator_id={}&message_id={message_id}",
+             &moderator_id={}&message_id={encoded_id}",
             self.moderator_id
         );
         let resp = self.delete(url).send().await.context("delete request")?;

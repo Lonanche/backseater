@@ -444,6 +444,14 @@ async fn run_session(
         }
     }
 
+    // Proactive IRC keepalive: if the read socket is completely silent for 180s
+    // (quiet channel or half-open TCP after OS sleep/wake), send a PING and
+    // reconnect if Twitch doesn't answer within 30s.
+    const IDLE_PING: std::time::Duration = std::time::Duration::from_secs(180);
+    const PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+    let mut ping_sent = false;
+    let mut read_deadline = tokio::time::Instant::now() + IDLE_PING;
+
     loop {
         tokio::select! {
             biased;
@@ -488,6 +496,8 @@ async fn run_session(
                 }
             },
             msg = read.recv() => {
+                ping_sent = false;
+                read_deadline = tokio::time::Instant::now() + IDLE_PING;
                 let msg = match msg.context("receiving message") {
                     Ok(m) => m,
                     Err(err) => return SessionOutcome::Transient(err),
@@ -495,6 +505,20 @@ async fn run_session(
                 if let Err(err) = handle_read(&mut read, &msg, channels).await {
                     return SessionOutcome::Transient(err);
                 }
+            }
+            _ = tokio::time::sleep_until(read_deadline) => {
+                if ping_sent {
+                    return SessionOutcome::Transient(anyhow::anyhow!(
+                        "Twitch IRC read connection timed out waiting for PONG"
+                    ));
+                }
+                if let Err(err) = read.send_raw("PING :backseater\r\n").await {
+                    return SessionOutcome::Transient(
+                        anyhow::Error::new(err).context("sending IRC keepalive PING"),
+                    );
+                }
+                ping_sent = true;
+                read_deadline = tokio::time::Instant::now() + PONG_GRACE;
             }
             // Drain the write client's incoming stream (USERSTATE/NOTICE responses
             // to our sends). `recv()` never resolves when there's no write client.
@@ -723,9 +747,23 @@ async fn send_message(
     let Some(ch) = channels.get(&channel_key(channel)) else {
         return;
     };
-    let mut pm = write.privmsg(channel, text);
+    // Strip CR/LF from all interpolated IRC fields so untrusted input can never
+    // inject raw IRC commands onto the authenticated write socket.
+    let clean_channel: String = channel
+        .chars()
+        .filter(|&c| c != '\r' && c != '\n')
+        .collect();
+    let clean_text = text.replace(['\r', '\n'], " ");
+    let mut pm = write.privmsg(&clean_channel, &clean_text);
+    let clean_reply;
     if let Some(id) = reply_parent_id {
-        pm = pm.reply_to(id);
+        clean_reply = id
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != ';' && c != ' ')
+            .collect::<String>();
+        if !clean_reply.is_empty() {
+            pm = pm.reply_to(&clean_reply);
+        }
     }
     if let Err(err) = pm.send().await {
         // The user's message didn't go out — show it, don't log it.

@@ -211,6 +211,15 @@ impl FeedList {
         })
         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
         .size_full();
+        let content: gpui::AnyElement =
+            if let Some(cache) = crate::image_cache::LruImageCache::try_shared(cx) {
+                gpui::image_cache(cache)
+                    .size_full()
+                    .child(content)
+                    .into_any_element()
+            } else {
+                content.into_any_element()
+            };
         list_body("mentions-feed", &self.state, font_size, content)
     }
 }

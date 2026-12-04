@@ -121,6 +121,9 @@ struct Entry {
     last_used: Instant,
     decoded_bytes: usize,
     pin: Arc<()>,
+    /// Views already awaiting a `Loading` slot's completion notification, so
+    /// secondary windows/tabs/cells get notified without spawning duplicate tasks.
+    waiters: Vec<(gpui::WindowId, gpui::EntityId)>,
 }
 
 struct ImagePin {
@@ -135,6 +138,7 @@ impl Entry {
             last_used: now,
             decoded_bytes: 0,
             pin: Arc::new(()),
+            waiters: Vec::new(),
         }
     }
 
@@ -641,11 +645,31 @@ async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<V
     }
     let bytes = fetch_bytes(url).await?;
     if let Some(path) = cache {
-        if let Err(err) = std::fs::write(&path, &bytes) {
+        if let Err(err) = write_cache_file_atomic(&path, &bytes) {
             tracing::warn!("image: disk write failed for {url}: {err:#}");
         }
     }
     Ok(bytes)
+}
+
+/// Writes a disk-cache entry via a sibling temp file + rename so concurrent
+/// readers never observe a half-written/truncated file.
+fn write_cache_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // On Windows, `rename` may fail if another reader/writer holds the
+            // target; clean up our temp file so it never lingers.
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+    }
 }
 
 /// One shared `reqwest::Client` for image downloads, with connection pooling +
@@ -745,10 +769,12 @@ impl ImageCache for LruImageCache {
                     Some(Err(err)) => {
                         tracing::warn!("image: load failed (will retry after cooldown): {err:#}");
                         entry.slot = Slot::Failed(now);
+                        entry.waiters.clear();
                         entry.mark_used(hash, now, window, cx);
                         return None;
                     }
                     Some(Ok(image)) => {
+                        entry.waiters.clear();
                         let added = entry.account_image(&image);
                         self.decoded_bytes += added;
                         if added > 0 {
@@ -756,7 +782,26 @@ impl ImageCache for LruImageCache {
                         }
                         return Some(Ok(image));
                     }
-                    None => return None,
+                    None => {
+                        // A second view/window hit an in-flight load: register
+                        // its view for notification on completion so cached
+                        // views (LogView, EmoteCell, popouts) don't stay blank.
+                        if let ImageCacheItem::Loading(task) = item {
+                            let entity = window.current_view();
+                            let waiter = (window.window_handle().window_id(), entity);
+                            if !entry.waiters.contains(&waiter) {
+                                entry.waiters.push(waiter);
+                                let task = task.clone();
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        _ = task.await;
+                                        cx.on_next_frame(move |_, cx| cx.notify(entity));
+                                    })
+                                    .detach();
+                            }
+                        }
+                        return None;
+                    }
                 },
                 // Previously failed: retry once the cooldown elapses, else stay blank
                 // (without re-spawning a fetch every frame).
@@ -795,11 +840,13 @@ impl ImageCache for LruImageCache {
                 cx.background_executor().spawn(fut).shared()
             }
         };
+        let entity = window.current_view();
+        let waiter = (window.window_handle().window_id(), entity);
         let mut entry = Entry::new(Slot::Image(ImageCacheItem::Loading(task.clone())), now);
+        entry.waiters.push(waiter);
         entry.mark_used(hash, now, window, cx);
         self.entries.insert(hash, entry);
 
-        let entity = window.current_view();
         window
             .spawn(cx, async move |cx| {
                 _ = task.await;

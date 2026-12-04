@@ -396,6 +396,7 @@ impl Settings {
     pub fn load() -> Self {
         match bks_auth::store::load::<Settings>(STORE_NAME) {
             Ok(Some(mut s)) => {
+                s.font_size = s.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                 // One-time seed of the stock mod buttons into a pre-existing
                 // settings file (fresh installs get them via `Default`). Not
                 // saved here — idempotent on every launch until the next save.
@@ -407,7 +408,12 @@ impl Settings {
                 }
                 s
             }
-            _ => Settings::default(),
+            Ok(None) => Settings::default(),
+            Err(err) => {
+                tracing::warn!("failed to load settings (backing up and using defaults): {err:#}");
+                bks_auth::store::backup_corrupt(STORE_NAME);
+                Settings::default()
+            }
         }
     }
 

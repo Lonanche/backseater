@@ -196,7 +196,21 @@ async fn poll_live_chat(
     mut continuation: String,
     tx: &ChatSink,
 ) -> anyhow::Result<Outcome> {
+    const MAX_SEEN_IDS: usize = 10_000;
     let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut remember = |id: String| -> bool {
+        if !seen.insert(id.clone()) {
+            return false;
+        }
+        seen_order.push_back(id);
+        while seen_order.len() > MAX_SEEN_IDS {
+            if let Some(old) = seen_order.pop_front() {
+                seen.remove(&old);
+            }
+        }
+        true
+    };
     // Skip the first page's backlog so we don't dump a wall of old messages on
     // join. History interleaving is handled elsewhere.
     let mut skip_backlog = true;
@@ -262,7 +276,7 @@ async fn poll_live_chat(
             for action in live_chat["actions"].as_array().into_iter().flatten() {
                 if suppressed {
                     if let Some(id) = item_id(&action["addChatItemAction"]["item"]) {
-                        seen.insert(id);
+                        remember(id);
                     }
                     continue;
                 }
@@ -277,7 +291,7 @@ async fn poll_live_chat(
                     continue;
                 }
                 let Some(id) = item_id(item) else { continue };
-                if !seen.insert(id) {
+                if !remember(id) {
                     continue;
                 }
                 if let Some(event) = item_to_event(source, item) {
@@ -294,7 +308,7 @@ async fn poll_live_chat(
             // Still record the backlog ids so we don't re-deliver them next page.
             for action in live_chat["actions"].as_array().into_iter().flatten() {
                 if let Some(id) = item_id(&action["addChatItemAction"]["item"]) {
-                    seen.insert(id);
+                    remember(id);
                 }
             }
             skip_backlog = false;

@@ -976,26 +976,36 @@ impl Controller {
         }
     }
 
-    /// Like [`handle_input`](Self::handle_input) but targeted at an explicit
-    /// platform instead of the send-target toggle — the per-message mod buttons
-    /// act on the *row's* platform (a button on a Kick message moderates Kick
-    /// even while the composer sends to Twitch). Plain text is sent to that
-    /// platform's chat.
-    pub fn handle_input_at(&self, line: &str, platform: bks_core::Platform) {
-        let line = line.trim();
-        if line.is_empty() {
+    /// Sends plain chat text explicitly to `platform` (never parsed as a slash
+    /// command). Used by plain-text mod buttons so attacker-controlled usernames
+    /// starting with `/` can never escalate into slash-command execution.
+    pub fn send_at(&self, text: String, platform: bks_core::Platform) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return;
         }
-        let target = match platform {
-            bks_core::Platform::Twitch => SendTarget::Twitch,
-            bks_core::Platform::Kick => SendTarget::Kick,
-            bks_core::Platform::YouTube => SendTarget::YouTube,
-            _ => return self.notice("mod actions aren't supported on this platform"),
+        let Some(target) = Self::platform_target(platform) else {
+            return self.notice("mod actions aren't supported on this platform");
         };
-        if let Some(rest) = line.strip_prefix('/') {
-            self.handle_command(rest, target);
-        } else {
-            self.send(line.to_string(), target);
+        self.send(trimmed.to_string(), target);
+    }
+
+    /// Runs a pre-parsed slash command explicitly on `platform`, with arguments
+    /// already separated (so spaces in substituted placeholders like YouTube
+    /// display names cannot split into extra arguments).
+    pub fn handle_command_at(&self, cmd: &str, args: &[&str], platform: bks_core::Platform) {
+        let Some(target) = Self::platform_target(platform) else {
+            return self.notice("mod actions aren't supported on this platform");
+        };
+        self.handle_command_parts(&cmd.to_lowercase(), args, target);
+    }
+
+    fn platform_target(platform: bks_core::Platform) -> Option<SendTarget> {
+        match platform {
+            bks_core::Platform::Twitch => Some(SendTarget::Twitch),
+            bks_core::Platform::Kick => Some(SendTarget::Kick),
+            bks_core::Platform::YouTube => Some(SendTarget::YouTube),
+            _ => None,
         }
     }
 
@@ -1003,6 +1013,10 @@ impl Controller {
         let mut parts = rest.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let args: Vec<&str> = parts.collect();
+        self.handle_command_parts(&cmd, &args, target);
+    }
+
+    fn handle_command_parts(&self, cmd: &str, args: &[&str], target: SendTarget) {
         // Commands act on ONE chat; in Both mode there's no unambiguous target.
         if target == SendTarget::Both {
             return self.notice(
@@ -1010,31 +1024,35 @@ impl Controller {
                  switch the send target to one",
             );
         }
-        match cmd.as_str() {
+        match cmd {
             "ban" => match args.split_first() {
-                Some((user, reason)) => self.moderate(
-                    target,
-                    ModAction::Ban {
-                        user: user_arg(user),
-                        reason: join(reason),
-                    },
-                ),
+                Some((user, reason)) => match user_arg(user) {
+                    Some(user) => self.moderate(
+                        target,
+                        ModAction::Ban {
+                            user,
+                            reason: join(reason),
+                        },
+                    ),
+                    None => self.notice("usage: /ban <user> [reason]"),
+                },
                 None => self.notice("usage: /ban <user> [reason]"),
             },
             // Timeout is in seconds here; converted to minutes for Kick downstream.
-            "timeout" => match args.as_slice() {
-                [user, duration, reason @ ..] => match bks_core::parse_duration(duration)
-                    .and_then(|secs| u32::try_from(secs).ok())
-                {
-                    Some(secs) => self.moderate(
+            "timeout" => match args {
+                [user, duration, reason @ ..] => match (
+                    user_arg(user),
+                    bks_core::parse_duration(duration).and_then(|secs| u32::try_from(secs).ok()),
+                ) {
+                    (Some(user), Some(secs)) => self.moderate(
                         target,
                         ModAction::Timeout {
-                            user: user_arg(user),
+                            user,
                             secs,
                             reason: join(reason),
                         },
                     ),
-                    None => self.notice(
+                    _ => self.notice(
                         "usage: /timeout <user> <duration — 600, 30m, 1h, 3d, 1w> [reason]",
                     ),
                 },
@@ -1042,30 +1060,25 @@ impl Controller {
                     self.notice("usage: /timeout <user> <duration — 600, 30m, 1h, 3d, 1w> [reason]")
                 }
             },
-            "unban" | "untimeout" => match args.first() {
-                Some(user) => self.moderate(
-                    target,
-                    ModAction::Unban {
-                        user: user_arg(user),
-                    },
-                ),
+            "unban" | "untimeout" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => self.moderate(target, ModAction::Unban { user }),
                 None => self.notice(format!("usage: /{cmd} <user>")),
             },
             "delete" => match args.first() {
-                Some(id) => self.moderate(
+                Some(id) if !id.is_empty() => self.moderate(
                     target,
                     ModAction::Delete {
                         message_id: id.to_string(),
                     },
                 ),
-                None => self.notice("usage: /delete <message-id>"),
+                _ => self.notice("usage: /delete <message-id>"),
             },
-            "me" => match join(&args) {
+            "me" => match join(args) {
                 Some(text) => self.send_me(text, target),
                 None => self.notice("usage: /me <message>"),
             },
             "announce" | "announceblue" | "announcegreen" | "announceorange" | "announcepurple" => {
-                match join(&args) {
+                match join(args) {
                     Some(message) => {
                         // The suffix is the Helix color name ("" = channel accent).
                         let color = match cmd.strip_prefix("announce").unwrap_or("") {
@@ -1077,42 +1090,40 @@ impl Controller {
                                 _ => "purple",
                             }),
                         };
-                        self.twitch_cmd(target, &cmd, TwitchCmd::Announce { message, color });
+                        self.twitch_cmd(target, cmd, TwitchCmd::Announce { message, color });
                     }
                     None => self.notice(format!("usage: /{cmd} <message>")),
                 }
             }
             "warn" => match args.split_first() {
-                Some((user, reason)) if !reason.is_empty() => self.twitch_cmd(
-                    target,
-                    &cmd,
-                    TwitchCmd::Warn {
-                        user: user_arg(user),
-                        reason: reason.join(" "),
-                    },
-                ),
+                Some((user, reason)) if !reason.is_empty() => match user_arg(user) {
+                    Some(user) => self.twitch_cmd(
+                        target,
+                        cmd,
+                        TwitchCmd::Warn {
+                            user,
+                            reason: reason.join(" "),
+                        },
+                    ),
+                    None => self.notice("usage: /warn <user> <reason>"),
+                },
                 _ => self.notice("usage: /warn <user> <reason>"),
             },
-            "monitor" | "restrict" => match args.first() {
+            "monitor" | "restrict" => match args.first().and_then(|u| user_arg(u)) {
                 Some(user) => self.twitch_cmd(
                     target,
-                    &cmd,
+                    cmd,
                     TwitchCmd::Suspicious {
-                        user: user_arg(user),
+                        user,
                         status: Some(cmd == "restrict"),
                     },
                 ),
                 None => self.notice(format!("usage: /{cmd} <user>")),
             },
-            "unmonitor" | "unrestrict" => match args.first() {
-                Some(user) => self.twitch_cmd(
-                    target,
-                    &cmd,
-                    TwitchCmd::Suspicious {
-                        user: user_arg(user),
-                        status: None,
-                    },
-                ),
+            "unmonitor" | "unrestrict" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => {
+                    self.twitch_cmd(target, cmd, TwitchCmd::Suspicious { user, status: None })
+                }
                 None => self.notice(format!("usage: /{cmd} <user>")),
             },
             "pin" => {
@@ -1141,15 +1152,15 @@ impl Controller {
                             Some(_) => {
                                 return self.notice("pin duration must be between 30s and 30m");
                             }
-                            None => (None, args.as_slice()),
+                            None => (None, args),
                         }
                     }
-                    _ => (None, args.as_slice()),
+                    _ => (None, args),
                 };
                 match join(message_args) {
                     Some(message) => self.twitch_cmd(
                         target,
-                        &cmd,
+                        cmd,
                         TwitchCmd::Pin {
                             message,
                             duration_secs,
@@ -1162,25 +1173,25 @@ impl Controller {
                     ),
                 }
             }
-            "clear" => self.twitch_cmd(target, &cmd, TwitchCmd::Clear),
+            "clear" => self.twitch_cmd(target, cmd, TwitchCmd::Clear),
             "slow" => match args.first() {
                 // Twitch web's default wait time.
-                None => self.twitch_cmd(target, &cmd, TwitchCmd::Slow(Some(30))),
+                None => self.twitch_cmd(target, cmd, TwitchCmd::Slow(Some(30))),
                 // Pre-check Helix's 3–120s range so an out-of-range value gets
                 // the usage hint instead of a raw Helix 400 error row.
                 Some(arg) => {
                     match bks_core::parse_duration(arg).and_then(|secs| u32::try_from(secs).ok()) {
                         Some(secs) if (3..=120).contains(&secs) => {
-                            self.twitch_cmd(target, &cmd, TwitchCmd::Slow(Some(secs)))
+                            self.twitch_cmd(target, cmd, TwitchCmd::Slow(Some(secs)))
                         }
                         _ => self.notice("usage: /slow [seconds — 3 to 120]"),
                     }
                 }
             },
-            "slowoff" => self.twitch_cmd(target, &cmd, TwitchCmd::Slow(None)),
+            "slowoff" => self.twitch_cmd(target, cmd, TwitchCmd::Slow(None)),
             "followers" => match args.first() {
                 // No minimum follow age — any follower can chat.
-                None => self.twitch_cmd(target, &cmd, TwitchCmd::Followers(Some(0))),
+                None => self.twitch_cmd(target, cmd, TwitchCmd::Followers(Some(0))),
                 // A bare number is minutes (Helix's unit, like twitch.tv's
                 // command — and unlike /timeout's seconds); 0 = any follower.
                 Some(arg) => match arg.parse::<u32>().ok().or_else(|| {
@@ -1188,24 +1199,24 @@ impl Controller {
                         .map(|secs| u32::try_from(secs.div_ceil(60)).unwrap_or(u32::MAX))
                 }) {
                     Some(minutes) => {
-                        self.twitch_cmd(target, &cmd, TwitchCmd::Followers(Some(minutes)))
+                        self.twitch_cmd(target, cmd, TwitchCmd::Followers(Some(minutes)))
                     }
                     None => self.notice(
                         "usage: /followers [duration — 10 = 10m, 1h, 30d; 0 = any follower]",
                     ),
                 },
             },
-            "followersoff" => self.twitch_cmd(target, &cmd, TwitchCmd::Followers(None)),
-            "subscribers" => self.twitch_cmd(target, &cmd, TwitchCmd::SubOnly(true)),
-            "subscribersoff" => self.twitch_cmd(target, &cmd, TwitchCmd::SubOnly(false)),
-            "emoteonly" => self.twitch_cmd(target, &cmd, TwitchCmd::EmoteOnly(true)),
-            "emoteonlyoff" => self.twitch_cmd(target, &cmd, TwitchCmd::EmoteOnly(false)),
-            "uniquechat" => self.twitch_cmd(target, &cmd, TwitchCmd::UniqueChat(true)),
-            "uniquechatoff" => self.twitch_cmd(target, &cmd, TwitchCmd::UniqueChat(false)),
-            "mod" | "unmod" | "vip" | "unvip" => match args.first() {
+            "followersoff" => self.twitch_cmd(target, cmd, TwitchCmd::Followers(None)),
+            "subscribers" => self.twitch_cmd(target, cmd, TwitchCmd::SubOnly(true)),
+            "subscribersoff" => self.twitch_cmd(target, cmd, TwitchCmd::SubOnly(false)),
+            "emoteonly" => self.twitch_cmd(target, cmd, TwitchCmd::EmoteOnly(true)),
+            "emoteonlyoff" => self.twitch_cmd(target, cmd, TwitchCmd::EmoteOnly(false)),
+            "uniquechat" => self.twitch_cmd(target, cmd, TwitchCmd::UniqueChat(true)),
+            "uniquechatoff" => self.twitch_cmd(target, cmd, TwitchCmd::UniqueChat(false)),
+            "mod" | "unmod" | "vip" | "unvip" => match args.first().and_then(|u| user_arg(u)) {
                 Some(user) => self.twitch_cmd(
                     target,
-                    &cmd,
+                    cmd,
                     TwitchCmd::Role {
                         role: if cmd.ends_with("vip") {
                             Role::Vip
@@ -1213,32 +1224,26 @@ impl Controller {
                             Role::Moderator
                         },
                         grant: !cmd.starts_with("un"),
-                        user: user_arg(user),
+                        user,
                     },
                 ),
                 None => self.notice(format!("usage: /{cmd} <user>")),
             },
-            "shoutout" => match args.first() {
-                Some(user) => self.twitch_cmd(
-                    target,
-                    &cmd,
-                    TwitchCmd::Shoutout {
-                        user: user_arg(user),
-                    },
-                ),
+            "shoutout" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => self.twitch_cmd(target, cmd, TwitchCmd::Shoutout { user }),
                 None => self.notice("usage: /shoutout <channel>"),
             },
-            "raid" => match args.first() {
+            "raid" => match args.first().and_then(|u| user_arg(u)) {
                 Some(raid_target) => self.twitch_cmd(
                     target,
-                    &cmd,
+                    cmd,
                     TwitchCmd::Raid {
-                        target: user_arg(raid_target),
+                        target: raid_target,
                     },
                 ),
                 None => self.notice("usage: /raid <channel>"),
             },
-            "unraid" => self.twitch_cmd(target, &cmd, TwitchCmd::Unraid),
+            "unraid" => self.twitch_cmd(target, cmd, TwitchCmd::Unraid),
             other => self.notice(format!("unknown command: /{other}")),
         }
     }
@@ -1716,9 +1721,11 @@ fn join(parts: &[&str]) -> Option<String> {
 
 /// A typed user/channel argument, cleaned: the mention autocomplete inserts
 /// `@name` (and typing the `@` by hand is habit), but Helix login lookups
-/// reject it and the Kick `login → id` map is keyed on bare names.
-fn user_arg(arg: &str) -> String {
-    arg.trim_start_matches('@').to_string()
+/// reject it and the Kick `login → id` map is keyed on bare names. Returns
+/// `None` for bare `@` / empty strings so APIs aren't called with empty targets.
+fn user_arg(arg: &str) -> Option<String> {
+    let clean = arg.trim_start_matches('@').trim();
+    (!clean.is_empty()).then(|| clean.to_string())
 }
 
 #[cfg(test)]

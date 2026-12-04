@@ -295,11 +295,10 @@ pub struct ChannelModel {
     /// `struck_ids`.
     struck_authors: HashMap<Platform, HashMap<String, (DateTime<Utc>, std::time::Instant)>>,
     /// Suspicious-user (Twitch "Low Trust") marks keyed platform → (msg id →
-    /// mark), resolved at render like `struck_ids` (nested for the same
-    /// borrowed-`&str` probe). Entries are pruned with their row on ring trim;
-    /// only delivered while the user moderates the channel, so the map stays
-    /// tiny.
-    suspicious_ids: HashMap<Platform, HashMap<String, SuspiciousMark>>,
+    /// (mark, recorded_at)), resolved at render like `struck_ids` (nested for
+    /// the same borrowed-`&str` probe). Entries are pruned with their row on
+    /// ring trim and via `prune_side_tables` if a monitored copy never lands.
+    suspicious_ids: HashMap<Platform, HashMap<String, (SuspiciousMark, std::time::Instant)>>,
     /// Resolved 7TV cosmetics keyed platform → (user_id → cosmetics), applied at
     /// render time. Nested so the per-row lookup borrows `user_id` as `&str`
     /// (cosmetics resolve for most active chatters, so this ran per visible row
@@ -474,7 +473,10 @@ impl ChannelModel {
         if self.suspicious_ids.is_empty() || msg.id.is_empty() {
             return None;
         }
-        self.suspicious_ids.get(&msg.platform)?.get(msg.id.as_str())
+        self.suspicious_ids
+            .get(&msg.platform)?
+            .get(msg.id.as_str())
+            .map(|(mark, _)| mark)
     }
 
     /// The cosmetics resolved for a chatter, if any (applied at render time).
@@ -495,7 +497,10 @@ impl ChannelModel {
     }
 
     fn prune_side_tables(&mut self) {
-        if self.struck_ids.is_empty() && self.struck_authors.is_empty() && self.cosmetics.is_empty()
+        if self.struck_ids.is_empty()
+            && self.struck_authors.is_empty()
+            && self.suspicious_ids.is_empty()
+            && self.cosmetics.is_empty()
         {
             return;
         }
@@ -537,6 +542,13 @@ impl ChannelModel {
             RECORD_GRACE,
             MAX_PENDING_RECORDS,
             |platform, key| authors.contains(&(platform, key)),
+        );
+        prune_records(
+            &mut self.suspicious_ids,
+            now,
+            RECORD_GRACE,
+            MAX_PENDING_RECORDS,
+            |platform, key| ids.contains(&(platform, key)),
         );
         // Keep resolved styles at least as long as the bridge deduplicates authors.
         prune_records(
@@ -671,6 +683,7 @@ impl ChannelModel {
             self.insert_message(msg.into(), cx);
             return;
         }
+        let msg_id = msg.id.clone();
         self.pending_reward_msgs
             .entry(key.clone())
             .or_default()
@@ -678,14 +691,31 @@ impl ChannelModel {
         cx.spawn(async move |model, cx| {
             cx.background_executor().timer(REWARD_PAIR_WINDOW).await;
             let _ = model.update(cx, |model, cx| {
-                // Flush the oldest still-held message for this key (this timer's).
-                // A matching event may have already taken it, leaving nothing.
-                if let Some(msg) = model.take_pending_reward_msg(&key, None) {
+                // Flush only *this* timer's specific held message (by id) so an
+                // already-paired redemption's timer cannot prematurely flush a
+                // second redemption from the same user.
+                if let Some(msg) = model.take_pending_reward_msg_by_id(&key, &msg_id) {
                     model.insert_message(msg.into(), cx);
                 }
             });
         })
         .detach();
+    }
+
+    fn take_pending_reward_msg_by_id(&mut self, key: &str, msg_id: &str) -> Option<Box<Message>> {
+        let queue = self.pending_reward_msgs.get_mut(key)?;
+        let msg = if !msg_id.is_empty() {
+            queue
+                .iter()
+                .position(|m| m.id == msg_id)
+                .and_then(|i| queue.remove(i))
+        } else {
+            queue.pop_front()
+        };
+        if queue.is_empty() {
+            self.pending_reward_msgs.remove(key);
+        }
+        msg
     }
 
     /// Takes a reward message held for `key`, preferring the one whose text
@@ -1033,10 +1063,10 @@ impl ChannelModel {
             } => {
                 // Record the mark first so the row renders marked from its very
                 // first layout when the normal copy hasn't arrived yet.
-                self.suspicious_ids
-                    .entry(platform)
-                    .or_default()
-                    .insert(message.id.clone(), SuspiciousMark { status, detail });
+                self.suspicious_ids.entry(platform).or_default().insert(
+                    message.id.clone(),
+                    (SuspiciousMark { status, detail }, std::time::Instant::now()),
+                );
                 let already_shown = !message.id.is_empty()
                     && self
                         .row_keys
@@ -1348,9 +1378,9 @@ pub fn get_or_create(
         cx,
     );
     if !key.is_empty() {
-        cx.global_mut::<ChannelStore>()
-            .channels
-            .insert(key, model.downgrade());
+        let store = cx.global_mut::<ChannelStore>();
+        store.channels.retain(|_, weak| weak.upgrade().is_some());
+        store.channels.insert(key, model.downgrade());
     }
     model
 }

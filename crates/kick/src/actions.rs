@@ -148,38 +148,49 @@ impl KickActions {
             .with_context(|| format!("kick {action} retry"))
     }
 
+    /// Attaches the token-refresh callback synchronously at construction time
+    /// so an early 401 refresh can never race callback registration.
+    pub fn with_on_refreshed(mut self, cb: OnRefreshed) -> Self {
+        self.on_refreshed = Mutex::new(Some(cb));
+        self
+    }
+
     /// Exchanges the refresh token for a new access token via the broker, updates
     /// the in-memory tokens, and notifies the persist callback. The refresh token
     /// rotates, so the new one must be saved too.
     async fn refresh(&self, rejected_token: &str) -> anyhow::Result<()> {
-        let mut tokens = self.tokens.lock().await;
-        if tokens.access_token != rejected_token {
-            return Ok(());
-        }
-        let body = serde_json::json!({ "refresh_token": tokens.refresh_token });
-        let response = self
-            .client
-            .post(format!("{}/kick/refresh", self.broker_url))
-            .json(&body)
-            .send()
-            .await
-            .context("refreshing Kick token")?;
-        let status = response.status();
-        if !status.is_success() {
-            let error: serde_json::Value = response.json().await.unwrap_or_default();
-            if matches!(status.as_u16(), 400 | 401) && error["error"] == "invalid_grant" {
-                return Err(anyhow!(AuthExpired));
+        let (access_token, refresh_token) = {
+            let mut tokens = self.tokens.lock().await;
+            if tokens.access_token != rejected_token {
+                return Ok(());
             }
-            anyhow::bail!("Kick token refresh temporarily failed (HTTP {status})");
-        }
-        let new: RefreshResponse = response
-            .json()
-            .await
-            .context("parsing refreshed Kick token")?;
-        tokens.access_token = new.access_token.clone();
-        tokens.refresh_token = new.refresh_token.clone();
-        if let Some(cb) = self.on_refreshed.lock().await.as_ref() {
-            cb(new.access_token, new.refresh_token);
+            let body = serde_json::json!({ "refresh_token": tokens.refresh_token });
+            let response = self
+                .client
+                .post(format!("{}/kick/refresh", self.broker_url))
+                .json(&body)
+                .send()
+                .await
+                .context("refreshing Kick token")?;
+            let status = response.status();
+            if !status.is_success() {
+                let error: serde_json::Value = response.json().await.unwrap_or_default();
+                if matches!(status.as_u16(), 400 | 401) && error["error"] == "invalid_grant" {
+                    return Err(anyhow!(AuthExpired));
+                }
+                anyhow::bail!("Kick token refresh temporarily failed (HTTP {status})");
+            }
+            let new: RefreshResponse = response
+                .json()
+                .await
+                .context("parsing refreshed Kick token")?;
+            tokens.access_token = new.access_token.clone();
+            tokens.refresh_token = new.refresh_token.clone();
+            (new.access_token, new.refresh_token)
+        };
+        let cb = self.on_refreshed.lock().await.clone();
+        if let Some(cb) = cb {
+            cb(access_token, refresh_token);
         }
         Ok(())
     }

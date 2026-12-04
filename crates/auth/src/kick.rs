@@ -39,7 +39,7 @@ const SCOPES: &str =
 
 /// A logged-in Kick session. Tokens expire, so we keep the refresh token + the
 /// broker URL needed to refresh them.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     pub access_token: String,
     pub refresh_token: String,
@@ -47,6 +47,18 @@ pub struct Credentials {
     pub username: String,
     /// The broker that minted these tokens; used to refresh them later.
     pub broker_url: String,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("broker_url", &self.broker_url)
+            .finish()
+    }
 }
 
 /// The broker base URL: the `BKS_KICK_BROKER_URL` override if set, else the
@@ -87,9 +99,11 @@ pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
     let state = server::random_token(24);
 
     let auth_url = format!(
-        "{AUTHORIZE_URL}?response_type=code&client_id={client_id}\
-         &redirect_uri={REDIRECT_URI}&scope={}&code_challenge={challenge}\
+        "{AUTHORIZE_URL}?response_type=code&client_id={}\
+         &redirect_uri={}&scope={}&code_challenge={challenge}\
          &code_challenge_method=S256&state={state}",
+        server::urlencode(&client_id),
+        server::urlencode(REDIRECT_URI),
         server::urlencode(SCOPES)
     );
 
@@ -106,6 +120,14 @@ pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
             .map(|(_, v)| v.clone())
     };
 
+    if let Some(err) = get("error") {
+        let desc = get("error_description").unwrap_or_default();
+        return Err(if desc.is_empty() {
+            anyhow!("Kick refused the login: {err}")
+        } else {
+            anyhow!("Kick refused the login: {err} ({desc})")
+        });
+    }
     if get("state").as_deref() != Some(&state) {
         return Err(anyhow!("Kick login state mismatch (possible CSRF)"));
     }

@@ -35,20 +35,47 @@ pub async fn wait_for_redirect(
         .map_err(|_| anyhow!("login timed out after {}s", LOGIN_TIMEOUT.as_secs()))?
 }
 
+/// Per-connection read timeout so a stalled browser preconnect or idle socket
+/// cannot starve the real OAuth redirect until the full 300s login timeout.
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn accept(
     listener: &TcpListener,
     forward_fragment: bool,
 ) -> anyhow::Result<Vec<(String, String)>> {
     loop {
         let (mut stream, _) = listener.accept().await.context("accepting redirect")?;
-        let request = read_request(&mut stream).await?;
+        let request = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
+            Ok(Ok(req)) => req,
+            // Speculative browser preconnects frequently open and close without
+            // sending bytes; ignore them instead of aborting the login.
+            Ok(Err(err)) => {
+                tracing::debug!("ignoring malformed/closed redirect connection: {err:#}");
+                continue;
+            }
+            Err(_) => {
+                tracing::debug!("ignoring stalled redirect connection");
+                continue;
+            }
+        };
+
+        // Ignore browser favicon/asset probes so they never terminate auth-code
+        // flows early with empty params.
+        let path = request
+            .target
+            .split_once('?')
+            .map_or(request.target.as_str(), |(p, _)| p);
+        if path != "/" {
+            let _ = respond_not_found(&mut stream).await;
+            continue;
+        }
 
         // Implicit flow: the bootstrap page POSTs the fragment's parameters as
         // the request body (a fetch, not a reload — so the token never becomes a
         // GET URL that lands in browser history).
         if request.method == "POST" {
             let params = parse_pairs(&request.body);
-            respond(&mut stream, done_page()).await?;
+            let _ = respond(&mut stream, done_page()).await;
             if !params.is_empty() {
                 return Ok(params);
             }
@@ -56,14 +83,20 @@ async fn accept(
         }
 
         let params = parse_query(&request.target);
-        if !params.is_empty() || !forward_fragment {
-            respond(&mut stream, done_page()).await?;
+        if !params.is_empty() {
+            let _ = respond(&mut stream, done_page()).await;
             return Ok(params);
         }
 
-        // Implicit flow: nothing in the query yet — serve the page that forwards
-        // the fragment back to us as a POST.
-        respond(&mut stream, bootstrap_page()).await?;
+        if forward_fragment {
+            // Implicit flow: nothing in the query yet — serve the page that
+            // forwards the fragment back to us as a POST.
+            let _ = respond(&mut stream, bootstrap_page()).await;
+        } else {
+            // Auth-code flow received a bare `GET /` without query params —
+            // ignore it and keep waiting for the real OAuth redirect.
+            let _ = respond_not_found(&mut stream).await;
+        }
     }
 }
 
@@ -131,15 +164,42 @@ fn parse_query(target: &str) -> Vec<(String, String)> {
     }
 }
 
-/// Parses `k=v&k2=v2` pairs (a query string or a forwarded fragment body).
+/// Parses `k=v&k2=v2` pairs (a query string or a forwarded fragment body),
+/// percent-decoding keys and values once.
 fn parse_pairs(query: &str) -> Vec<(String, String)> {
     query
         .split('&')
         .filter_map(|pair| {
             let (k, v) = pair.split_once('=')?;
-            Some((k.to_string(), v.to_string()))
+            Some((percent_decode(k), percent_decode(v)))
         })
         .collect()
+}
+
+/// Decodes `%XX` escapes and `+` in a query/form parameter value.
+pub(crate) fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 async fn respond(stream: &mut TcpStream, body: &str) -> anyhow::Result<()> {
@@ -153,16 +213,25 @@ async fn respond(stream: &mut TcpStream, body: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn respond_not_found(stream: &mut TcpStream) -> anyhow::Result<()> {
+    stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 fn bootstrap_page() -> &'static str {
-    // The token arrives in the URL fragment. It's forwarded as a POST body (not
-    // a `location.replace('/?…')` reload) so it never becomes a GET URL that
-    // sticks around in the browser's history.
+    // The token arrives in the URL fragment. Forward it as a POST body and
+    // scrub the fragment from the tab's URL/history via `history.replaceState`.
     "<!doctype html><meta charset=utf-8><title>Backseater login</title>\
      <body style=\"background:#111;color:#eee;font-family:sans-serif\">\
      <p>Finishing login…</p>\
      <script>\
      if (location.hash) {\
-       fetch('/', {method:'POST', body: location.hash.slice(1)})\
+       var frag = location.hash.slice(1);\
+       try { history.replaceState(null, '', '/'); } catch (e) {}\
+       fetch('/', {method:'POST', body: frag})\
          .then(function(){ document.body.textContent = 'Logged in. You can close this tab and return to Backseater.'; })\
          .catch(function(){ document.body.textContent = 'Login failed. Return to Backseater and try again.'; });\
      } else {\
@@ -188,14 +257,46 @@ pub(crate) fn random_token(len: usize) -> String {
         .collect()
 }
 
-/// Minimal percent-encoding for query/scope values (spaces, `:`, `/`).
+/// RFC 3986 percent-encoding for OAuth query parameter values.
 pub fn urlencode(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            ' ' => "%20".to_string(),
-            ':' => "%3A".to_string(),
-            '/' => "%2F".to_string(),
-            c => c.to_string(),
-        })
-        .collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urlencode_encodes_reserved_characters() {
+        assert_eq!(
+            urlencode("http://localhost:38276/?a=1&b=2+3%4"),
+            "http%3A%2F%2Flocalhost%3A38276%2F%3Fa%3D1%26b%3D2%2B3%254"
+        );
+        assert_eq!(
+            urlencode("chat:read chat:edit"),
+            "chat%3Aread%20chat%3Aedit"
+        );
+    }
+
+    #[test]
+    fn parse_pairs_decodes_percent_escapes() {
+        let pairs = parse_pairs("code=4%2F0AbC&state=ok~1&error_description=user+denied");
+        assert_eq!(
+            pairs,
+            vec![
+                ("code".into(), "4/0AbC".into()),
+                ("state".into(), "ok~1".into()),
+                ("error_description".into(), "user denied".into()),
+            ]
+        );
+    }
 }

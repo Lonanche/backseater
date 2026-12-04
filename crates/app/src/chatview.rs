@@ -1164,6 +1164,7 @@ impl ChatView {
                 if !self.log_paused || *index <= self.list_state.item_count() {
                     let ix = (*index).min(self.list_state.item_count());
                     self.list_state.splice(ix..ix, 1);
+                    self.selection.on_insert_row(ix, crate::ORDINAL_STRIDE);
                     // The insert may hand a day-divider band over to (or
                     // introduce one under) the next *dated* row — which can sit
                     // past undated notice rows — so re-measure through it.
@@ -1175,15 +1176,25 @@ impl ChatView {
                 }
             }
             ChannelEvent::RemovedFront { .. } => {
-                // Applied even while paused: the frozen view tracks the shared
-                // buffer's front so `rows[ix]` lookups can't skew, and the
-                // trimmed rows are far above a bottom-anchored viewport.
-                self.list_state.splice(0..1, 0);
-                // The trim may have removed the buffer's first dated row, so
-                // the *new* first dated row's divider status can flip —
-                // re-measure from the front through it (it can sit past
-                // undated notice rows).
-                self.remeasure_through_next_dated(0, cx);
+                self.selection.on_remove_front(crate::ORDINAL_STRIDE);
+                let count = self.list_state.item_count();
+                if self.log_paused && count <= 1 {
+                    // Every row that was visible when pause began has aged out
+                    // of the ring buffer; re-snapshot at the current tail
+                    // instead of letting the paused log drain to 0 blank rows.
+                    self.paused_needs_reset = false;
+                    self.resync_log_to_model(cx);
+                } else if count > 0 {
+                    // Applied even while paused: the frozen view tracks the shared
+                    // buffer's front so `rows[ix]` lookups can't skew, and the
+                    // trimmed rows are far above a bottom-anchored viewport.
+                    self.list_state.splice(0..1, 0);
+                    // The trim may have removed the buffer's first dated row, so
+                    // the *new* first dated row's divider status can flip —
+                    // re-measure from the front through it (it can sit past
+                    // undated notice rows).
+                    self.remeasure_through_next_dated(0, cx);
+                }
             }
             ChannelEvent::EventAppended { seq } => {
                 // Same replay guard as the row events: the seed already listed
@@ -1230,6 +1241,7 @@ impl ChatView {
                     self.events_shown.pop_front();
                     self.events_list_state.splice(0..1, 0);
                 }
+                self.expanded_gifts.retain(|&seq| seq >= base);
             }
             ChannelEvent::RowsChanged(change) => {
                 self.queue_row_remeasure(change.clone(), cx);
@@ -1668,8 +1680,9 @@ impl ChatView {
     /// Re-measures every row after a preference changes its layout.
     pub(crate) fn remeasure(&mut self, cx: &mut Context<Self>) {
         self.refresh_panel_styles(cx);
-        // The reset below syncs any hover-pause-withheld tail in, so the
-        // deferred re-measure (if one was pending) just happened.
+        // The reset below syncs any hover-pause-withheld tail in, so clear
+        // hover-pause state to stay consistent with the now-unfrozen list.
+        self.log_paused = false;
         self.paused_needs_reset = false;
         self.resync_log_to_model(cx);
         self.events_list_state.reset(self.events_shown.len());
@@ -1677,6 +1690,14 @@ impl ChatView {
         self.mentions_feed.remeasure();
         self.refresh_log(cx);
         cx.notify();
+    }
+
+    /// Ends hover-pause immediately if the user turned off pause-on-hover in
+    /// Settings while a view was paused.
+    pub(crate) fn on_pause_setting_changed(&mut self, cx: &mut Context<Self>) {
+        if self.log_paused && !crate::settings::pause_chat_on_hover() {
+            self.unpause_log(cx);
+        }
     }
 
     /// Replaces this tab's panel layout live (settings checkbox toggles push the
@@ -2149,39 +2170,75 @@ impl ChatView {
         let Some(msg) = self.message_by_id(msg_id, cx) else {
             return;
         };
-        let mut template = command.to_string();
-        if !command.contains("{user}") && !command.contains("{msg-id}") {
-            let target = command
-                .strip_prefix('/')
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(commands::implicit_target);
-            if let Some(target) = target {
-                let placeholder = match target {
-                    commands::ImplicitTarget::User => "{user}",
-                    commands::ImplicitTarget::MessageId => "{msg-id}",
-                };
-                let mut parts = command.splitn(2, char::is_whitespace);
-                let head = parts.next().unwrap_or_default();
-                template = match parts.next() {
-                    Some(rest) => format!("{head} {placeholder} {rest}"),
-                    None => format!("{head} {placeholder}"),
-                };
-            }
-        }
+        let is_cmd = command.trim_start().starts_with('/');
         // YouTube names aren't unique, so its commands get the author's
         // channel id (plain-text templates keep the readable name).
-        let by_id = msg.platform == bks_core::Platform::YouTube
-            && template.starts_with('/')
-            && !msg.author.user_id.is_empty();
+        let by_id =
+            msg.platform == bks_core::Platform::YouTube && is_cmd && !msg.author.user_id.is_empty();
         let user = if by_id {
-            &msg.author.user_id
+            msg.author.user_id.as_str()
         } else {
-            &msg.author.login
+            msg.author.login.as_str()
         };
-        let line = template
-            .replace("{user}", user)
-            .replace("{msg-id}", &msg.id);
-        self.controller.handle_input_at(&line, msg.platform);
+        let Some(expanded) = commands::expand_mod_template(command, user, Some(&msg.id)) else {
+            return;
+        };
+        match expanded {
+            commands::ExpandedModTemplate::Message(text) => {
+                self.controller.send_at(text, msg.platform);
+            }
+            commands::ExpandedModTemplate::Command { cmd, args } => {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                if self.handle_ui_command_at(&cmd, &arg_refs, msg.platform, cx) {
+                    return;
+                }
+                self.controller
+                    .handle_command_at(&cmd, &arg_refs, msg.platform);
+            }
+        }
+    }
+
+    fn handle_ui_command_at(
+        &mut self,
+        cmd: &str,
+        args: &[&str],
+        platform: bks_core::Platform,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match cmd {
+            "chatters" | "viewers" => {
+                self.open_viewer_list(cx);
+                true
+            }
+            "usercard" | "user" => {
+                match args.first() {
+                    Some(name) if !name.is_empty() => self.open_usercard_named(name, platform, cx),
+                    _ => self.controller.notice("usage: /usercard <user>"),
+                }
+                true
+            }
+            "unpin" => {
+                let pinned = self
+                    .channel
+                    .read(cx)
+                    .pins
+                    .get(&platform)
+                    .map(|pin| pin.message.id.clone());
+                match pinned {
+                    Some(id) if platform == bks_core::Platform::Twitch => {
+                        self.controller.unpin_twitch(id)
+                    }
+                    Some(_) => self
+                        .controller
+                        .notice(controller::Controller::KICK_UNSUPPORTED),
+                    None => self
+                        .controller
+                        .notice(format!("no pinned message on {}", platform.label())),
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Opens the pin confirmation dialog for message `msg_id`: the message is
@@ -3276,13 +3333,14 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             if let Ok(done_url) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
-                    // A failed fetch collapses the card (height change → re-measure);
-                    // a ready one is the same height as the skeleton (repaint only).
+                    // A failed fetch collapses the card (height change → re-measure
+                    // in place without resetting scroll position or breaking
+                    // hover-pause); a ready one matches the skeleton height.
                     if matches!(
                         crate::preview::peek(&done_url),
                         crate::preview::PreviewState::None
                     ) {
-                        this.remeasure(cx);
+                        this.queue_row_remeasure(crate::channel_store::RowChange::All, cx);
                     } else {
                         this.refresh_log(cx);
                     }
@@ -4214,7 +4272,7 @@ impl ChatView {
                 if expandable {
                     let view = view.clone();
                     wrapper
-                        .id(("event-row", ix))
+                        .id(("event-row", seq))
                         .cursor_pointer()
                         .hover(|s| s.bg(render::row_hover()))
                         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
@@ -4222,8 +4280,14 @@ impl ChatView {
                                 if !this.expanded_gifts.remove(&seq) {
                                     this.expanded_gifts.insert(seq);
                                 }
-                                // The row's height changed: re-measure just it.
-                                this.events_list_state.splice(ix..ix + 1, 1);
+                                // Look up current index by stable `seq` rather
+                                // than a render-time `ix` that may have shifted
+                                // on EventsTrimmed or filter changes.
+                                if let Some(cur_ix) =
+                                    this.events_shown.iter().position(|&s| s == seq)
+                                {
+                                    this.events_list_state.remeasure_items(cur_ix..cur_ix + 1);
+                                }
                                 cx.notify();
                             });
                         })
@@ -4712,10 +4776,12 @@ impl ChatView {
             .rounded_lg()
             .shadow_lg()
             .text_color(cx.theme().popover_foreground);
-        // The thumbnail is a static image (not animated) → plain img().
+        // Route through our LRU image cache so hovered thumbnails don't leak
+        // unboundedly in GPUI's global non-evicting asset cache.
         if let Some(thumb) = thumbnail {
             card = card.child(
                 img(thumb)
+                    .image_cache(&self.image_cache)
                     .w_full()
                     .h(px(thumb_h))
                     .rounded_md()
@@ -5332,7 +5398,15 @@ impl ChatView {
                     .child(card),
             );
 
-        Some(gpui::deferred(layer).into_any_element())
+        Some(
+            gpui::deferred(
+                gpui::image_cache(self.image_cache.clone())
+                    .absolute()
+                    .inset_0()
+                    .child(layer),
+            )
+            .into_any_element(),
+        )
     }
 }
 

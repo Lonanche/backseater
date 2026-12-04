@@ -171,38 +171,21 @@ impl Session {
             )));
         }
         if let Ok(Some(creds)) = bks_auth::kick::load() {
-            // The actions refresh their own token on 401; the persist callback is
-            // attached just below (once `Session` exists to hold it).
-            state.kick_actions = Some(Arc::new(kick_actions(&creds)));
+            state.kick_actions = Some(Arc::new(kick_actions(&creds, rt.clone())));
             state.kick_login = Some(creds.username);
         }
         if let Ok(Some(creds)) = bks_auth::youtube::load() {
-            state.youtube_actions = Some(Arc::new(youtube_actions(&creds)));
+            state.youtube_actions = Some(Arc::new(youtube_actions(&creds, rt.clone())));
             state.youtube_account = Some((creds.channel_title, creds.channel_id));
         }
 
         let (changes, _) = watch::channel(state.snapshot());
-        let session = Self {
+        Self {
             state: Arc::new(Mutex::new(state)),
             rt,
             changes,
             twitch_client_id,
-        };
-        session.attach_kick_refresh();
-        session
-    }
-
-    /// Wires the Kick actions' refresh callback (if any are loaded) so a token
-    /// refreshed on a 401 is persisted to disk — otherwise the rotated refresh
-    /// token would be lost and the next launch would start with a dead token.
-    fn attach_kick_refresh(&self) {
-        let this = self.clone();
-        self.rt.spawn(async move {
-            let actions = this.state.lock().await.kick_actions.clone();
-            if let Some(actions) = actions {
-                actions.set_on_refreshed(persist_refreshed_kick()).await;
-            }
-        });
+        }
     }
 
     /// A receiver tabs use to observe login changes. The current value is the
@@ -265,14 +248,19 @@ impl Session {
                     return;
                 }
             };
-            if let Err(err) = bks_auth::youtube::save(&creds) {
+            let save_creds = creds.clone();
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || bks_auth::youtube::save(&save_creds))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            {
                 let _ = events
                     .send(ChatEvent::Error(format!(
                         "could not save YouTube login: {err:#}"
                     )))
                     .await;
             }
-            let actions = Arc::new(youtube_actions(&creds));
+            let actions = Arc::new(youtube_actions(&creds, this.rt.clone()));
             {
                 let mut s = this.state.lock().await;
                 s.youtube_actions = Some(actions);
@@ -323,7 +311,12 @@ impl Session {
                     return;
                 }
             };
-            if let Err(err) = bks_auth::twitch::save(&creds) {
+            let save_creds = creds.clone();
+            if let Err(err) =
+                tokio::task::spawn_blocking(move || bks_auth::twitch::save(&save_creds))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            {
                 let _ = events
                     .send(ChatEvent::Error(format!(
                         "could not save Twitch login: {err:#}"
@@ -344,11 +337,10 @@ impl Session {
                 s.twitch_auth = None;
                 s.twitch_eventsub = None;
                 s.twitch_generation += 1;
+                // Updated under the state lock so concurrent login/logout
+                // cannot interleave `TWITCH_SCOPES` out of sync with `state`.
+                set_twitch_scopes(None);
             }
-            // Cleared here, with the auth state, not synchronously at the call
-            // site — else a repaint between the two would render "Logged in as
-            // X" with the scope summary already gone.
-            set_twitch_scopes(None);
             this.broadcast("logged out of Twitch").await;
         });
     }
@@ -367,7 +359,11 @@ impl Session {
                     return;
                 }
             };
-            if let Err(err) = bks_auth::kick::save(&creds) {
+            let save_creds = creds.clone();
+            if let Err(err) = tokio::task::spawn_blocking(move || bks_auth::kick::save(&save_creds))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            {
                 let _ = events
                     .send(ChatEvent::Error(format!(
                         "could not save Kick login: {err:#}"
@@ -392,7 +388,7 @@ impl Session {
     }
 
     async fn apply_twitch(&self, creds: bks_auth::twitch::Credentials) {
-        set_twitch_scopes(Some(&creds.scopes));
+        let scopes = creds.scopes.clone();
         let auth = TwitchAuth {
             login: creds.login.clone(),
             oauth_pass: creds.irc_pass(),
@@ -401,7 +397,7 @@ impl Session {
             client_id: self.twitch_client_id.clone(),
             token: creds.access_token.clone(),
             user_id: creds.user_id.clone(),
-            scopes: creds.scopes.clone(),
+            scopes: creds.scopes,
         };
         let actions = Arc::new(TwitchActions::new(
             self.twitch_client_id.clone(),
@@ -414,14 +410,14 @@ impl Session {
             s.twitch_eventsub = Some(eventsub);
             s.twitch_actions = Some(actions);
             s.twitch_generation += 1;
+            set_twitch_scopes(Some(&scopes));
         }
         self.broadcast(&format!("logged in to Twitch as {}", creds.login))
             .await;
     }
 
     async fn apply_kick(&self, creds: bks_auth::kick::Credentials) {
-        let actions = Arc::new(kick_actions(&creds));
-        actions.set_on_refreshed(persist_refreshed_kick()).await;
+        let actions = Arc::new(kick_actions(&creds, self.rt.clone()));
         {
             let mut s = self.state.lock().await;
             s.kick_actions = Some(actions);
@@ -442,36 +438,42 @@ impl Session {
 
 /// Builds a refresh-aware [`KickActions`] from saved credentials (carrying the
 /// refresh token + broker so it can renew an expired access token on a 401).
-fn kick_actions(creds: &bks_auth::kick::Credentials) -> KickActions {
+fn kick_actions(creds: &bks_auth::kick::Credentials, rt: Handle) -> KickActions {
     KickActions::new(
         creds.access_token.clone(),
         creds.refresh_token.clone(),
         creds.broker_url.clone(),
     )
+    .with_on_refreshed(persist_refreshed_kick(creds.user_id.clone(), rt))
 }
 
 /// The callback the actions invoke after refreshing their token: merge the rotated
-/// `(access, refresh)` tokens into the stored Kick credentials and re-save them, so
-/// the renewed login survives a restart. Best-effort — a save failure is logged but
-/// doesn't break the in-memory session (which already has the new token).
-fn persist_refreshed_kick() -> bks_kick::OnRefreshed {
-    Arc::new(
-        |access_token: String, refresh_token: String| match bks_auth::kick::load() {
-            Ok(Some(mut creds)) => {
+/// `(access, refresh)` tokens into the stored Kick credentials and re-save them
+/// off the Tokio async worker thread, verifying `user_id` so a refresh racing a
+/// logout/account-switch cannot overwrite a different user's credentials.
+fn persist_refreshed_kick(expected_user_id: String, rt: Handle) -> bks_kick::OnRefreshed {
+    Arc::new(move |access_token: String, refresh_token: String| {
+        let expected_user_id = expected_user_id.clone();
+        rt.spawn_blocking(move || match bks_auth::kick::load() {
+            Ok(Some(mut creds)) if creds.user_id == expected_user_id => {
                 creds.access_token = access_token;
                 creds.refresh_token = refresh_token;
                 if let Err(err) = bks_auth::kick::save(&creds) {
                     tracing::warn!("could not persist refreshed Kick token: {err:#}");
                 }
             }
+            Ok(Some(_)) => {
+                tracing::debug!("skipping Kick refresh persist: active account changed");
+            }
             _ => tracing::warn!("refreshed Kick token but no stored credentials to update"),
-        },
-    )
+        });
+    })
 }
 
 /// Builds [`YoutubeActions`] from saved credentials; a refreshed access token
-/// is merged back into the stored login so it survives a restart.
-fn youtube_actions(creds: &bks_auth::youtube::Credentials) -> YoutubeActions {
+/// is merged back into the stored login off the Tokio async worker thread.
+fn youtube_actions(creds: &bks_auth::youtube::Credentials, rt: Handle) -> YoutubeActions {
+    let expected_channel_id = creds.channel_id.clone();
     let actions = YoutubeActions::new(
         creds.access_token.clone(),
         creds.refresh_token.clone(),
@@ -479,9 +481,10 @@ fn youtube_actions(creds: &bks_auth::youtube::Credentials) -> YoutubeActions {
         creds.client.id.clone(),
         creds.client.secret.clone(),
     );
-    actions.set_on_refreshed(Arc::new(
-        |access, refresh, expires_at| match bks_auth::youtube::load() {
-            Ok(Some(mut creds)) => {
+    actions.set_on_refreshed(Arc::new(move |access, refresh, expires_at| {
+        let expected_channel_id = expected_channel_id.clone();
+        rt.spawn_blocking(move || match bks_auth::youtube::load() {
+            Ok(Some(mut creds)) if creds.channel_id == expected_channel_id => {
                 creds.access_token = access;
                 creds.refresh_token = refresh;
                 creds.expires_at = expires_at;
@@ -489,9 +492,12 @@ fn youtube_actions(creds: &bks_auth::youtube::Credentials) -> YoutubeActions {
                     tracing::warn!("could not persist refreshed YouTube token: {err:#}");
                 }
             }
+            Ok(Some(_)) => {
+                tracing::debug!("skipping YouTube refresh persist: active account changed");
+            }
             _ => tracing::warn!("refreshed YouTube token but no stored credentials to update"),
-        },
-    ));
+        });
+    }));
     actions
 }
 

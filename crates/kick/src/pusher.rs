@@ -25,13 +25,40 @@ fn frame_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
     })
 }
 
+const PUSHER_IDLE_PING: std::time::Duration = std::time::Duration::from_secs(60);
+const PUSHER_PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) async fn next_frame<S>(
     socket: &mut WebSocketStream<S>,
 ) -> anyhow::Result<Option<PusherFrame>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    while let Some(frame) = socket.next().await {
+    let mut ping_sent = false;
+    loop {
+        let timeout = if ping_sent {
+            PUSHER_PONG_GRACE
+        } else {
+            PUSHER_IDLE_PING
+        };
+        let frame = match tokio::time::timeout(timeout, socket.next()).await {
+            Ok(Some(frame)) => {
+                ping_sent = false;
+                frame
+            }
+            Ok(None) => return Ok(None),
+            Err(_) if !ping_sent => {
+                socket
+                    .send(WsMessage::Text(
+                        r#"{"event":"pusher:ping","data":{}}"#.into(),
+                    ))
+                    .await
+                    .context("sending Kick Pusher keepalive ping")?;
+                ping_sent = true;
+                continue;
+            }
+            Err(_) => anyhow::bail!("Kick Pusher connection timed out"),
+        };
         match frame.context("Kick websocket error")? {
             WsMessage::Text(text) => {
                 let Ok(frame) = serde_json::from_str::<PusherFrame>(&text) else {
@@ -49,6 +76,7 @@ where
                             .await
                             .context("answering Kick Pusher ping")?;
                     }
+                    "pusher:pong" => {}
                     _ => return Ok(Some(frame)),
                 }
             }
@@ -65,7 +93,6 @@ where
             _ => {}
         }
     }
-    Ok(None)
 }
 
 pub(crate) async fn subscribe<S>(

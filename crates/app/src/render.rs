@@ -1093,13 +1093,21 @@ fn push_run(
         return push_text_words(tokens, ctx, ordinal, text, color);
     }
     for chunk in split_words(text) {
-        // Separate the word from its trailing whitespace so a URL link doesn't
-        // swallow the space (copy stays exact: the space is re-emitted as text).
         let word = chunk.trim_end();
         let trailing = &chunk[word.len()..];
 
         if let (Some(cb), Some(id)) = (seventv_link_click, seventv_emote_id(word)) {
             tokens.push(seventv_link_token(ctx, ordinal, word, id, cb.clone()));
+            if !trailing.is_empty() {
+                tokens.push(text_token(
+                    ctx,
+                    ordinal,
+                    trailing.to_string(),
+                    color,
+                    false,
+                    false,
+                ));
+            }
         } else if is_url(word) {
             push_link(
                 tokens,
@@ -1110,26 +1118,27 @@ fn push_run(
                 link_hover,
                 link_preview_hover,
             );
-        } else if word.chars().count() > LONG_WORD_CHARS {
-            for piece in break_long_word(word) {
+            if !trailing.is_empty() {
+                tokens.push(text_token(
+                    ctx,
+                    ordinal,
+                    trailing.to_string(),
+                    color,
+                    false,
+                    false,
+                ));
+            }
+        } else if chunk.chars().count() > LONG_WORD_CHARS {
+            for piece in break_long_word(chunk) {
                 tokens.push(text_token(ctx, ordinal, piece, color, false, false));
             }
-        } else if !word.is_empty() {
+        } else {
+            // Plain word: keep trailing whitespace attached so we emit one
+            // element/shaping run instead of two per word.
             tokens.push(text_token(
                 ctx,
                 ordinal,
-                word.to_string(),
-                color,
-                false,
-                false,
-            ));
-        }
-        // Re-emit the trailing whitespace as its own text token.
-        if !trailing.is_empty() {
-            tokens.push(text_token(
-                ctx,
-                ordinal,
-                trailing.to_string(),
+                chunk.to_string(),
                 color,
                 false,
                 false,

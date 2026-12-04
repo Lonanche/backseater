@@ -63,15 +63,84 @@ pub fn purge_image_cache() {
     }
 }
 
-/// Saves `creds` to `<config>/backseater/<name>.json`, creating the dir if needed.
+/// Saves `creds` to `<config>/backseater/<name>.json`, creating the dir if
+/// needed. Writes via a sibling temp file + rename so a mid-write crash or
+/// power loss cannot truncate/corrupt settings, tabs, or credentials.
 pub fn save<T: Serialize>(name: &str, creds: &T) -> anyhow::Result<()> {
     let path = path(name)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context("creating config dir")?;
     }
     let json = serde_json::to_string_pretty(creds)?;
-    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))?;
+    write_atomic(&path, json.as_bytes(), false)
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+/// Like [`save`], but restricts file permissions to owner-only (`0600`) on Unix
+/// for plaintext credential fallbacks.
+fn save_plaintext_secret<T: Serialize>(name: &str, creds: &T) -> anyhow::Result<()> {
+    let path = path(name)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).context("creating config dir")?;
+    }
+    let json = serde_json::to_string_pretty(creds)?;
+    write_atomic(&path, json.as_bytes(), true)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_name);
+
+    #[cfg(unix)]
+    if secret {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    } else {
+        std::fs::write(&tmp, bytes)?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = secret;
+        std::fs::write(&tmp, bytes)?;
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Renames a corrupt `<config>/backseater/<name>.json` aside to `<name>.json.corrupt`
+/// so a subsequent default save doesn't permanently destroy the user's file.
+pub fn backup_corrupt(name: &str) {
+    let Ok(src) = path(name) else { return };
+    if !src.exists() {
+        return;
+    }
+    let mut dst_name = src.as_os_str().to_os_string();
+    dst_name.push(".corrupt");
+    let dst = PathBuf::from(dst_name);
+    if let Err(err) = std::fs::rename(&src, &dst) {
+        tracing::warn!("could not back up corrupt {}: {err:#}", src.display());
+    } else {
+        tracing::warn!("backed up corrupt {} to {}", src.display(), dst.display());
+    }
 }
 
 /// Loads saved credentials, or `None` if there are none yet.
@@ -128,10 +197,14 @@ pub fn save_secret<T: Serialize>(name: &str, value: &T) -> anyhow::Result<()> {
             }
             Err(e) => {
                 tracing::warn!("keyring save failed for {name}, using the file instead: {e}");
+                // Remove any stale keyring entry so `load_secret` (which checks
+                // the keyring first) doesn't shadow the fresher fallback file
+                // with an old pre-refresh token on next launch.
+                let _ = entry.delete_credential();
             }
         }
     }
-    save(name, value)
+    save_plaintext_secret(name, value)
 }
 
 /// Loads a credential: from the OS keyring where supported, else the plaintext

@@ -47,8 +47,10 @@ struct Seen {
     /// The reverse of `logins` (channel id → login), for ban actions the
     /// reader sees, which name only the channel id.
     names: HashMap<String, String>,
+    user_order: VecDeque<String>,
     /// Keyed by (source, author channel id): a mod in one chat isn't in another.
     roles: HashMap<(String, String), AuthorRoles>,
+    role_order: VecDeque<(String, String)>,
     official_chat: std::collections::HashSet<String>,
     last_chat: HashMap<String, DateTime<Utc>>,
 }
@@ -113,11 +115,35 @@ fn insert(msg: &bks_core::Message, roles: AuthorRoles, official: bool) {
     let seen = &mut *seen;
     if !msg.author.login.is_empty() {
         let login = msg.author.login.to_lowercase();
-        seen.names.insert(msg.author.user_id.clone(), login.clone());
+        let prev = seen.names.insert(msg.author.user_id.clone(), login.clone());
+        if let Some(old_login) = &prev {
+            if old_login != &login {
+                seen.logins.remove(old_login);
+            }
+        } else {
+            seen.user_order.push_back(msg.author.user_id.clone());
+            while seen.user_order.len() > MAX_MESSAGES {
+                if let Some(old_uid) = seen.user_order.pop_front() {
+                    if let Some(old_login) = seen.names.remove(&old_uid) {
+                        if seen.logins.get(&old_login).map(String::as_str) == Some(old_uid.as_str())
+                        {
+                            seen.logins.remove(&old_login);
+                        }
+                    }
+                }
+            }
+        }
         seen.logins.insert(login, msg.author.user_id.clone());
     }
-    seen.roles
-        .insert((msg.channel.clone(), msg.author.user_id.clone()), roles);
+    let role_key = (msg.channel.clone(), msg.author.user_id.clone());
+    if seen.roles.insert(role_key.clone(), roles).is_none() {
+        seen.role_order.push_back(role_key);
+        while seen.role_order.len() > MAX_MESSAGES {
+            if let Some(old_key) = seen.role_order.pop_front() {
+                seen.roles.remove(&old_key);
+            }
+        }
+    }
     let entry = SeenMessage {
         author_channel_id: msg.author.user_id.clone(),
         timestamp: msg.timestamp,

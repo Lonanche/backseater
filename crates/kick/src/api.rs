@@ -113,12 +113,14 @@ impl RealtimeConfig {
 fn centrifugo_url(
     CentrifugoCredentials { url }: CentrifugoCredentials,
 ) -> anyhow::Result<Realtime> {
-    let host = url
-        .strip_prefix("wss://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or_default();
+    let parsed = reqwest::Url::parse(&url)
+        .map_err(|_| anyhow::anyhow!("Kick returned an invalid realtime URL"))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     anyhow::ensure!(
-        host == "kick.com" || host.ends_with(".kick.com"),
+        parsed.scheme() == "wss"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && (host == "kick.com" || host.ends_with(".kick.com")),
         "Kick returned an unexpected realtime URL"
     );
     Ok(Realtime::Centrifugo { url })

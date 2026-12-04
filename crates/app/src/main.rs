@@ -306,6 +306,9 @@ pub(crate) struct BackseaterApp {
     /// the bold-name unread cue on its chip (like a normal tab's `unread`);
     /// cleared when the Mentions tab is selected.
     mentions_unread: bool,
+    /// Whether a chip-flash tick timer is currently scheduled (coalesces
+    /// multiple `TabWentLive` events onto one 50ms loop).
+    tab_flash_armed: bool,
     /// Mention-store subscriptions: row clicks → select the source tab, and
     /// new mentions → tail + repaint the global tab.
     _mention_subs: Vec<Subscription>,
@@ -458,10 +461,7 @@ impl BackseaterApp {
                 let ok = weak.update(cx, |this, cx| {
                     this.refresh_mentions(cx);
                     cx.emit(settings_ui::SettingsChanged);
-                    for tab in &this.tabs {
-                        tab.view
-                            .update(cx, |view, cx| view.refresh_personal_emotes(cx));
-                    }
+                    this.for_each_view(cx, |view, cx| view.refresh_personal_emotes(cx));
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -532,6 +532,7 @@ impl BackseaterApp {
             mentions_tab_selected: false,
             mentions_feed: mentions::FeedList::default(),
             mentions_unread: false,
+            tab_flash_armed: false,
             _mention_subs,
         }
     }
@@ -673,9 +674,14 @@ impl BackseaterApp {
     /// once it elapses. Repaint-only (the flash is chip chrome — no log touch),
     /// self-arming, and a no-op once nothing is flashing.
     fn schedule_tab_flash_tick(&mut self, cx: &mut Context<Self>) {
+        if self.tab_flash_armed {
+            return;
+        }
+        self.tab_flash_armed = true;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(TAB_FLASH_TICK).await;
             this.update(cx, |this, cx| {
+                this.tab_flash_armed = false;
                 let mut any = false;
                 for tab in &mut this.tabs {
                     if let Some((start, _)) = tab.flash_start {
@@ -924,7 +930,9 @@ impl BackseaterApp {
         true
     }
 
-    /// Asks for confirmation before closing tab `ix`, then closes it on OK.
+    /// Asks for confirmation before closing tab `ix`, then closes it by its
+    /// stable `id` on OK (safe even if tabs are reordered or closed while the
+    /// dialog is open).
     fn confirm_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 {
             return; // Keep at least one tab — nothing to confirm.
@@ -932,6 +940,7 @@ impl BackseaterApp {
         let Some(tab) = self.tabs.get(ix) else {
             return;
         };
+        let tab_id = tab.id;
         let name = tab.config.display_name();
         let app = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -941,23 +950,34 @@ impl BackseaterApp {
                 .title("Close tab?")
                 .description(format!("Close \"{name}\"?"))
                 .on_ok(move |_, _, cx| {
-                    app.update(cx, |app, cx| app.close_tab(ix, cx));
+                    app.update(cx, |app, cx| app.close_tab_by_id(tab_id, cx));
                     true
                 })
         });
     }
 
+    fn close_tab_by_id(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.id == id) {
+            self.close_tab(ix, cx);
+        }
+    }
+
     fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if self.tabs.len() <= 1 {
+        if self.tabs.len() <= 1 || ix >= self.tabs.len() {
             return; // Keep at least one tab.
         }
         let removed = self.tabs.remove(ix);
         // Drop its mentions so the shared feed doesn't offer dead jumps.
         self.mention_store
             .update(cx, |store, cx| store.remove_tab(removed.id, cx));
-        if self.active >= self.tabs.len() {
+        if ix < self.active {
+            self.active -= 1;
+        } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
+        self.dragging = None;
+        self.chip_tip = None;
+        self.chip_hovered = None;
         self.persist(cx);
         cx.notify();
     }
@@ -1512,12 +1532,14 @@ impl BackseaterApp {
 
     /// Opens app settings focused on the Account category (used by the title-bar
     /// login indicators). Unlike the gear it never toggles closed — clicking a
-    /// login icon always lands you on Account.
+    /// login icon always lands you on Account and brings the window forward.
     fn open_account_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.settings_view.as_ref().and_then(WeakEntity::upgrade) {
             view.update(cx, |view, cx| view.show_account(cx));
         }
-        if !matches!(self.settings_window, Some((_, Panel::App))) {
+        if let Some((handle, Panel::App)) = self.settings_window {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        } else {
             self.show_settings_panel(Panel::App, cx);
         }
         cx.notify();
@@ -1544,13 +1566,34 @@ impl BackseaterApp {
         cx.notify();
     }
 
-    /// Re-measures every tab's log — for process-wide changes that alter row
-    /// layout outside the rows' own data (the mod-button strip).
-    fn remeasure_tabs(&self, cx: &mut Context<Self>) {
-        self.mentions_feed.remeasure();
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| view.remeasure(cx));
+    /// Runs `f` on every live `ChatView` — both main-window tabs and popped-out
+    /// windows — pruning any closed popouts so settings/theme/font/login updates
+    /// never leave popout windows stale.
+    fn for_each_view(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut ChatView, &mut Context<ChatView>),
+    ) {
+        let views: Vec<Entity<ChatView>> = self.tabs.iter().map(|t| t.view.clone()).collect();
+        let mut popouts = Vec::new();
+        self.popout_views.retain(|(_, weak)| {
+            if let Some(view) = weak.upgrade() {
+                popouts.push(view);
+                true
+            } else {
+                false
+            }
+        });
+        for view in views.into_iter().chain(popouts) {
+            view.update(cx, |view, cx| f(view, cx));
         }
+    }
+
+    /// Re-measures every tab's and popout's log — for process-wide changes that
+    /// alter row layout outside the rows' own data (the mod-button strip, fonts, etc.).
+    fn remeasure_tabs(&mut self, cx: &mut Context<Self>) {
+        self.mentions_feed.remeasure();
+        self.for_each_view(cx, |view, cx| view.remeasure(cx));
     }
 
     /// Toggles the mention-ping master switch (Highlights settings).
@@ -1575,12 +1618,10 @@ impl BackseaterApp {
         self.settings.apply_visibility_flags();
         // The inline card is a fixed height with or without the thumbnail, so a
         // repaint (not a re-measure) suffices to add/drop the image.
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.refresh_log(cx);
-                view.refresh_panel_styles(cx);
-            });
-        }
+        self.for_each_view(cx, |view, cx| {
+            view.refresh_log(cx);
+            view.refresh_panel_styles(cx);
+        });
         cx.notify();
     }
 
@@ -1688,9 +1729,7 @@ impl BackseaterApp {
         }
         self.settings.font_size = size;
         self.save_settings(cx);
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| view.set_font_size(size, cx));
-        }
+        self.for_each_view(cx, |view, cx| view.set_font_size(size, cx));
         cx.notify();
     }
 
@@ -1708,12 +1747,10 @@ impl BackseaterApp {
         self.settings.suppressed_opacity = opacity;
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.refresh_log(cx);
-                view.refresh_panel_styles(cx);
-            });
-        }
+        self.for_each_view(cx, |view, cx| {
+            view.refresh_log(cx);
+            view.refresh_panel_styles(cx);
+        });
         cx.notify();
     }
 
@@ -1743,12 +1780,10 @@ impl BackseaterApp {
         self.save_settings(cx);
         bks_emotes::set_paints_enabled(on);
         if !on {
-            for tab in &self.tabs {
-                tab.view.update(cx, |view, cx| {
-                    view.clear_cosmetics(cx);
-                    cx.notify();
-                });
-            }
+            self.for_each_view(cx, |view, cx| {
+                view.clear_cosmetics(cx);
+                cx.notify();
+            });
         }
         cx.notify();
     }
@@ -1768,14 +1803,12 @@ impl BackseaterApp {
         *field = on;
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
-        for tab in &self.tabs {
-            tab.view.update(cx, |_, cx| cx.notify());
-        }
+        self.for_each_view(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
-    /// Toggles pause-on-hover. Persists + flips the process-wide flag; a view
-    /// already paused resumes on its next hover-exit (checked at engage time).
+    /// Toggles pause-on-hover. Persists + flips the process-wide flag, and
+    /// immediately unpauses any already-paused views when turned off.
     fn set_pause_chat_on_hover(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.settings.pause_chat_on_hover == on {
             return;
@@ -1783,6 +1816,9 @@ impl BackseaterApp {
         self.settings.pause_chat_on_hover = on;
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
+        if !on {
+            self.for_each_view(cx, |view, cx| view.on_pause_setting_changed(cx));
+        }
         cx.notify();
     }
 
@@ -1829,9 +1865,7 @@ impl BackseaterApp {
         self.settings.show_status_bar = on;
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
-        for tab in &self.tabs {
-            tab.view.update(cx, |_, cx| cx.notify());
-        }
+        self.for_each_view(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -1846,14 +1880,12 @@ impl BackseaterApp {
         // Inline cards change row heights, so every tab's log must re-measure;
         // switching *to* Inline also arms fetches for already-buffered messages
         // (they arrived before inline was on, so their cards weren't armed).
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                if now_inline {
-                    view.arm_buffered_inline_previews(cx);
-                }
-                view.remeasure(cx);
-            });
-        }
+        self.for_each_view(cx, |view, cx| {
+            if now_inline {
+                view.arm_buffered_inline_previews(cx);
+            }
+            view.remeasure(cx);
+        });
         cx.notify();
     }
 
@@ -1868,9 +1900,7 @@ impl BackseaterApp {
         self.settings.chat_modes_placement = placement;
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
-        for tab in &self.tabs {
-            tab.view.update(cx, |_, cx| cx.notify());
-        }
+        self.for_each_view(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
@@ -1921,13 +1951,11 @@ impl BackseaterApp {
         // Row colors depend on the palette. The log renders in a *cached* child
         // view, so it must be dirtied explicitly — a plain notify on the ChatView
         // doesn't reach it.
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.refresh_log(cx);
-                view.refresh_panel_styles(cx);
-                cx.notify();
-            });
-        }
+        self.for_each_view(cx, |view, cx| {
+            view.refresh_log(cx);
+            view.refresh_panel_styles(cx);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -1936,13 +1964,11 @@ impl BackseaterApp {
     /// for a live color edit that doesn't flip the dark/light chrome mode.
     fn reapply_theme_colors(&mut self, cx: &mut Context<Self>) {
         apply_theme_surfaces(&self.settings, cx);
-        for tab in &self.tabs {
-            tab.view.update(cx, |view, cx| {
-                view.refresh_log(cx);
-                view.refresh_panel_styles(cx);
-                cx.notify();
-            });
-        }
+        self.for_each_view(cx, |view, cx| {
+            view.refresh_log(cx);
+            view.refresh_panel_styles(cx);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -1985,16 +2011,14 @@ impl BackseaterApp {
             if on {
                 self.streamer_banner_dismissed = false;
             }
-            for tab in &self.tabs {
-                tab.view.update(cx, |view, cx| {
-                    // The inline preview thumbnail lives in the cached log, so it
-                    // needs an explicit log refresh (a bare notify wouldn't reach
-                    // it); owned panels also need their appearance refreshed.
-                    view.refresh_log(cx);
-                    view.refresh_panel_styles(cx);
-                    cx.notify();
-                });
-            }
+            self.for_each_view(cx, |view, cx| {
+                // The inline preview thumbnail lives in the cached log, so it
+                // needs an explicit log refresh (a bare notify wouldn't reach
+                // it); owned panels also need their appearance refreshed.
+                view.refresh_log(cx);
+                view.refresh_panel_styles(cx);
+                cx.notify();
+            });
         }
         cx.notify();
     }

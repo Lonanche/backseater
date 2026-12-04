@@ -653,6 +653,7 @@ impl Render for LogView {
         let sel_down = selection.clone();
         let sel_move = selection.clone();
         let sel_up = selection.clone();
+        let sel_up_out = selection.clone();
         let sel_copy = selection.clone();
         let host_down = host.clone();
 
@@ -700,6 +701,12 @@ impl Render for LogView {
                 MouseButton::Left,
                 cx.listener(move |_, _ev: &gpui::MouseUpEvent, _window, _cx| {
                     sel_up.finish();
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |_, _ev: &gpui::MouseUpEvent, _window, _cx| {
+                    sel_up_out.finish();
                 }),
             )
             .on_key_down(cx.listener(move |_, ev: &gpui::KeyDownEvent, _window, cx| {

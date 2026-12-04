@@ -98,30 +98,44 @@ pub(crate) fn channel_page_url(source: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    // A bare @handle → the canonical handle page (the `@`-less form falls
-    // through to the handle fallback at the bottom).
+    // A bare @handle → the canonical handle page (reject path/query/fragment
+    // chars so untrusted text cannot alter the URL path).
     if let Some(handle) = s.strip_prefix('@') {
+        if handle.is_empty()
+            || handle.contains(['/', '?', '#', '\\'])
+            || handle.contains(char::is_whitespace)
+        {
+            return None;
+        }
         return Some(format!("https://www.youtube.com/@{handle}"));
     }
     // A bare `UC…` channel id → the channel page.
     if is_channel_id(s) {
         return Some(format!("https://www.youtube.com/channel/{s}"));
     }
-    // Any youtube.com URL (/@handle, /channel/UC…, /c/name, /user/name) → use it as
-    // the base, stripped of a trailing `/live`, `/streams`, or query so we can
-    // append `/live` cleanly.
-    let lower = s.to_ascii_lowercase();
-    if lower.contains("youtube.com/") {
-        let mut url = if lower.starts_with("http") {
-            s.to_string()
-        } else {
-            format!("https://{s}")
-        };
-        // Drop a query string and any trailing /live|/streams|/featured segment.
-        if let Some(q) = url.find('?') {
-            url.truncate(q);
+    // Any youtube.com URL (/@handle, /channel/UC…, /c/name, /user/name) →
+    // parse properly and verify the actual host (preventing SSRF like
+    // `http://127.0.0.1/youtube.com/@x`), then strip query/fragment and
+    // trailing /live|/streams|/featured|/videos so we can append `/live`.
+    let candidate = if s.to_ascii_lowercase().starts_with("http://")
+        || s.to_ascii_lowercase().starts_with("https://")
+    {
+        s.to_string()
+    } else if s.to_ascii_lowercase().contains("youtube.com/") {
+        format!("https://{s}")
+    } else {
+        String::new()
+    };
+    if !candidate.is_empty() {
+        let mut parsed = reqwest::Url::parse(&candidate).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        let is_youtube_host = host == "youtube.com" || host.ends_with(".youtube.com");
+        if !is_youtube_host || !matches!(parsed.scheme(), "http" | "https") {
+            return None;
         }
-        let url = url.trim_end_matches('/');
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let url = parsed.as_str().trim_end_matches('/');
         for suffix in ["/live", "/streams", "/featured", "/videos"] {
             if let Some(base) = url.strip_suffix(suffix) {
                 return Some(base.to_string());
@@ -130,9 +144,8 @@ pub(crate) fn channel_page_url(source: &str) -> Option<String> {
         return Some(url.to_string());
     }
     // A bare channel name without the `@` (e.g. `TheBurntPeanut`) — treat it as
-    // a handle. Anything URL-shaped was handled above; a stray full URL to some
-    // other site (has a `/`) is rejected rather than mangled into a handle.
-    if !s.contains('/') && !s.contains(char::is_whitespace) {
+    // a handle. Reject anything URL-shaped or carrying path/query chars.
+    if !s.contains(['/', '?', '#', '\\']) && !s.contains(char::is_whitespace) {
         return Some(format!("https://www.youtube.com/@{s}"));
     }
     None
@@ -336,6 +349,19 @@ mod tests {
         );
         // But path-ish strings that aren't YouTube URLs are rejected, not mangled.
         assert_eq!(channel_page_url("example.com/foo"), None);
+        // Non-YouTube hosts carrying `youtube.com/` in path/query/userinfo must
+        // be rejected to prevent SSRF with Google cookies.
+        assert_eq!(
+            channel_page_url("http://127.0.0.1:8080/youtube.com/@x"),
+            None
+        );
+        assert_eq!(
+            channel_page_url("https://evil.example/youtube.com/@x"),
+            None
+        );
+        assert_eq!(channel_page_url("https://notyoutube.com/@x"), None);
+        assert_eq!(channel_page_url("@handle/../../admin"), None);
+        assert_eq!(channel_page_url("@handle?foo=1"), None);
     }
 
     #[test]

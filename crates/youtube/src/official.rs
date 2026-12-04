@@ -264,6 +264,12 @@ pub(crate) async fn stream_chat(
                 refreshed = false;
                 failures = 0;
                 backoff = Duration::from_secs(1);
+                // Guard against fast empty/trailers-only rotations burning
+                // through the daily YouTube Data API quota in a tight loop.
+                const MIN_ROTATE_GAP: Duration = Duration::from_secs(2);
+                if let Some(wait) = MIN_ROTATE_GAP.checked_sub(started.elapsed()) {
+                    tokio::time::sleep(wait).await;
+                }
                 continue;
             }
             Ok(Pumped::Disconnected) => {

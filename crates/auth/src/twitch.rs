@@ -143,7 +143,7 @@ impl ScopeChoice {
 }
 
 /// A validated Twitch user session.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Credentials {
     /// OAuth access token (no `oauth:` prefix).
     pub access_token: String,
@@ -151,6 +151,17 @@ pub struct Credentials {
     pub user_id: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credentials")
+            .field("access_token", &"[REDACTED]")
+            .field("login", &self.login)
+            .field("user_id", &self.user_id)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl Credentials {
@@ -185,8 +196,10 @@ pub async fn login(client_id: &str, choice: ScopeChoice) -> anyhow::Result<Crede
     // Twitch echoes it back in the fragment, which the bootstrap page forwards.
     let state = server::random_token(24);
     let auth_url = format!(
-        "{AUTHORIZE_URL}?response_type=token&client_id={client_id}\
-         &redirect_uri={redirect}&scope={}&state={state}",
+        "{AUTHORIZE_URL}?response_type=token&client_id={}\
+         &redirect_uri={}&scope={}&state={state}",
+        server::urlencode(client_id),
+        server::urlencode(&redirect),
         server::urlencode(&choice.scope_string())
     );
 
@@ -203,6 +216,14 @@ pub async fn login(client_id: &str, choice: ScopeChoice) -> anyhow::Result<Crede
             .map(|(_, v)| v.clone())
     };
 
+    if let Some(err) = get("error") {
+        let desc = get("error_description").unwrap_or_default();
+        return Err(if desc.is_empty() {
+            anyhow::anyhow!("Twitch refused the login: {err}")
+        } else {
+            anyhow::anyhow!("Twitch refused the login: {err} ({desc})")
+        });
+    }
     if get("state").as_deref() != Some(&state) {
         return Err(anyhow::anyhow!(
             "Twitch login state mismatch (possible CSRF)"

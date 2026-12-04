@@ -152,7 +152,7 @@ impl Color {
     /// Parses a `#RRGGBB` hex string (as Twitch sends in the `color` tag).
     pub fn from_hex(s: &str) -> Option<Self> {
         let s = s.strip_prefix('#').unwrap_or(s);
-        if s.len() != 6 {
+        if s.len() != 6 || !s.is_ascii() {
             return None;
         }
         let r = u8::from_str_radix(&s[0..2], 16).ok()?;
@@ -271,6 +271,18 @@ mod author_tests {
             };
             assert_eq!(author.chat_name(Platform::Twitch), name);
         }
+    }
+
+    #[test]
+    fn color_from_hex_rejects_multibyte_six_byte_strings_without_panicking() {
+        use super::Color;
+        assert_eq!(
+            Color::from_hex("#12abEF"),
+            Some(Color::rgb(0x12, 0xab, 0xef))
+        );
+        assert_eq!(Color::from_hex("ééé"), None);
+        assert_eq!(Color::from_hex("#😀ab"), None);
+        assert_eq!(Color::from_hex("😀ab"), None);
     }
 }
 

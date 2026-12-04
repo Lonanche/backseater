@@ -202,15 +202,35 @@ impl Element for AnimatedImage {
                         // overshoot forward so cadence stays true across jittery
                         // repaints (same math as gpui's img()).
                         let now = Instant::now();
-                        let frame_duration = Duration::from(data.delay(state.frame_index));
+                        // Clamp zero/sub-10ms GIF/WebP frame delays (browsers
+                        // normalize 0ms frames) so the animation clock always
+                        // moves forward instead of spinning every repaint.
+                        const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
+                        let frame_delay = |idx: usize| {
+                            let d = Duration::from(data.delay(idx));
+                            if d < MIN_FRAME_DELAY {
+                                MIN_FRAME_DELAY
+                            } else {
+                                d
+                            }
+                        };
+                        let frame_duration = frame_delay(state.frame_index);
                         match state.last_frame_time {
                             Some(last) => {
-                                let elapsed = now - last;
+                                let elapsed = now.saturating_duration_since(last);
                                 if elapsed >= frame_duration {
                                     state.frame_index = (state.frame_index + 1) % frame_count;
-                                    state.last_frame_time = Some(now - (elapsed - frame_duration));
-                                    next_frame_in =
-                                        Some(Duration::from(data.delay(state.frame_index)));
+                                    // Carry small jitter forward, but reset the
+                                    // clock after sleep/minimize/long stalls so
+                                    // the emote doesn't fast-forward through
+                                    // accumulated debt.
+                                    let overshoot = elapsed - frame_duration;
+                                    state.last_frame_time = Some(if overshoot >= frame_duration {
+                                        now
+                                    } else {
+                                        now - overshoot
+                                    });
+                                    next_frame_in = Some(frame_delay(state.frame_index));
                                 } else {
                                     next_frame_in = Some(frame_duration - elapsed);
                                 }

@@ -741,24 +741,25 @@ impl UserCardView {
     }
 
     fn run_usercard_mod_button(&self, command: &str, login: &str, platform: bks_core::Platform) {
-        let mut template = command.to_string();
-        if !command.contains("{user}") {
-            let is_user_target = command
-                .strip_prefix('/')
-                .and_then(|rest| rest.split_whitespace().next())
-                .and_then(commands::implicit_target)
-                == Some(commands::ImplicitTarget::User);
-            if is_user_target {
-                let mut parts = command.splitn(2, char::is_whitespace);
-                let head = parts.next().unwrap_or_default();
-                template = match parts.next() {
-                    Some(rest) => format!("{head} {{user}} {rest}"),
-                    None => format!("{head} {{user}}"),
-                };
+        let is_cmd = command.trim_start().starts_with('/');
+        let user =
+            if platform == bks_core::Platform::YouTube && is_cmd && !self.card.user_id.is_empty() {
+                self.card.user_id.as_str()
+            } else {
+                login
+            };
+        let Some(expanded) = commands::expand_mod_template(command, user, None) else {
+            return;
+        };
+        match expanded {
+            commands::ExpandedModTemplate::Message(text) => {
+                self.controller.send_at(text, platform);
+            }
+            commands::ExpandedModTemplate::Command { cmd, args } => {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                self.controller.handle_command_at(&cmd, &arg_refs, platform);
             }
         }
-        let line = template.replace("{user}", login);
-        self.controller.handle_input_at(&line, platform);
     }
 
     fn message_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {

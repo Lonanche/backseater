@@ -193,7 +193,7 @@ pub fn parse_content(content: &str, text_color: Option<Color>) -> Vec<MessageEle
         };
         let inner = &after[..close];
         match inner.split_once(':') {
-            Some((id, name)) if !id.is_empty() => {
+            Some((id, name)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
                 elements.push(MessageElement::Emote(std::sync::Arc::new(Emote {
                     url: emote_url(id),
                     id: id.to_string(),

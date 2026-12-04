@@ -83,6 +83,7 @@ impl Harness {
                     mentions_tab_selected: false,
                     mentions_feed: mentions::FeedList::default(),
                     mentions_unread: false,
+                    tab_flash_armed: false,
                     _mention_subs: Vec::new(),
                 }
             });
