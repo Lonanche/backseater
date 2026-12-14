@@ -93,7 +93,8 @@ struct KickUser {
 /// Runs the full login: fetch client_id, PKCE + browser approval, code exchange
 /// via the broker, user lookup. `broker` is the deployed broker base URL.
 pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
-    let client_id = fetch_client_id(broker).await?;
+    let broker = validate_broker_url(broker)?;
+    let client_id = fetch_client_id(&broker).await?;
     let verifier = server::random_token(64);
     let challenge = code_challenge(&verifier);
     let state = server::random_token(24);
@@ -133,7 +134,7 @@ pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
     }
     let code = get("code").context("no code in Kick redirect")?;
 
-    let tokens = exchange_code(broker, &code, &verifier).await?;
+    let tokens = exchange_code(&broker, &code, &verifier).await?;
     let (user_id, username) = fetch_user(&tokens.access_token).await?;
 
     Ok(Credentials {
@@ -141,16 +142,39 @@ pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
         refresh_token: tokens.refresh_token,
         user_id,
         username,
-        broker_url: broker.to_string(),
+        broker_url: broker,
     })
+}
+
+/// Validates a Kick OAuth broker base URL before sending auth codes or refresh
+/// tokens to it: must be `https://`, have a host, and carry no credentials or
+/// query/fragment.
+fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).context("invalid Kick broker URL")?;
+    anyhow::ensure!(
+        parsed.scheme() == "https",
+        "Kick broker URL must use https://"
+    );
+    anyhow::ensure!(parsed.host_str().is_some(), "Kick broker URL missing host");
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "Kick broker URL must not contain credentials"
+    );
+    anyhow::ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "Kick broker URL must not contain query or fragment"
+    );
+    Ok(trimmed.to_string())
 }
 
 /// Refreshes an expired access token via the broker. Returns updated credentials
 /// (the refresh token rotates too).
 pub async fn refresh(creds: &Credentials) -> anyhow::Result<Credentials> {
+    let broker = validate_broker_url(&creds.broker_url)?;
     let body = serde_json::json!({ "refresh_token": creds.refresh_token });
     let tokens: TokenResponse = crate::http_client()
-        .post(format!("{}/kick/refresh", creds.broker_url))
+        .post(format!("{broker}/kick/refresh"))
         .json(&body)
         .send()
         .await
@@ -244,5 +268,22 @@ mod tests {
             code_challenge(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn broker_url_requires_clean_https() {
+        assert_eq!(
+            validate_broker_url("https://chat-kick-broker.example.workers.dev/").unwrap(),
+            "https://chat-kick-broker.example.workers.dev"
+        );
+        for bad in [
+            "http://chat-kick-broker.example.workers.dev",
+            "https://user:pass@chat-kick-broker.example.workers.dev",
+            "https://chat-kick-broker.example.workers.dev?x=1",
+            "https://chat-kick-broker.example.workers.dev#frag",
+            "not-a-url",
+        ] {
+            assert!(validate_broker_url(bad).is_err(), "should reject {bad}");
+        }
     }
 }

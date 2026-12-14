@@ -133,13 +133,15 @@ jobs:
       # Runs before the optimized build so a missing section fails fast.
       - name: Extract release notes
         if: steps.plan.outputs.release == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $content = Get-Content CHANGELOG.md -Raw
           function Find-Notes($header) {
             $m = [regex]::Match($content, "(?ms)^## $([regex]::Escape($header))\s*?\r?\n(.*?)(?=^## |\z)")
             if ($m.Success) { $m.Groups[1].Value.Trim() } else { $null }
           }
-          $v = '${{ steps.version.outputs.version }}'
+          $v = $env:VERSION
           $notes = Find-Notes "v$v"
           if (-not $notes) { $notes = Find-Notes ("v" + ($v -replace '-.*$')) }
           if (-not $notes) {
@@ -165,7 +167,6 @@ jobs:
         with:
           shared-key: release
           add-rust-environment-hash-key: false
-          cache-on-failure: true
 
       # The built-in Google OAuth client for YouTube login is compiled in
       # (bks-auth `option_env!`); unset secrets just mean no built-in client.

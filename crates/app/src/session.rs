@@ -263,27 +263,33 @@ impl Session {
                     .await;
             }
             let actions = Arc::new(youtube_actions(&creds, this.rt.clone()));
+            let title = creds.channel_title.clone();
             {
                 let mut s = this.state.lock().await;
                 s.youtube_actions = Some(actions);
-                s.youtube_account = Some((creds.channel_title.clone(), creds.channel_id));
+                s.youtube_account = Some((creds.channel_title, creds.channel_id));
+                this.publish_locked(&s, &format!("logged in to YouTube as {title}"));
             }
-            this.broadcast(&format!("logged in to YouTube as {}", creds.channel_title))
-                .await;
         });
     }
 
     pub fn youtube_logout(&self) {
         let this = self.clone();
-        let stored = bks_auth::youtube::load().ok().flatten();
-        let _ = bks_auth::youtube::clear();
         self.rt.spawn(async move {
+            let stored = tokio::task::spawn_blocking(|| {
+                let stored = bks_auth::youtube::load().ok().flatten();
+                let _ = bks_auth::youtube::clear();
+                stored
+            })
+            .await
+            .ok()
+            .flatten();
             {
                 let mut s = this.state.lock().await;
                 s.youtube_actions = None;
                 s.youtube_account = None;
+                this.publish_locked(&s, "logged out of YouTube");
             }
-            this.broadcast("logged out of YouTube").await;
             if let Some(creds) = stored {
                 bks_auth::youtube::revoke(&creds).await;
             }
@@ -331,8 +337,8 @@ impl Session {
 
     pub fn twitch_logout(&self) {
         let this = self.clone();
-        let _ = bks_auth::twitch::clear();
         self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(bks_auth::twitch::clear).await;
             {
                 let mut s = this.state.lock().await;
                 s.twitch_actions = None;
@@ -342,8 +348,8 @@ impl Session {
                 // Updated under the state lock so concurrent login/logout
                 // cannot interleave `TWITCH_SCOPES` out of sync with `state`.
                 set_twitch_scopes(None);
+                this.publish_locked(&s, "logged out of Twitch");
             }
-            this.broadcast("logged out of Twitch").await;
         });
     }
 
@@ -378,14 +384,14 @@ impl Session {
 
     pub fn kick_logout(&self) {
         let this = self.clone();
-        let _ = bks_auth::kick::clear();
         self.rt.spawn(async move {
+            let _ = tokio::task::spawn_blocking(bks_auth::kick::clear).await;
             {
                 let mut s = this.state.lock().await;
                 s.kick_actions = None;
                 s.kick_login = None;
+                this.publish_locked(&s, "logged out of Kick");
             }
-            this.broadcast("logged out of Kick").await;
         });
     }
 
@@ -413,9 +419,12 @@ impl Session {
             s.twitch_actions = Some(actions);
             s.twitch_generation += 1;
             set_twitch_scopes(Some(&scopes));
+            this_publish_locked(
+                &self.changes,
+                &s,
+                &format!("logged in to Twitch as {}", creds.login),
+            );
         }
-        self.broadcast(&format!("logged in to Twitch as {}", creds.login))
-            .await;
     }
 
     async fn apply_kick(&self, creds: bks_auth::kick::Credentials) {
@@ -424,18 +433,20 @@ impl Session {
             let mut s = self.state.lock().await;
             s.kick_actions = Some(actions);
             s.kick_login = Some(creds.username.clone());
+            self.publish_locked(&s, &format!("logged in to Kick as {}", creds.username));
         }
-        self.broadcast(&format!("logged in to Kick as {}", creds.username))
-            .await;
     }
 
-    /// Pushes the new login snapshot to subscribers and logs `notice` (login/logout
-    /// is status, not chat — it's logged to stderr, not shown in any tab's feed).
-    async fn broadcast(&self, notice: &str) {
-        tracing::info!("{notice}");
-        let snapshot = self.state.lock().await.snapshot();
-        self.changes.send_replace(snapshot);
+    /// Pushes the new login snapshot to subscribers while the caller holds
+    /// `self.state`'s mutex so concurrent mutations cannot publish out of order.
+    fn publish_locked(&self, state: &State, notice: &str) {
+        this_publish_locked(&self.changes, state, notice);
     }
+}
+
+fn this_publish_locked(changes: &watch::Sender<LoginState>, state: &State, notice: &str) {
+    tracing::info!("{notice}");
+    changes.send_replace(state.snapshot());
 }
 
 /// Builds a refresh-aware [`KickActions`] from saved credentials (carrying the

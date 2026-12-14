@@ -513,7 +513,12 @@ pub fn load() -> Vec<TabConfig> {
             }
             tabs
         }
-        _ => vec![TabConfig::empty()],
+        Ok(_) => vec![TabConfig::empty()],
+        Err(err) => {
+            tracing::warn!("failed to load tabs ({err:#}); backing up and resetting to default");
+            bks_auth::store::backup_corrupt(STORE_NAME);
+            vec![TabConfig::empty()]
+        }
     }
 }
 

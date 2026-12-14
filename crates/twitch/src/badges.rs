@@ -80,16 +80,24 @@ impl BadgeMap {
         self.best_subscriber_tier(months)
     }
 
-    /// The info for the highest defined `subscriber/M` tier with `M <= months`.
-    fn best_subscriber_tier(&self, months: u64) -> Option<&BadgeInfo> {
-        self.0
-            .iter()
-            .filter_map(|(key, info)| {
-                let tier = key.strip_prefix("subscriber/")?.parse::<u64>().ok()?;
-                (tier <= months).then_some((tier, info))
-            })
-            .max_by_key(|(tier, _)| *tier)
-            .map(|(_, info)| info)
+    /// The info for the highest defined `subscriber/V` badge at or below
+    /// `version` within the same tier (`version / 1000`, where Tier 1 = 0,
+    /// Tier 2 = 2, Tier 3 = 3), falling back to Tier 1 (`0`) when a channel
+    /// defines no badges for Tier 2/3.
+    fn best_subscriber_tier(&self, version: u64) -> Option<&BadgeInfo> {
+        let tier = version / 1000;
+        let months = version % 1000;
+        let best_in_tier = |target_tier: u64| {
+            self.0
+                .iter()
+                .filter_map(|(key, info)| {
+                    let v = key.strip_prefix("subscriber/")?.parse::<u64>().ok()?;
+                    (v / 1000 == target_tier && v % 1000 <= months).then_some((v % 1000, info))
+                })
+                .max_by_key(|(m, _)| *m)
+                .map(|(_, info)| info)
+        };
+        best_in_tier(tier).or_else(|| (tier > 0).then(|| best_in_tier(0)).flatten())
     }
 
     /// Inserts each badge set keyed on `set_id/version`, picking the image size
@@ -291,6 +299,25 @@ mod tests {
         assert_eq!(map.url("subscriber/5"), Some("t0")); // → 0
                                                          // A non-subscriber miss still returns None (no fallback).
         assert_eq!(map.url("bits/9999"), None);
+    }
+
+    #[test]
+    fn subscriber_tier2_and_tier3_fall_back_within_tier_then_tier1_months() {
+        let map = parse(
+            r#"[{"set_id":"subscriber","versions":[
+                {"id":"0","image_url_2x":"t1_0"},
+                {"id":"3","image_url_2x":"t1_3"},
+                {"id":"12","image_url_2x":"t1_12"},
+                {"id":"2000","image_url_2x":"t2_0"}
+            ]}]"#,
+            None,
+        );
+        // 3-month Tier 2 matches Tier 2 base (2000), not Tier 1 12-month.
+        assert_eq!(map.url("subscriber/2003"), Some("t2_0"));
+        // 3-month Tier 3 has no Tier 3 badges: falls back to Tier 1 3-month (not Tier 2 2000 or Tier 1 12-month).
+        assert_eq!(map.url("subscriber/3003"), Some("t1_3"));
+        // 1-month Tier 3 falls back to Tier 1 base (0).
+        assert_eq!(map.url("subscriber/3001"), Some("t1_0"));
     }
 
     #[test]

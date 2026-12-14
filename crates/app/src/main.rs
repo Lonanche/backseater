@@ -18,6 +18,7 @@ mod child_window;
 mod commands;
 mod controller;
 mod emote_cache;
+mod http_client;
 mod image_cache;
 mod mentions;
 mod popout;
@@ -377,6 +378,7 @@ impl BackseaterApp {
             .twitch
             .into_iter()
             .chain(state.kick)
+            .chain(state.youtube)
             .chain(settings.custom_mentions.iter().cloned())
             .collect();
         crate::settings::set_global_ignore(bks_core::IgnoreList::new(
@@ -715,6 +717,7 @@ impl BackseaterApp {
             .twitch
             .into_iter()
             .chain(state.kick)
+            .chain(state.youtube)
             .chain(self.settings.custom_mentions.iter().cloned())
             .chain(config.custom_mentions.iter().cloned());
         mention_matcher(terms, &self.settings.muted_mentions)
@@ -3086,7 +3089,7 @@ fn main() {
             gpui_component::scroll::ScrollbarShow::Scrolling;
 
         // Required so `img(<https url>)` can fetch remote emote images.
-        let http = reqwest_client::ReqwestClient::user_agent("backseater/0.1")
+        let http = http_client::AppHttpClient::user_agent("backseater/0.1")
             .expect("failed to build http client");
         cx.set_http_client(Arc::new(http));
 

@@ -148,12 +148,13 @@ impl RawClip {
         self.views.or(self.view_count)
     }
 
-    /// The thumbnail URL from whichever shape Kick returned (string or object).
+    /// The thumbnail URL from whichever shape Kick returned (string or object),
+    /// restricted to Kick's HTTPS CDN hosts.
     fn thumbnail(&self) -> Option<String> {
-        self.thumbnail_url
-            .clone()
-            .or_else(|| self.thumbnail.clone())
-            .filter(|s| !s.is_empty())
+        [self.thumbnail_url.as_deref(), self.thumbnail.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|s| bks_preview::allowed_thumbnail_url(s, &["kick.com"]))
     }
 }
 

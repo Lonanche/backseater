@@ -69,8 +69,8 @@ pub fn extract_video_id(source: &str) -> Option<String> {
     // dep and just look for the well-known markers.
     let lower = s.to_ascii_lowercase();
 
-    // watch?v=<id> (anywhere in the string).
-    if let Some(id) = capture_after(s, "v=") {
+    // watch?v=<id> (query parameter boundary: `?v=` or `&v=`, not `*v=` like `rev=`).
+    if let Some(id) = capture_query_param(s, "v") {
         return Some(id);
     }
     // youtu.be/<id>
@@ -175,6 +175,8 @@ pub async fn resolve_live_video_id(source: &str) -> Option<String> {
             if let Some(id) = first_match(&html, &EMBED_LIVE_RES).filter(|id| is_video_id(id)) {
                 return Some(id);
             }
+        } else if is_explicitly_offline(&html) {
+            return None;
         }
         // Fallback within the same fetch: scrape the `UC…` id and probe the embed
         // endpoint (covers channels whose /live page didn't carry the canonical).
@@ -187,6 +189,12 @@ pub async fn resolve_live_video_id(source: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether a `/live` (or embed) page explicitly marks the broadcast as offline
+/// or not currently live (ended VOD or upcoming/scheduled stream).
+fn is_explicitly_offline(html: &str) -> bool {
+    html.contains("LIVE_STREAM_OFFLINE") || html.contains(r#""isLiveNow":false"#)
 }
 
 /// Whether a `/live` (or embed) page describes a broadcast that is live *right
@@ -209,6 +217,9 @@ fn is_live_now(html: &str) -> bool {
 async fn probe_live_video_id(channel_id: &str) -> Option<String> {
     let url = format!("https://www.youtube.com/embed/live_stream?channel={channel_id}");
     let html = get_text(&url).await?;
+    if is_explicitly_offline(&html) {
+        return None;
+    }
     first_match(&html, &EMBED_LIVE_RES).filter(|id| is_video_id(id))
 }
 
@@ -220,7 +231,13 @@ async fn get_text(url: &str) -> Option<String> {
         .send()
         .await
     {
-        Ok(resp) => resp.text().await.ok(),
+        Ok(resp) => match resp.error_for_status() {
+            Ok(ok) => ok.text().await.ok(),
+            Err(err) => {
+                tracing::debug!("youtube GET {url} status error: {err:#}");
+                None
+            }
+        },
         Err(err) => {
             tracing::debug!("youtube GET {url} failed: {err:#}");
             None
@@ -237,16 +254,22 @@ fn first_match(text: &str, res: &[Regex]) -> Option<String> {
     })
 }
 
-/// The value after a `key=` marker (e.g. `v=`) up to the next `&`/`/`, if it's a
-/// valid video id. Case-sensitive on the value (ids are), marker matched literally.
-fn capture_after(s: &str, key: &str) -> Option<String> {
-    let idx = s.find(key)? + key.len();
-    let rest = &s[idx..];
-    let seg: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    is_video_id(&seg).then_some(seg)
+/// The value of query parameter `key` (`?key=` or `&key=`) up to `&`/`#`/`/`, if
+/// it is a valid video id. Requires a real query delimiter so `rev=` doesn't match `v=`.
+fn capture_query_param(s: &str, key: &str) -> Option<String> {
+    let (_, query) = s.split_once('?')?;
+    let query = query.split('#').next().unwrap_or(query);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                let seg = v.split('/').next().unwrap_or("");
+                if is_video_id(seg) {
+                    return Some(seg.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Locates `marker` (matched case-insensitively via `lower`) in the original `s`
@@ -278,6 +301,16 @@ mod tests {
         assert_eq!(
             extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=5").as_deref(),
             Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ")
+                .as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        // Query params merely ending in `v=` must not match `v=`.
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/@chan?rev=dQw4w9WgXcQ"),
+            None
         );
     }
 

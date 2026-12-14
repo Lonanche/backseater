@@ -28,6 +28,9 @@ pub(crate) struct Session<S> {
     next_id: u64,
     /// Subscribe command ids awaiting a reply, by channel.
     subscribing: HashMap<u64, String>,
+    /// Primary chatroom channel; an `unsub` push on a best-effort alias is
+    /// logged and ignored, while an `unsub` on the primary channel ends the session.
+    primary: Option<String>,
     /// How long the socket may stay without any frame before it counts as dead.
     silence: Duration,
 }
@@ -61,6 +64,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             lines: VecDeque::new(),
             next_id: 1,
             subscribing: HashMap::new(),
+            primary: None,
             silence,
         };
         let id = session
@@ -99,6 +103,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         primary: &str,
         aliases: &[String],
     ) -> anyhow::Result<VecDeque<PusherFrame>> {
+        self.primary = Some(primary.to_owned());
         let mut commands = Vec::with_capacity(aliases.len() + 1);
         let primary_id = self.next_id;
         for channel in std::iter::once(primary).chain(aliases.iter().map(String::as_str)) {
@@ -168,10 +173,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             .and_then(Value::as_str)
             .map(str::to_owned);
         if push.get("unsub").is_some() {
-            anyhow::bail!(
-                "Kick realtime unsubscribed {}",
-                channel.as_deref().unwrap_or("a channel")
+            if self.primary.is_none() || channel.as_deref() == self.primary.as_deref() {
+                anyhow::bail!(
+                    "Kick realtime unsubscribed {}",
+                    channel.as_deref().unwrap_or("a channel")
+                );
+            }
+            tracing::debug!(
+                "kick realtime unsubscribed alias {}",
+                channel.as_deref().unwrap_or("unknown")
             );
+            return Ok(None);
         }
         let Some(data) = push.get("pub").and_then(|p| p.get("data")) else {
             return Ok(None);
@@ -253,7 +265,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     async fn send(&mut self, text: String) -> anyhow::Result<()> {
         self.socket
-            .send(WsMessage::Text(text))
+            .send(WsMessage::Text(text.into()))
             .await
             .context("Kick realtime send failed")
     }
@@ -282,7 +294,14 @@ mod tests {
     }
 
     async fn recv(socket: &mut WebSocketStream<DuplexStream>) -> String {
-        socket.next().await.unwrap().unwrap().into_text().unwrap()
+        socket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap()
+            .to_string()
     }
 
     #[tokio::test]
@@ -429,5 +448,48 @@ mod tests {
         };
         let ((), result) = tokio::join!(server_task, client_task);
         assert!(result.unwrap_err().to_string().contains("connection limit"));
+    }
+
+    #[tokio::test]
+    async fn alias_unsub_is_ignored_while_primary_unsub_ends_session() {
+        let (client, mut server) = sockets().await;
+        let server_task = async {
+            recv(&mut server).await;
+            send(&mut server, r#"{"id":1,"connect":{}}"#).await;
+            recv(&mut server).await;
+            send(&mut server, r#"{"id":2,"subscribe":{}}"#).await;
+            // Alias unsub should be ignored; subsequent event still delivered.
+            send(
+                &mut server,
+                r#"{"push":{"channel":"chatroom_1","unsub":{}}}"#,
+            )
+            .await;
+            send(
+                &mut server,
+                r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"E","data":"{}"}}}}"#,
+            )
+            .await;
+            // Primary unsub should fail the session.
+            send(
+                &mut server,
+                r#"{"push":{"channel":"chatrooms.1.v2","unsub":{}}}"#,
+            )
+            .await;
+        };
+        let client_task = async {
+            let (mut session, _) = Session::connect(client, "tok").await.unwrap();
+            session
+                .subscribe("chatrooms.1.v2", &["chatroom_1".to_owned()])
+                .await
+                .unwrap();
+            let frame = session.next_frame().await.unwrap().unwrap();
+            assert_eq!(frame.event, "E");
+            session.next_frame().await
+        };
+        let ((), result) = tokio::join!(server_task, client_task);
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("unsubscribed chatrooms.1.v2"));
     }
 }

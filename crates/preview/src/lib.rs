@@ -39,6 +39,35 @@ pub fn web_url(input: &str) -> Option<url::Url> {
     .then_some(url)
 }
 
+/// Validates a remote thumbnail URL returned by a preview API before passing it
+/// to the image fetcher (prevents SSRF / tracking-beacon fetches in inline mode).
+///
+/// Requires `https://`, no userinfo, no custom port, a DNS domain (never a raw
+/// IP literal), and a host equal to or a subdomain of one of `allowed_domains`.
+pub fn allowed_thumbnail_url(input: &str, allowed_domains: &[&str]) -> Option<String> {
+    if input.is_empty() || input.len() > 4096 {
+        return None;
+    }
+    let url = url::Url::parse(input).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+    {
+        return None;
+    }
+    let url::Host::Domain(host) = url.host()? else {
+        return None;
+    };
+    let matches_domain = allowed_domains.iter().any(|allowed| {
+        host == *allowed
+            || (host.len() > allowed.len()
+                && host.ends_with(allowed)
+                && host.as_bytes()[host.len() - allowed.len() - 1] == b'.')
+    });
+    matches_domain.then(|| url.into())
+}
+
 /// What kind of thing a link points at — lets the UI label/style the card and
 /// grows as providers are added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -448,5 +477,33 @@ mod tests {
         assert!(!cache
             .entries
             .contains_key(&c.match_provider("fake://1").unwrap()));
+    }
+
+    #[test]
+    fn allowed_thumbnail_url_enforces_https_and_domain_allowlist() {
+        assert_eq!(
+            allowed_thumbnail_url("https://i.ytimg.com/vi/abc/hqdefault.jpg", &["ytimg.com"])
+                .as_deref(),
+            Some("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+        );
+        assert_eq!(
+            allowed_thumbnail_url("https://ytimg.com/x.jpg", &["ytimg.com"]).as_deref(),
+            Some("https://ytimg.com/x.jpg")
+        );
+        for bad in [
+            "",
+            "http://i.ytimg.com/x.jpg",
+            "https://127.0.0.1/x.jpg",
+            "https://[::1]/x.jpg",
+            "https://evil-ytimg.com/x.jpg",
+            "https://i.ytimg.com.evil.example/x.jpg",
+            "https://user@i.ytimg.com/x.jpg",
+            "https://i.ytimg.com:8443/x.jpg",
+        ] {
+            assert!(
+                allowed_thumbnail_url(bad, &["ytimg.com"]).is_none(),
+                "should reject {bad}"
+            );
+        }
     }
 }

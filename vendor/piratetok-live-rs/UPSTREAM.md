@@ -33,7 +33,8 @@ we did not disable the source checks to make the Windows build pass.
 
 | File | Change and reason |
 | --- | --- |
-| `Cargo.toml` | Library-only manifest: `autobins = false`; removed upstream CLI/example target declarations, CLI feature and CLI-only optional dependencies. |
+| `Cargo.toml` | Library-only manifest: `autobins = false`; removed upstream CLI/example target declarations, CLI feature and CLI-only optional dependencies; switched `reqwest` and `tokio-tungstenite` from `native-tls` to `rustls` so the workspace doesn't compile a duplicate TLS stack or unify `reqwest` onto `native-tls`. |
+| `src/websocket/frames.rs` | Capped `decompress_if_gzipped` at 16 MiB via `Read::take` to prevent unbounded memory allocation on malformed/oversized gzip frames. |
 | `src/lib.rs`, `src/websocket/connection.rs` | Emit `Connected` after the WebSocket handshake and room-entry send succeed, instead of immediately after resolving a room ID. Avoids falsely reporting a failed connection as live. |
 | `src/lib.rs`, `src/structs/events.rs` | Added `ConnectionError` so setup failures reach the application rather than appearing only in tracing logs. |
 | `src/structs/events.rs`, `src/websocket/connection.rs` | Added chat/emote history variants and preserve the wire envelope's history flag. Drop historical non-chat events so old gifts/follows do not trigger new alerts. |

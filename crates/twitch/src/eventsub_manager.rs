@@ -125,8 +125,6 @@ pub fn register(
         );
         return None;
     }
-    crate::pubsub::ensure_crypto_provider();
-
     let manager = manager();
     let key = AuthKey {
         client_id: auth.client_id.clone(),

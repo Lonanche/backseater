@@ -40,3 +40,7 @@ regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

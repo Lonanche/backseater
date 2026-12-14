@@ -44,6 +44,7 @@ use crate::connector::{
     build_channel_meta, clearchat_event, privmsg_to_message, usernotice_event, SelfState,
     TwitchAuth,
 };
+use crate::irc_client::IrcClient;
 
 /// JOIN leaky-bucket (Chatterino's values): at most 18 JOINs per 12.5s window
 /// (Twitch rate-limits joins to ~20/10s; 18/12.5s stays comfortably under).
@@ -513,9 +514,7 @@ async fn run_session(
                     ));
                 }
                 if let Err(err) = read.send_raw("PING :backseater\r\n").await {
-                    return SessionOutcome::Transient(
-                        anyhow::Error::new(err).context("sending IRC keepalive PING"),
-                    );
+                    return SessionOutcome::Transient(err.context("sending IRC keepalive PING"));
                 }
                 ping_sent = true;
                 read_deadline = tokio::time::Instant::now() + PONG_GRACE;
@@ -535,20 +534,14 @@ async fn run_session(
     }
 }
 
-/// Connects a tmi client, authenticated when `auth` is present.
-async fn connect(auth: &Option<TwitchAuth>) -> anyhow::Result<tmi::Client> {
-    match auth {
-        Some(a) => {
-            let creds = tmi::Credentials::new(a.login.clone(), a.oauth_pass.clone());
-            Ok(tmi::Client::builder().credentials(creds).connect().await?)
-        }
-        None => Ok(tmi::Client::anonymous().await?),
-    }
+/// Connects an IRC client, authenticated when `auth` is present.
+async fn connect(auth: &Option<TwitchAuth>) -> anyhow::Result<IrcClient> {
+    IrcClient::connect(auth.clone()).await
 }
 
 /// JOINs `channel` on the read client, honoring the join rate-limit bucket.
 async fn join_channel(
-    read: &mut tmi::Client,
+    read: &mut IrcClient,
     channel: &str,
     bucket: &mut JoinBucket,
 ) -> anyhow::Result<()> {
@@ -564,9 +557,7 @@ async fn join_channel(
 
 /// Awaits the next message from an optional write client, never resolving when
 /// there is none (so the `select!` branch is effectively disabled).
-async fn recv_opt(
-    write: Option<&mut tmi::Client>,
-) -> Result<tmi::IrcMessage, tmi::client::read::RecvError> {
+async fn recv_opt(write: Option<&mut IrcClient>) -> anyhow::Result<tmi::IrcMessage> {
     match write {
         Some(c) => c.recv().await,
         None => std::future::pending().await,
@@ -576,12 +567,18 @@ async fn recv_opt(
 /// Handles one message off the read connection: route chat/notices to the owning
 /// channel's sink, answer pings, and reconnect on a Twitch RECONNECT.
 async fn handle_read(
-    read: &mut tmi::Client,
+    read: &mut IrcClient,
     msg: &tmi::IrcMessage,
     channels: &mut HashMap<String, Channel>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    let typed = msg.as_typed().context("parsing message")?;
+    let typed = match msg.as_typed() {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::debug!("skipping malformed Twitch IRC message: {err}");
+            return Ok(());
+        }
+    };
     match typed {
         tmi::Message::RoomState(rs) => {
             let key = channel_key(rs.channel());
@@ -692,12 +689,19 @@ async fn handle_read(
 
 /// Handles write-side keepalives and rejections of our outgoing messages.
 async fn handle_write(
-    write: &mut tmi::Client,
+    write: &mut IrcClient,
     msg: &tmi::IrcMessage,
     channels: &HashMap<String, Channel>,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    match msg.as_typed().context("parsing message (write)")? {
+    let typed = match msg.as_typed() {
+        Ok(t) => t,
+        Err(err) => {
+            tracing::debug!("skipping malformed Twitch IRC write message: {err}");
+            return Ok(());
+        }
+    };
+    match typed {
         tmi::Message::Reconnect => {
             write.reconnect().await.context("reconnecting (write)")?;
         }
@@ -738,7 +742,7 @@ async fn handle_notice(notice: &tmi::Notice<'_>, channels: &HashMap<String, Chan
 /// double every message we send — only the read connection joins channels, and
 /// it receives the write connection's messages.
 async fn send_message(
-    write: &mut tmi::Client,
+    write: &mut IrcClient,
     channels: &HashMap<String, Channel>,
     channel: &str,
     text: &str,
@@ -754,18 +758,17 @@ async fn send_message(
         .filter(|&c| c != '\r' && c != '\n')
         .collect();
     let clean_text = text.replace(['\r', '\n'], " ");
-    let mut pm = write.privmsg(&clean_channel, &clean_text);
-    let clean_reply;
-    if let Some(id) = reply_parent_id {
-        clean_reply = id
+    let clean_reply: Option<String> = reply_parent_id.and_then(|id| {
+        let cleaned: String = id
             .chars()
             .filter(|&c| c != '\r' && c != '\n' && c != ';' && c != ' ')
-            .collect::<String>();
-        if !clean_reply.is_empty() {
-            pm = pm.reply_to(&clean_reply);
-        }
-    }
-    if let Err(err) = pm.send().await {
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+    if let Err(err) = write
+        .send_privmsg(&clean_channel, &clean_text, clean_reply.as_deref())
+        .await
+    {
         // The user's message didn't go out — show it, don't log it.
         fan_out(ch, ChatEvent::Error(format!("twitch send failed: {err}"))).await;
     }

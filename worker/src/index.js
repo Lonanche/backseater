@@ -17,12 +17,22 @@
 //   - Only `authorization_code` and `refresh_token` grants against Kick's fixed
 //     token endpoint are allowed, plus a public `GET /kick/config` (client id).
 //   - `redirect_uri` is fixed server-side so a caller can't redirect a code.
-//   - POST for token/refresh; GET for config; everything else is 404/405.
+//   - POST for token/refresh (application/json only, max 8 KiB, no browser Origin);
+//     GET for config; everything else is 403/404/405/413/415.
+//   - Token responses set `Cache-Control: no-store` per RFC 6749 §5.1.
 //   - Tokens/secrets are never logged.
 
 const TOKEN_URL = "https://id.kick.com/oauth/token";
 // Must match the redirect registered on the Kick app and used by the desktop app.
 const REDIRECT_URI = "http://localhost:38275";
+const MAX_BODY_BYTES = 8192;
+const MAX_PARAM_LEN = 2048;
+
+const SECURITY_HEADERS = {
+  "cache-control": "no-store",
+  pragma: "no-cache",
+  "x-content-type-options": "nosniff",
+};
 
 export default {
   async fetch(request, env) {
@@ -41,12 +51,26 @@ export default {
       return json({ error: "method_not_allowed" }, 405);
     }
 
-    let params;
-    try {
-      params = await readBody(request);
-    } catch {
-      return json({ error: "invalid_body" }, 400);
+    // Native desktop client never sends a browser Origin header; rejecting
+    // browser origins blocks cross-site web-page POSTs.
+    if (request.headers.has("origin")) {
+      return json({ error: "forbidden_origin" }, 403);
     }
+
+    if (url.pathname !== "/kick/token" && url.pathname !== "/kick/refresh") {
+      return json({ error: "not_found" }, 404);
+    }
+
+    const ct = request.headers.get("content-type") || "";
+    if (!ct.toLowerCase().includes("application/json")) {
+      return json({ error: "unsupported_media_type" }, 415);
+    }
+
+    const parsed = await readJsonBody(request);
+    if (parsed.error) {
+      return json({ error: parsed.error }, parsed.status);
+    }
+    const params = parsed.value;
 
     if (url.pathname === "/kick/token") {
       const code = str(params.code);
@@ -62,23 +86,19 @@ export default {
       });
     }
 
-    if (url.pathname === "/kick/refresh") {
-      const refreshToken = str(params.refresh_token);
-      if (!refreshToken) {
-        return json({ error: "missing_refresh_token" }, 400);
-      }
-      return exchange(env, {
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-      });
+    const refreshToken = str(params.refresh_token);
+    if (!refreshToken) {
+      return json({ error: "missing_refresh_token" }, 400);
     }
-
-    return json({ error: "not_found" }, 404);
+    return exchange(env, {
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+    });
   },
 };
 
 // Performs the token request to Kick with our client credentials added, and
-// returns Kick's response verbatim. Only the fields we control are sent.
+// streams Kick's JSON response back. Only the fields we control are sent.
 async function exchange(env, grantFields) {
   if (!env.KICK_CLIENT_ID || !env.KICK_CLIENT_SECRET) {
     return json({ error: "broker_misconfigured" }, 500);
@@ -101,31 +121,67 @@ async function exchange(env, grantFields) {
     return json({ error: "upstream_unreachable" }, 502);
   }
 
-  // Pass through Kick's body + status so the app sees real OAuth errors.
-  const text = await resp.text();
-  return new Response(text, {
+  const upstreamCt = resp.headers.get("content-type") || "";
+  if (!upstreamCt.toLowerCase().includes("application/json")) {
+    await resp.body?.cancel();
+    return json(
+      { error: "upstream_non_json", status: resp.status },
+      resp.status >= 500 ? 502 : 400,
+    );
+  }
+
+  return new Response(resp.body, {
     status: resp.status,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...SECURITY_HEADERS,
+    },
   });
 }
 
-// Accepts JSON or form-encoded bodies (we send JSON from the app).
-async function readBody(request) {
-  const ct = request.headers.get("content-type") || "";
-  if (ct.includes("application/json")) {
-    return await request.json();
+// Reads a bounded JSON object body (rejects > 8 KiB, invalid JSON, null, arrays).
+async function readJsonBody(request) {
+  const cl = Number(request.headers.get("content-length"));
+  if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
+    return { error: "payload_too_large", status: 413 };
   }
-  const form = await request.formData();
-  return Object.fromEntries(form.entries());
+
+  let raw;
+  try {
+    const buf = await request.arrayBuffer();
+    if (buf.byteLength > MAX_BODY_BYTES) {
+      return { error: "payload_too_large", status: 413 };
+    }
+    raw = new TextDecoder().decode(buf);
+  } catch {
+    return { error: "invalid_body", status: 400 };
+  }
+
+  let value;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return { error: "invalid_body", status: 400 };
+  }
+
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { error: "invalid_body", status: 400 };
+  }
+  return { value };
 }
 
 function str(v) {
-  return typeof v === "string" && v.length > 0 ? v : null;
+  return typeof v === "string" && v.length > 0 && v.length <= MAX_PARAM_LEN
+    ? v
+    : null;
 }
 
 function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json",
+      ...SECURITY_HEADERS,
+    },
   });
 }

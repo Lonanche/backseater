@@ -680,6 +680,7 @@ fn image_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .use_rustls_tls()
             .user_agent("backseater/0.1")
             // Timeouts, since reqwest's default has none: a hung download would
             // otherwise hold one of the MAX_CONCURRENT_FETCHES permits forever —
@@ -691,11 +692,59 @@ fn image_client() -> &'static reqwest::Client {
     })
 }
 
+/// Defense-in-depth URL validation for remote image fetches: allows only
+/// HTTP(S) without embedded credentials and blocks loopback / private /
+/// link-local targets in production.
+fn validate_remote_image_url(url: &str) -> anyhow::Result<()> {
+    let parsed = reqwest::Url::parse(url).context("invalid image url")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "unsupported image scheme: {}",
+        parsed.scheme()
+    );
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "image url must not contain credentials"
+    );
+    #[cfg(not(test))]
+    match parsed.host() {
+        Some(gpui::http_client::Host::Domain(host)) => {
+            let h = host.to_ascii_lowercase();
+            anyhow::ensure!(
+                h != "localhost" && !h.ends_with(".localhost"),
+                "refusing loopback image host"
+            );
+        }
+        Some(gpui::http_client::Host::Ipv4(ip)) => {
+            anyhow::ensure!(
+                !ip.is_loopback()
+                    && !ip.is_private()
+                    && !ip.is_link_local()
+                    && !ip.is_unspecified()
+                    && !ip.is_broadcast(),
+                "refusing non-public IPv4 image host"
+            );
+        }
+        Some(gpui::http_client::Host::Ipv6(ip)) => {
+            anyhow::ensure!(
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local(),
+                "refusing non-public IPv6 image host"
+            );
+        }
+        None => anyhow::bail!("image url missing host"),
+    }
+    Ok(())
+}
+
 /// Fetches the raw bytes of `url` on our own multi-threaded runtime + pooled
 /// client, holding a concurrency permit (see [`MAX_CONCURRENT_FETCHES`]). The work
 /// runs on `bridge::runtime()`; the result is handed back to the gpui-executor
 /// caller over a oneshot channel.
 async fn fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
+    validate_remote_image_url(url)?;
     let url = url.to_string();
     let (mut tx, rx) = tokio::sync::oneshot::channel();
     crate::bridge::runtime().spawn(async move {

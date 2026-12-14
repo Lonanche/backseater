@@ -11,6 +11,7 @@ mod eventsub_manager;
 mod helix;
 mod history;
 mod http;
+mod irc_client;
 mod irc_manager;
 mod ivr;
 mod preview;

@@ -119,14 +119,20 @@ fn parse_player(resp: &Value) -> Option<LinkPreview> {
     })
 }
 
-/// The largest thumbnail URL in a `thumbnails[]` array (they're ordered
+/// The largest valid thumbnail URL in a `thumbnails[]` array (they're ordered
 /// smallest→largest, but pick by width to be safe).
 fn best_thumbnail(thumbnails: &Value) -> Option<String> {
     let arr = thumbnails.as_array()?;
     arr.iter()
-        .max_by_key(|t| t["width"].as_u64().unwrap_or(0))
-        .and_then(|t| t["url"].as_str())
-        .map(|s| s.to_string())
+        .filter_map(|t| {
+            let url = bks_preview::allowed_thumbnail_url(
+                t["url"].as_str()?,
+                &["ytimg.com", "ggpht.com", "googleusercontent.com"],
+            )?;
+            Some((t["width"].as_u64().unwrap_or(0), url))
+        })
+        .max_by_key(|(w, _)| *w)
+        .map(|(_, url)| url)
 }
 
 #[cfg(test)]

@@ -16,8 +16,8 @@ autobins = false
 [dependencies]
 prost = "0.14"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
-tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

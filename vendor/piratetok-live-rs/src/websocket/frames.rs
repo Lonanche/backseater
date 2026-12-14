@@ -66,11 +66,18 @@ pub fn build_ack(log_id: i64, internal_ext: &[u8]) -> Result<Vec<u8>, TikTokLive
     Ok(frame.encode_to_vec())
 }
 
+const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn decompress_if_gzipped(data: &[u8]) -> Result<Vec<u8>, TikTokLiveError> {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
-        let mut decoder = GzDecoder::new(data);
+        let mut decoder = GzDecoder::new(data).take(MAX_DECOMPRESSED_BYTES as u64 + 1);
         let mut decompressed = Vec::new();
         decoder.read_to_end(&mut decompressed).map_err(|e| TikTokLiveError::decode(format!("gzip: {e}")))?;
+        if decompressed.len() > MAX_DECOMPRESSED_BYTES {
+            return Err(TikTokLiveError::decode(format!(
+                "gzip payload exceeds {MAX_DECOMPRESSED_BYTES} bytes"
+            )));
+        }
         Ok(decompressed)
     } else {
         Ok(data.to_vec())

@@ -75,7 +75,7 @@ fn preview_from_response(resp: IvrClipResponse) -> anyhow::Result<LinkPreview> {
     let thumbnail_url = [clip.medium, clip.small, clip.tiny]
         .into_iter()
         .flatten()
-        .find(|s| !s.is_empty());
+        .find_map(|s| bks_preview::allowed_thumbnail_url(&s, &["twitch.tv", "jtvnw.net"]));
 
     Ok(LinkPreview {
         kind: PreviewKind::Clip,
@@ -224,11 +224,11 @@ mod tests {
 
     #[test]
     fn falls_back_to_smaller_thumbnail_and_handles_missing_clip() {
-        let json = r#"{"clip":{"title":"short","medium":"","small":"https://img/small.jpg"}}"#;
+        let json = r#"{"clip":{"title":"short","medium":"http://127.0.0.1/bad.jpg","small":"https://static-cdn.jtvnw.net/small.jpg"}}"#;
         let preview = preview_from_response(serde_json::from_str(json).unwrap()).unwrap();
         assert_eq!(
             preview.thumbnail_url.as_deref(),
-            Some("https://img/small.jpg")
+            Some("https://static-cdn.jtvnw.net/small.jpg")
         );
         assert!(preview.byline.is_none());
 

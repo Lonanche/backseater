@@ -37,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Poster-frame decode for the emote picker: decode ONLY the first frame of an
 # animated emote for its static thumbnail (~1/frames the work of the full decode
 # pipeline). Version matches gpui's `image` so the `Frame` types unify.
-image = "0.25"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Installer + auto-update (see updater.rs): startup hooks, GitHub Releases
 # update source, apply-and-restart. Packaging happens in CI via the `vpk` CLI.
 velopack = "1.2"
@@ -46,7 +46,6 @@ velopack = "1.2"
 # against (see gpui-component Cargo.toml), or the two won't unify.
 gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe", features = ["font-kit", "runtime_shaders"] }
-reqwest_client = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "063e55bbc4fb13907a988111e3581595cbcaefde" }
 gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "063e55bbc4fb13907a988111e3581595cbcaefde" }
 

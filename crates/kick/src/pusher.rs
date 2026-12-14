@@ -107,7 +107,7 @@ where
         "data": { "auth": "", "channel": channel }
     });
     socket
-        .send(WsMessage::Text(request.to_string()))
+        .send(WsMessage::Text(request.to_string().into()))
         .await
         .with_context(|| format!("subscribing to {channel}"))
 }
@@ -218,10 +218,13 @@ mod tests {
             let pong = server.next().await.unwrap().unwrap().into_text().unwrap();
             let pong: serde_json::Value = serde_json::from_str(&pong).unwrap();
             assert_eq!(pong["event"], "pusher:pong");
-            server.send(WsMessage::Ping(vec![1, 2])).await.unwrap();
+            server
+                .send(WsMessage::Ping(vec![1, 2].into()))
+                .await
+                .unwrap();
             assert_eq!(
                 server.next().await.unwrap().unwrap(),
-                WsMessage::Pong(vec![1, 2])
+                WsMessage::Pong(vec![1, 2].into())
             );
             send(
                 &mut server,

@@ -170,23 +170,10 @@ struct PinEmote {
     id: String,
 }
 
-/// Installs rustls's `ring` crypto provider exactly once (the dep tree carries
-/// both `ring` and `aws-lc-rs`, so rustls can't choose on its own). Shared with
-/// the EventSub socket (`eventsub.rs`).
-pub(crate) fn ensure_crypto_provider() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// Connects to Hermes and forwards channel-point redemptions for `channel_id` as
 /// [`ChatEvent::Event`] rows. Runs until the socket closes or `tx` is dropped.
 /// Errors are returned to the caller (which posts them as a system notice).
 pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
-    ensure_crypto_provider();
-
     let (ws, _) = tokio::time::timeout(
         std::time::Duration::from_secs(15),
         tokio_tungstenite::connect_async(HERMES_URL),
@@ -211,7 +198,7 @@ pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
             r#"{{"type":"subscribe","id":"sub-{tag}-{channel_id}","subscribe":{{"id":"ps-{tag}-{channel_id}","type":"pubsub","pubsub":{{"topic":"{topic}"}}}}}}"#
         );
         write
-            .send(WsMessage::Text(subscribe))
+            .send(WsMessage::Text(subscribe.into()))
             .await
             .with_context(|| format!("subscribing to {topic}"))?;
     }
@@ -237,7 +224,7 @@ pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
             Ok(None) => break,
             Err(_) if !ping_sent => {
                 write
-                    .send(WsMessage::Ping(Vec::new()))
+                    .send(WsMessage::Ping(Default::default()))
                     .await
                     .context("sending Hermes keepalive ping")?;
                 ping_sent = true;

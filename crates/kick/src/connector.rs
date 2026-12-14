@@ -475,17 +475,6 @@ impl ChatroomUpdatedEvent {
     }
 }
 
-/// Installs rustls's `ring` crypto provider exactly once. Required because the
-/// dependency tree pulls in both `ring` and `aws-lc-rs`, so rustls can't choose
-/// a default on its own and TLS would otherwise panic.
-fn ensure_crypto_provider() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// One connection attempt: resolve the channel, subscribe to its feed, pump
 /// events until the socket dies (`Err`, retried by the caller) or closes/the
 /// tab is gone (`Ok`). The first successful join (`first_attempt`) fetches the full
@@ -498,8 +487,6 @@ async fn run_client(
     first_attempt: &mut bool,
     last_seen: &mut chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<()> {
-    ensure_crypto_provider();
-
     let info = api::fetch_channel_info(&channel)
         .await
         .with_context(|| format!("resolving kick channel {channel}"))?;
@@ -518,14 +505,16 @@ async fn run_client(
     // arrives on `channel.{channel_id}`. That event lands *only* there, so this id
     // must be right or live-status (now push-based, no poll) silently never fires.
     // We keep the `user_id` variants too, since other events were observed on them.
-    let aliases = [
+    let mut aliases = vec![
         format!("chatrooms.{}", info.chatroom_id),
         format!("chatroom_{}", info.chatroom_id),
         format!("channel.{}", info.channel_id),
         format!("channel_{}", info.channel_id),
-        format!("channel.{}", info.user_id),
-        format!("channel_{}", info.user_id),
     ];
+    if info.user_id != info.channel_id {
+        aliases.push(format!("channel.{}", info.user_id));
+        aliases.push(format!("channel_{}", info.user_id));
+    }
     let (mut feed, mut pending) = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         Feed::open(info.channel_id, &chatroom, &aliases),
