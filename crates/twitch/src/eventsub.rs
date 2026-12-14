@@ -124,9 +124,12 @@ pub(crate) struct Metadata {
 pub(crate) enum SubResult {
     /// Created — carries the subscription id (for later deletion).
     Created(String),
-    /// Twitch declined in a *normal* way (401/403: not a moderator there, or the
-    /// token has gone stale) — the feed stays off for this channel; don't retry.
+    /// 403 Forbidden: not a moderator in this channel or missing scope — keep
+    /// the feed off for this channel without retrying.
     Declined,
+    /// 401 Unauthorized: the OAuth token expired or was revoked — stop retrying
+    /// until the user logs in again.
+    Unauthorized,
 }
 
 /// Creates one websocket-transport subscription. `Ok(SubResult)` on a definitive
@@ -168,7 +171,11 @@ pub(crate) async fn subscribe(
         return Ok(SubResult::Created(id));
     }
     let text = resp.text().await.unwrap_or_default();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::UNAUTHORIZED {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        tracing::warn!("EventSub {sub_type} unauthorized ({status}): {text}");
+        return Ok(SubResult::Unauthorized);
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
         tracing::info!("EventSub {sub_type} not available ({status}): {text}");
         return Ok(SubResult::Declined);
     }

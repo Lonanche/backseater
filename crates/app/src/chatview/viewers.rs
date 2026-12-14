@@ -181,6 +181,7 @@ impl Render for ViewerListView {
             .child(Input::new(&self.input))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .child(content)

@@ -99,10 +99,10 @@ fn largest_url(urls: &HashMap<String, String>) -> Option<String> {
 }
 
 fn to_emote(e: Emoticon) -> Option<Emote> {
-    let url = largest_url(&e.urls)?;
-    // FFZ only attaches an `animated` map to animated emotes, so its presence is
-    // the animation signal (we still render the static `urls` for simplicity).
-    let animated = e.animated.is_some();
+    let (url, animated) = match e.animated.as_ref().and_then(largest_url) {
+        Some(url) => (url, true),
+        None => (largest_url(&e.urls)?, false),
+    };
     let author = e.owner.map(|o| o.display_name).filter(|n| !n.is_empty());
     Some(Emote {
         id: e.id.to_string(),
@@ -239,8 +239,12 @@ mod tests {
         assert!(!first.animated);
         assert_eq!(first.tooltip.provider, "FFZ");
         assert_eq!(first.tooltip.author.as_deref(), Some("Zrek"));
-        // Second emote has an `animated` map → animated.
+        // Second emote has an `animated` map → animated URL is selected.
         assert!(emotes[1].animated);
+        assert_eq!(
+            emotes[1].url,
+            "https://cdn.frankerfacez.com/emote/2/animated/1"
+        );
         assert_eq!(emotes[1].tooltip.author, None);
     }
 

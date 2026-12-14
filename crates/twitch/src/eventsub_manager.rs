@@ -190,6 +190,12 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
     let mut attempt: u32 = 0;
 
     loop {
+        // Never open an EventSub socket with 0 channels: Twitch closes idle
+        // sockets with no subscriptions after 10s (close code 4003), causing
+        // a pointless connect/disconnect loop when all Twitch tabs are closed.
+        if channels.is_empty() && wait_for_channel(&mut channels, &mut commands).await {
+            break;
+        }
         let started = std::time::Instant::now();
         let outcome = run_session(&auth, &mut channels, &mut commands).await;
         // Tell every channel's UI its feed went quiet (a reconnect will re-assert
@@ -211,6 +217,13 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
         }
         match outcome {
             SessionOutcome::Shutdown => break, // command sender dropped — task retired
+            SessionOutcome::Unauthorized => {
+                tracing::warn!(
+                    "twitch moderator feed: OAuth token expired or revoked; \
+                     stopping EventSub until you log in again"
+                );
+                break;
+            }
             SessionOutcome::TransportLimit => {
                 // Opening another socket would make this worse. Something else is
                 // holding the user's 3 EventSub slots (a stale session, another
@@ -262,10 +275,25 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
 enum SessionOutcome {
     /// The command channel closed — the task should retire.
     Shutdown,
+    /// The user's OAuth token returned 401 Unauthorized — stop retrying until re-login.
+    Unauthorized,
     /// Hit the 3-socket transport limit creating a subscription.
     TransportLimit,
-    /// A transient failure (socket drop, keepalive miss, reconnect request).
+    /// A transient failure (socket drop, keepalive miss, failed migration).
     Transient(anyhow::Error),
+}
+
+enum ChannelSubOutcome {
+    Ok {
+        sub_ids: Vec<String>,
+        moderate_active: bool,
+    },
+    Unauthorized,
+}
+
+enum FrameAction {
+    Continue,
+    Reconnect(String),
 }
 
 /// Runs one WebSocket session: connect, read the welcome, subscribe every
@@ -289,7 +317,7 @@ async fn run_session(
     let (mut write, mut read) = ws.split();
 
     // Await the welcome, answering protocol pings in the meantime.
-    let (session_id, keepalive_secs) = match read_welcome(&mut write, &mut read).await {
+    let (mut session_id, keepalive_secs) = match read_welcome(&mut write, &mut read).await {
         Ok(pair) => pair,
         Err(err) => return SessionOutcome::Transient(err),
     };
@@ -298,7 +326,10 @@ async fn run_session(
     // (Re)subscribe every registered channel on this fresh session.
     for (broadcaster_id, ch) in channels.iter_mut() {
         match subscribe_channel(&client, auth, &session_id, broadcaster_id).await {
-            Ok((sub_ids, moderate_active)) => {
+            Ok(ChannelSubOutcome::Ok {
+                sub_ids,
+                moderate_active,
+            }) => {
                 ch.sub_ids = sub_ids;
                 if moderate_active && !ch.moderate_active {
                     ch.moderate_active = true;
@@ -309,6 +340,7 @@ async fn run_session(
                     .await;
                 }
             }
+            Ok(ChannelSubOutcome::Unauthorized) => return SessionOutcome::Unauthorized,
             Err(err) if is_transport_limit(&err) => return SessionOutcome::TransportLimit,
             Err(err) => return SessionOutcome::Transient(err),
         }
@@ -317,7 +349,7 @@ async fn run_session(
     // Pump: notifications from the socket, plus register/unregister commands.
     // Track the keepalive deadline explicitly so Register/Unregister commands
     // don't reset the socket keepalive timer.
-    let frame_timeout = std::time::Duration::from_secs(keepalive_secs + 15);
+    let mut frame_timeout = std::time::Duration::from_secs(keepalive_secs + 15);
     let mut frame_deadline = tokio::time::Instant::now() + frame_timeout;
     loop {
         tokio::select! {
@@ -340,7 +372,7 @@ async fn run_session(
                         sinks.insert(id, sink);
                         let mut ch = Channel { sinks, sub_ids: Vec::new(), moderate_active: false };
                         match subscribe_channel(&client, auth, &session_id, &broadcaster_id).await {
-                            Ok((sub_ids, moderate_active)) => {
+                            Ok(ChannelSubOutcome::Ok { sub_ids, moderate_active }) => {
                                 ch.sub_ids = sub_ids;
                                 if moderate_active {
                                     ch.moderate_active = true;
@@ -350,6 +382,10 @@ async fn run_session(
                                     }).await;
                                 }
                                 channels.insert(broadcaster_id, ch);
+                            }
+                            Ok(ChannelSubOutcome::Unauthorized) => {
+                                channels.insert(broadcaster_id, ch);
+                                return SessionOutcome::Unauthorized;
                             }
                             Err(err) if is_transport_limit(&err) => {
                                 channels.insert(broadcaster_id, ch);
@@ -396,8 +432,31 @@ async fn run_session(
                 };
                 match frame {
                     WsMessage::Text(t) => {
-                        if let Some(outcome) = handle_frame(&t, channels).await {
-                            return outcome;
+                        match handle_frame(&t, channels).await {
+                            FrameAction::Continue => {}
+                            FrameAction::Reconnect(reconnect_url) => {
+                                // Twitch's session_reconnect protocol: connect to
+                                // reconnect_url, await session_welcome on the new
+                                // socket, then swap — preserving all subscriptions
+                                // with zero missed events and zero Helix POSTs.
+                                match migrate_session(&reconnect_url).await {
+                                    Ok((new_write, new_read, new_id, new_keepalive)) => {
+                                        tracing::info!("EventSub session migrated cleanly");
+                                        write = new_write;
+                                        read = new_read;
+                                        session_id = new_id;
+                                        frame_timeout =
+                                            std::time::Duration::from_secs(new_keepalive + 15);
+                                        frame_deadline =
+                                            tokio::time::Instant::now() + frame_timeout;
+                                    }
+                                    Err(err) => {
+                                        return SessionOutcome::Transient(err.context(
+                                            "EventSub session_reconnect migration failed",
+                                        ));
+                                    }
+                                }
+                            }
                         }
                     }
                     WsMessage::Ping(p) => { let _ = write.send(WsMessage::Pong(p)).await; }
@@ -411,14 +470,51 @@ async fn run_session(
     }
 }
 
+/// Validates that an EventSub `reconnect_url` is `wss://` on a `twitch.tv` host
+/// (prevents following an unexpected or non-TLS URL).
+fn valid_reconnect_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if url.scheme() != "wss" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    url.host_str()
+        .is_some_and(|h| h == "twitch.tv" || h.ends_with(".twitch.tv"))
+}
+
+type WsStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn migrate_session(
+    reconnect_url: &str,
+) -> anyhow::Result<(
+    futures_util::stream::SplitSink<WsStream, WsMessage>,
+    futures_util::stream::SplitStream<WsStream>,
+    String,
+    u64,
+)> {
+    anyhow::ensure!(
+        valid_reconnect_url(reconnect_url),
+        "rejected invalid EventSub reconnect_url"
+    );
+    let (ws, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio_tungstenite::connect_async(reconnect_url),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("EventSub reconnect_url connect timed out"))??;
+    let (mut new_write, mut new_read) = ws.split();
+    let (new_id, new_keepalive) = read_welcome(&mut new_write, &mut new_read).await?;
+    Ok((new_write, new_read, new_id, new_keepalive))
+}
+
 /// Parses a notification/reconnect/revocation text frame, routing notifications
-/// to the owning channel's sink. Returns `Some(outcome)` when the session should
-/// end (Twitch moved the session), else `None` to keep pumping.
-async fn handle_frame(
-    text: &str,
-    channels: &mut HashMap<String, Channel>,
-) -> Option<SessionOutcome> {
-    let frame: Frame = serde_json::from_str(text).ok()?;
+/// to the owning channel's sink.
+async fn handle_frame(text: &str, channels: &mut HashMap<String, Channel>) -> FrameAction {
+    let Ok(frame) = serde_json::from_str::<Frame>(text) else {
+        return FrameAction::Continue;
+    };
     match frame.metadata.message_type.as_str() {
         "notification" => {
             let sub = &frame.payload["subscription"];
@@ -435,33 +531,54 @@ async fn handle_frame(
                     ch.fan_out(ev).await;
                 }
             }
-            None
+            FrameAction::Continue
         }
-        // Twitch is moving the session to another edge; reconnect from scratch.
-        "session_reconnect" => Some(SessionOutcome::Transient(anyhow::anyhow!(
-            "EventSub session moved by Twitch"
-        ))),
+        "session_reconnect" => {
+            if let Some(url) = frame.payload["session"]["reconnect_url"].as_str() {
+                FrameAction::Reconnect(url.to_string())
+            } else {
+                FrameAction::Reconnect(String::new())
+            }
+        }
         "revocation" => {
-            let sub_type = frame.payload["subscription"]["type"]
+            let sub = &frame.payload["subscription"];
+            let sub_id = sub["id"].as_str().unwrap_or_default();
+            let sub_type = sub["type"].as_str().unwrap_or_default();
+            let broadcaster_id = sub["condition"]["broadcaster_user_id"]
                 .as_str()
                 .unwrap_or_default();
-            tracing::warn!("EventSub subscription revoked: {sub_type}");
-            None
+            tracing::warn!(
+                "EventSub subscription revoked: {sub_type} (broadcaster={broadcaster_id})"
+            );
+            if let Some(ch) = channels.get_mut(broadcaster_id) {
+                if !sub_id.is_empty() {
+                    ch.sub_ids.retain(|id| id != sub_id);
+                }
+                if ch.moderate_active && (sub_type == "channel.moderate" || ch.sub_ids.is_empty()) {
+                    ch.moderate_active = false;
+                    ch.fan_out(ChatEvent::ModFeed {
+                        platform: Platform::Twitch,
+                        active: false,
+                    })
+                    .await;
+                }
+            }
+            FrameAction::Continue
         }
-        _ => None, // session_keepalive and anything future.
+        _ => FrameAction::Continue, // session_keepalive and anything future.
     }
 }
 
 /// Creates a channel's subscriptions on `session_id`, returning the created ids
-/// and whether `channel.moderate` came up. A per-subscription normal decline
-/// (401/403) just omits that subscription; a transport-limit / transient error
-/// propagates so the caller reconnects or backs off.
+/// and whether `channel.moderate` came up. A 403 decline just omits that
+/// subscription; a 401 returns `ChannelSubOutcome::Unauthorized`; a transport
+/// limit / transient error propagates so the caller reconnects or backs off.
 async fn subscribe_channel(
     client: &reqwest::Client,
     auth: &EventsubAuth,
     session_id: &str,
     broadcaster_id: &str,
-) -> anyhow::Result<(Vec<String>, bool)> {
+) -> anyhow::Result<ChannelSubOutcome> {
     let mut sub_ids = Vec::new();
     let mut moderate_active = false;
 
@@ -483,6 +600,7 @@ async fn subscribe_channel(
             SubResult::Declined => {
                 tracing::info!("not a moderator in this channel — rich moderation notices stay off")
             }
+            SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
         }
     }
     if auth.wants_automod() {
@@ -490,6 +608,7 @@ async fn subscribe_channel(
             match subscribe(client, auth, session_id, broadcaster_id, sub_type, "2").await? {
                 SubResult::Created(id) => sub_ids.push(id),
                 SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
             }
         }
     }
@@ -501,6 +620,7 @@ async fn subscribe_channel(
             match subscribe(client, auth, session_id, broadcaster_id, sub_type, "1").await? {
                 SubResult::Created(id) => sub_ids.push(id),
                 SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
             }
         }
     }
@@ -510,7 +630,10 @@ async fn subscribe_channel(
             sub_ids.len()
         );
     }
-    Ok((sub_ids, moderate_active))
+    Ok(ChannelSubOutcome::Ok {
+        sub_ids,
+        moderate_active,
+    })
 }
 
 /// Reads frames until the `session_welcome`, answering protocol pings. Returns
@@ -554,6 +677,42 @@ where
     }
 }
 
+/// Waits until at least one channel is registered, or returns `true` on shutdown.
+async fn wait_for_channel(
+    channels: &mut HashMap<String, Channel>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    while channels.is_empty() {
+        match commands.recv().await {
+            None => return true,
+            Some(Command::Register {
+                broadcaster_id,
+                id,
+                sink,
+            }) => {
+                channels
+                    .entry(broadcaster_id)
+                    .or_insert_with(|| Channel {
+                        sinks: HashMap::new(),
+                        sub_ids: Vec::new(),
+                        moderate_active: false,
+                    })
+                    .sinks
+                    .insert(id, sink);
+            }
+            Some(Command::Unregister { broadcaster_id, id }) => {
+                if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                    ch.sinks.remove(&id);
+                    if ch.sinks.is_empty() {
+                        channels.remove(&broadcaster_id);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Sleeps until `dur` elapses while still applying `Register`/`Unregister`
 /// commands to `channels` (so no channel is lost or leaked during backoff, and
 /// a tab open/close cannot abort the 60s 429 cooldown early). Returns `true`
@@ -592,6 +751,85 @@ async fn sleep_or_shutdown(
                     }
                 }
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_url_requires_wss_twitch_host() {
+        assert!(valid_reconnect_url(
+            "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=10"
+        ));
+        for bad in [
+            "",
+            "ws://eventsub.wss.twitch.tv/ws",
+            "https://eventsub.wss.twitch.tv/ws",
+            "wss://evil.example/ws",
+            "wss://twitch.tv.evil.example/ws",
+            "wss://user@eventsub.wss.twitch.tv/ws",
+        ] {
+            assert!(!valid_reconnect_url(bad), "should reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_removes_sub_and_disables_mod_feed() {
+        let (tx, mut rx) = bks_platform::chat_channel();
+        let mut channels = HashMap::new();
+        channels.insert(
+            "42".to_string(),
+            Channel {
+                sinks: HashMap::from([(1, tx)]),
+                sub_ids: vec!["sub-mod".to_string(), "sub-auto".to_string()],
+                moderate_active: true,
+            },
+        );
+        let frame = serde_json::json!({
+            "metadata": { "message_type": "revocation" },
+            "payload": {
+                "subscription": {
+                    "id": "sub-mod",
+                    "type": "channel.moderate",
+                    "condition": { "broadcaster_user_id": "42" }
+                }
+            }
+        })
+        .to_string();
+        assert!(matches!(
+            handle_frame(&frame, &mut channels).await,
+            FrameAction::Continue
+        ));
+        let ch = channels.get("42").unwrap();
+        assert_eq!(ch.sub_ids, vec!["sub-auto".to_string()]);
+        assert!(!ch.moderate_active);
+        assert!(matches!(
+            rx.recv().await,
+            Some(ChatEvent::ModFeed {
+                platform: Platform::Twitch,
+                active: false
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_reconnect_returns_reconnect_url() {
+        let mut channels = HashMap::new();
+        let frame = serde_json::json!({
+            "metadata": { "message_type": "session_reconnect" },
+            "payload": {
+                "session": { "reconnect_url": "wss://eventsub.wss.twitch.tv/ws?k=1" }
+            }
+        })
+        .to_string();
+        match handle_frame(&frame, &mut channels).await {
+            FrameAction::Reconnect(url) => {
+                assert_eq!(url, "wss://eventsub.wss.twitch.tv/ws?k=1");
+            }
+            FrameAction::Continue => panic!("expected FrameAction::Reconnect"),
         }
     }
 }

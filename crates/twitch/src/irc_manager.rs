@@ -370,6 +370,21 @@ async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedRece
         }
         match outcome {
             SessionOutcome::Shutdown => break, // command sender dropped — task retired
+            SessionOutcome::AuthFailed(err) => {
+                tracing::warn!("twitch IRC authentication failed: {err:#}; stopping reconnects");
+                for ch in channels.values() {
+                    for s in ch.sinks.values() {
+                        let _ = s
+                            .sink
+                            .send(ChatEvent::Error(
+                                "Twitch login expired or invalid — log in again in Settings → Account"
+                                    .to_string(),
+                            ))
+                            .await;
+                    }
+                }
+                break;
+            }
             SessionOutcome::Transient(err) => {
                 // A session that held for a while is a fresh outage, not a
                 // continuation of the previous backoff.
@@ -407,8 +422,16 @@ async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedRece
 enum SessionOutcome {
     /// The command channel closed — the task should retire.
     Shutdown,
+    /// Twitch rejected our OAuth token — surface once and stop reconnecting.
+    AuthFailed(anyhow::Error),
     /// A transient failure (socket drop, connect error, reconnect request).
     Transient(anyhow::Error),
+}
+
+fn is_auth_failure(err: &anyhow::Error) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("authentication failed")
 }
 
 /// Runs one connection session: connect the read (and, when authed, write)
@@ -427,11 +450,13 @@ async fn run_session(
     // no write client (sending errors upstream before reaching here).
     let mut read = match connect(auth).await.context("connecting to Twitch (read)") {
         Ok(c) => c,
+        Err(err) if is_auth_failure(&err) => return SessionOutcome::AuthFailed(err),
         Err(err) => return SessionOutcome::Transient(err),
     };
     let mut write = if auth.is_some() {
         match connect(auth).await.context("connecting to Twitch (write)") {
             Ok(c) => Some(c),
+            Err(err) if is_auth_failure(&err) => return SessionOutcome::AuthFailed(err),
             Err(err) => return SessionOutcome::Transient(err),
         }
     } else {
@@ -445,13 +470,17 @@ async fn run_session(
         }
     }
 
-    // Proactive IRC keepalive: if the read socket is completely silent for 180s
-    // (quiet channel or half-open TCP after OS sleep/wake), send a PING and
-    // reconnect if Twitch doesn't answer within 30s.
+    // Proactive IRC keepalive: if a socket is completely silent for 180s
+    // (quiet channel, lurking write socket, or half-open TCP after OS sleep),
+    // send a PING and reconnect if Twitch doesn't answer within 30s.
     const IDLE_PING: std::time::Duration = std::time::Duration::from_secs(180);
     const PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
     let mut ping_sent = false;
     let mut read_deadline = tokio::time::Instant::now() + IDLE_PING;
+    let mut write_ping_sent = false;
+    let mut write_deadline = write
+        .is_some()
+        .then(|| tokio::time::Instant::now() + IDLE_PING);
 
     loop {
         tokio::select! {
@@ -489,10 +518,14 @@ async fn run_session(
                 }
                 Some(Command::Send { channel, text, reply_parent_id }) => {
                     if let Some(w) = write.as_mut() {
-                        send_message(
+                        if let Err(err) = send_message(
                             w, channels, &channel, &text,
                             reply_parent_id.as_deref(),
-                        ).await;
+                        ).await {
+                            return SessionOutcome::Transient(
+                                err.context("Twitch IRC write connection failed"),
+                            );
+                        }
                     }
                 }
             },
@@ -519,9 +552,11 @@ async fn run_session(
                 ping_sent = true;
                 read_deadline = tokio::time::Instant::now() + PONG_GRACE;
             }
-            // Drain the write client's incoming stream (USERSTATE/NOTICE responses
-            // to our sends). `recv()` never resolves when there's no write client.
+            // Drain the write client's incoming stream (USERSTATE/NOTICE/PONG
+            // responses). `recv()` never resolves when there's no write client.
             msg = recv_opt(write.as_mut()) => {
+                write_ping_sent = false;
+                write_deadline = Some(tokio::time::Instant::now() + IDLE_PING);
                 let msg = match msg.context("receiving message (write)") {
                     Ok(m) => m,
                     Err(err) => return SessionOutcome::Transient(err),
@@ -530,7 +565,30 @@ async fn run_session(
                     return SessionOutcome::Transient(err);
                 }
             }
+            _ = sleep_until_opt(write_deadline) => {
+                if write_ping_sent {
+                    return SessionOutcome::Transient(anyhow::anyhow!(
+                        "Twitch IRC write connection timed out waiting for PONG"
+                    ));
+                }
+                if let Some(w) = write.as_mut() {
+                    if let Err(err) = w.send_raw("PING :backseater\r\n").await {
+                        return SessionOutcome::Transient(
+                            err.context("sending IRC write keepalive PING"),
+                        );
+                    }
+                }
+                write_ping_sent = true;
+                write_deadline = Some(tokio::time::Instant::now() + PONG_GRACE);
+            }
         }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -672,8 +730,15 @@ async fn handle_read(
         tmi::Message::Notice(notice) => handle_notice(&notice, channels).await,
         // Twitch asked us to reconnect: reconnect this same read client in place
         // and re-JOIN every channel on it (a fresh session drops the joins).
+        // Reset per-session flags so ROOMSTATE triggers gap-fill and mode sync.
         tmi::Message::Reconnect => {
             read.reconnect().await.context("reconnecting")?;
+            for ch in channels.values_mut() {
+                for s in ch.sinks.values_mut() {
+                    s.channel_meta_sent = false;
+                    s.modes_synced = false;
+                }
+            }
             let mut bucket = JoinBucket::new();
             for channel in channels.keys().cloned().collect::<Vec<_>>() {
                 join_channel(read, &channel, &mut bucket).await?;
@@ -747,9 +812,9 @@ async fn send_message(
     channel: &str,
     text: &str,
     reply_parent_id: Option<&str>,
-) {
+) -> anyhow::Result<()> {
     let Some(ch) = channels.get(&channel_key(channel)) else {
-        return;
+        return Ok(());
     };
     // Strip CR/LF from all interpolated IRC fields so untrusted input can never
     // inject raw IRC commands onto the authenticated write socket.
@@ -769,9 +834,12 @@ async fn send_message(
         .send_privmsg(&clean_channel, &clean_text, clean_reply.as_deref())
         .await
     {
-        // The user's message didn't go out — show it, don't log it.
+        // The user's message didn't go out — show it and bubble the error up so
+        // the session reconnects the dead write socket.
         fan_out(ch, ChatEvent::Error(format!("twitch send failed: {err}"))).await;
+        return Err(err);
     }
+    Ok(())
 }
 
 /// Merges a ROOMSTATE into the channel's current modes, returning whether

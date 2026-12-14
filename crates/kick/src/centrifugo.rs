@@ -28,11 +28,22 @@ pub(crate) struct Session<S> {
     next_id: u64,
     /// Subscribe command ids awaiting a reply, by channel.
     subscribing: HashMap<u64, String>,
+    /// Pending `refresh` command id awaiting its TTL reply.
+    refreshing: Option<u64>,
+    /// Updated token TTL returned by the latest `refresh` reply.
+    refreshed_ttl: Option<Duration>,
     /// Primary chatroom channel; an `unsub` push on a best-effort alias is
     /// logged and ignored, while an `unsub` on the primary channel ends the session.
     primary: Option<String>,
     /// How long the socket may stay without any frame before it counts as dead.
     silence: Duration,
+}
+
+/// Outcome of polling the session with an optional caller deadline.
+pub(crate) enum NextEvent {
+    Frame(PusherFrame),
+    Closed,
+    Timeout,
 }
 
 /// Kick pings every 25 s; this long with no frame at all means the
@@ -51,21 +62,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         socket: WebSocketStream<S>,
         token: &str,
     ) -> anyhow::Result<(Self, Connected)> {
-        Self::connect_with_silence(socket, token, SILENCE).await
+        Self::connect_inner(socket, token, None).await
     }
 
+    #[cfg(test)]
     async fn connect_with_silence(
         socket: WebSocketStream<S>,
         token: &str,
         silence: Duration,
+    ) -> anyhow::Result<(Self, Connected)> {
+        Self::connect_inner(socket, token, Some(silence)).await
+    }
+
+    async fn connect_inner(
+        socket: WebSocketStream<S>,
+        token: &str,
+        fixed_silence: Option<Duration>,
     ) -> anyhow::Result<(Self, Connected)> {
         let mut session = Self {
             socket,
             lines: VecDeque::new(),
             next_id: 1,
             subscribing: HashMap::new(),
+            refreshing: None,
+            refreshed_ttl: None,
             primary: None,
-            silence,
+            silence: fixed_silence.unwrap_or(SILENCE),
         };
         let id = session
             .command(
@@ -74,10 +96,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             )
             .await?;
         loop {
-            let reply = session
-                .next_reply()
-                .await?
-                .context("Kick realtime closed before confirming the connection")?;
+            let reply = match session.next_reply_until(None).await? {
+                Reply::Value(v) => v,
+                Reply::Closed => {
+                    anyhow::bail!("Kick realtime closed before confirming the connection");
+                }
+                Reply::Timeout => unreachable!("no caller deadline"),
+            };
             if reply_id(&reply) != Some(id) {
                 continue;
             }
@@ -85,6 +110,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 anyhow::bail!("Kick realtime refused the connection: {error}");
             }
             let connect = reply.get("connect").cloned().unwrap_or_default();
+            if fixed_silence.is_none() {
+                if let Some(ping_secs) = connect.get("ping").and_then(Value::as_u64) {
+                    if ping_secs > 0 {
+                        // Allow 2 missed server pings + 10s grace, never below SILENCE.
+                        let negotiated =
+                            Duration::from_secs(ping_secs.saturating_mul(2).saturating_add(10));
+                        session.silence = negotiated.max(SILENCE);
+                    }
+                }
+            }
             let expires = connect.get("expires").and_then(Value::as_bool) == Some(true);
             let ttl = connect
                 .get("ttl")
@@ -116,10 +151,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.send(commands.join("\n")).await?;
         let mut early = VecDeque::new();
         loop {
-            let message = self
-                .next_reply()
-                .await?
-                .context("Kick realtime closed before confirming the chat subscription")?;
+            let message = match self.next_reply_until(None).await? {
+                Reply::Value(v) => v,
+                Reply::Closed => {
+                    anyhow::bail!("Kick realtime closed before confirming the chat subscription");
+                }
+                Reply::Timeout => unreachable!("no caller deadline"),
+            };
             if reply_id(&message) == Some(primary_id) {
                 self.subscribing.remove(&primary_id);
                 if let Some(error) = message.get("error") {
@@ -135,29 +173,71 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
     /// Renews the connection token before it expires.
     pub(crate) async fn refresh(&mut self, token: &str) -> anyhow::Result<()> {
-        self.command("refresh", serde_json::json!({ "token": token }))
-            .await
-            .map(drop)
+        let id = self
+            .command("refresh", serde_json::json!({ "token": token }))
+            .await?;
+        self.refreshing = Some(id);
+        Ok(())
+    }
+
+    /// Returns any updated token TTL negotiated in the most recent `refresh` reply.
+    pub(crate) fn take_refreshed_ttl(&mut self) -> Option<Duration> {
+        self.refreshed_ttl.take()
     }
 
     /// The next event, answering pings on the way. `Ok(None)` = the socket closed.
+    #[cfg(test)]
     pub(crate) async fn next_frame(&mut self) -> anyhow::Result<Option<PusherFrame>> {
-        while let Some(message) = self.next_reply().await? {
-            if let Some(frame) = self.handle(message)? {
-                return Ok(Some(frame));
+        match self.next_frame_until(None).await? {
+            NextEvent::Frame(f) => Ok(Some(f)),
+            NextEvent::Closed => Ok(None),
+            NextEvent::Timeout => unreachable!("no caller deadline"),
+        }
+    }
+
+    /// Like `next_frame`, but yields `NextEvent::Timeout` if `deadline` elapses
+    /// while waiting for incoming data — without ever cancelling an in-flight
+    /// WebSocket ping/pong write.
+    pub(crate) async fn next_frame_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<NextEvent> {
+        loop {
+            match self.next_reply_until(deadline).await? {
+                Reply::Value(message) => {
+                    if let Some(frame) = self.handle(message)? {
+                        return Ok(NextEvent::Frame(frame));
+                    }
+                }
+                Reply::Closed => return Ok(NextEvent::Closed),
+                Reply::Timeout => return Ok(NextEvent::Timeout),
             }
         }
-        Ok(None)
     }
 
     /// Interprets one reply or push; `Some` for an event.
     fn handle(&mut self, message: Value) -> anyhow::Result<Option<PusherFrame>> {
         if let Some(id) = reply_id(&message) {
             let channel = self.subscribing.remove(&id);
+            let was_refresh = self.refreshing == Some(id);
+            if was_refresh {
+                self.refreshing = None;
+            }
             if let Some(error) = message.get("error") {
                 match channel {
                     Some(channel) => tracing::debug!("kick realtime refused {channel}: {error}"),
                     None => anyhow::bail!("Kick realtime command failed: {error}"),
+                }
+            } else if was_refresh {
+                if let Some(refresh) = message.get("refresh") {
+                    let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
+                    if let Some(ttl) = refresh
+                        .get("ttl")
+                        .and_then(Value::as_u64)
+                        .filter(|_| expires)
+                    {
+                        self.refreshed_ttl = Some(Duration::from_secs(ttl));
+                    }
                 }
             }
             return Ok(None);
@@ -203,8 +283,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }))
     }
 
-    /// The next JSON line from the server, answering `{}` pings.
-    async fn next_reply(&mut self) -> anyhow::Result<Option<Value>> {
+    /// The next JSON line from the server, answering `{}` pings. Only the
+    /// cancel-safe socket read is raced against `deadline`; pong/ping writes
+    /// always run to completion.
+    async fn next_reply_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<Reply> {
+        let mut silence_deadline = tokio::time::Instant::now() + self.silence;
         loop {
             if let Some(line) = self.lines.pop_front() {
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
@@ -216,15 +302,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         .context("answering Kick realtime ping")?;
                     continue;
                 }
-                return Ok(Some(value));
+                return Ok(Reply::Value(value));
             }
             // Any frame counts, pings included: a quiet chat can go minutes
             // without an event while the socket is healthy.
-            let Some(frame) = tokio::time::timeout(self.silence, self.socket.next())
-                .await
-                .map_err(|_| anyhow::anyhow!("Kick realtime went silent"))?
-            else {
-                return Ok(None);
+            let frame = tokio::select! {
+                biased;
+                frame = self.socket.next() => {
+                    silence_deadline = tokio::time::Instant::now() + self.silence;
+                    frame
+                }
+                () = sleep_until_opt(deadline) => return Ok(Reply::Timeout),
+                () = tokio::time::sleep_until(silence_deadline) => {
+                    anyhow::bail!("Kick realtime went silent");
+                }
+            };
+            let Some(frame) = frame else {
+                return Ok(Reply::Closed);
             };
             match frame.context("Kick realtime websocket error")? {
                 WsMessage::Text(text) => self.lines.extend(
@@ -240,7 +334,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 WsMessage::Close(Some(close)) => {
                     anyhow::bail!("Kick realtime closed ({}): {}", close.code, close.reason);
                 }
-                WsMessage::Close(None) => return Ok(None),
+                WsMessage::Close(None) => return Ok(Reply::Closed),
                 _ => {}
             }
         }
@@ -268,6 +362,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             .send(WsMessage::Text(text.into()))
             .await
             .context("Kick realtime send failed")
+    }
+}
+
+enum Reply {
+    Value(Value),
+    Closed,
+    Timeout,
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

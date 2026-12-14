@@ -70,6 +70,7 @@ impl Harness {
                     popouts: Vec::new(),
                     popout_views: Vec::new(),
                     mentions_window: None,
+                    mentions_window_view: None,
                     _login_watch: cx.spawn(async |_, _| {}),
                     obs_running: false,
                     _obs_watch: cx.spawn(async |_, _| {}),

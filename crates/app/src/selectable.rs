@@ -440,6 +440,16 @@ impl SelectableText {
         self.starts_row = starts_row;
         self
     }
+
+    /// Applies per-byte-range highlight styles (e.g. 7TV gradient username colors)
+    /// inside this single shaped `StyledText` without splitting into per-char divs.
+    pub fn with_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, gpui::HighlightStyle)>,
+    ) -> Self {
+        self.styled = self.styled.with_highlights(highlights);
+        self
+    }
 }
 
 impl IntoElement for SelectableText {
@@ -641,38 +651,59 @@ impl Element for SelectableImage {
 /// one quad per line the range spans (a wrapped token can cover several lines).
 fn paint_highlight(layout: &TextLayout, text: &str, range: Range<usize>, window: &mut Window) {
     let line_height = layout.line_height();
+    let bounds_right = layout.bounds().right();
     let color = selection_color();
 
     // Walk the range char-boundary by char-boundary, grouping consecutive
     // positions that share a line into one quad. position_for_index gives the
-    // top-left of each index; the gap to the next index is the glyph advance.
+    // top-left of each index; when the next boundary wraps to a new line, the
+    // current character is the last one on this line so we extend the quad to
+    // the layout's right edge (covering both the final char and single-char
+    // wrapped lines).
     let mut idx = range.start;
     while idx < range.end {
         let Some(start_pos) = layout.position_for_index(idx) else {
             break;
         };
-        // Extend along this line until the y changes (a wrap) or range ends.
-        let mut end = next_boundary(text, idx);
-        let mut end_pos = layout.position_for_index(end).unwrap_or(start_pos);
+        let mut end = idx;
+        let mut end_pos = start_pos;
+        let mut wrapped = false;
         while end < range.end {
             let next = next_boundary(text, end);
             let Some(p) = layout.position_for_index(next) else {
+                end = next;
+                wrapped = true;
                 break;
             };
             if p.y != start_pos.y {
-                break; // wrapped to a new line; close this quad here.
+                // `next` starts on the following line, so `end..next` was the
+                // final character on `start_pos.y`. Advance past it and extend
+                // this line's highlight to the line's right edge.
+                end = next;
+                wrapped = true;
+                break;
             }
             end = next;
             end_pos = p;
         }
+        let raw_end_x = if wrapped {
+            bounds_right.max(end_pos.x)
+        } else {
+            end_pos.x
+        };
+        let (left_x, right_x) = if raw_end_x >= start_pos.x {
+            (start_pos.x, raw_end_x)
+        } else {
+            (raw_end_x, start_pos.x)
+        };
         let quad_bounds = Bounds {
-            origin: start_pos,
-            size: gpui::size(end_pos.x - start_pos.x, line_height),
+            origin: gpui::point(left_x, start_pos.y),
+            size: gpui::size(right_x - left_x, line_height),
         };
         if quad_bounds.size.width > px(0.) {
             window.paint_quad(fill(quad_bounds, color));
         }
-        idx = end;
+        idx = end.max(next_boundary(text, idx));
     }
 }
 

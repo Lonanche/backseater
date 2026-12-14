@@ -268,6 +268,9 @@ pub(crate) struct BackseaterApp {
     /// The popped-out global Mentions window, if open (only one at a time —
     /// re-triggering focuses it). Cleared when the user closes it.
     mentions_window: Option<AnyWindowHandle>,
+    /// Live content entity for `mentions_window`, so global font/layout changes
+    /// can remeasure its dedicated `FeedList`.
+    mentions_window_view: Option<WeakEntity<popout::MentionsWindow>>,
     /// Watches the session so the account UI re-renders when login changes
     /// (e.g. after the browser OAuth round-trip completes).
     _login_watch: Task<()>,
@@ -524,6 +527,7 @@ impl BackseaterApp {
             popouts: Vec::new(),
             popout_views: Vec::new(),
             mentions_window: None,
+            mentions_window_view: None,
             _login_watch,
             obs_running,
             _obs_watch,
@@ -1235,14 +1239,19 @@ impl BackseaterApp {
         }
         let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
         let bounds = child_window::centered_on(parent, popout::MENTIONS_WINDOW_SIZE);
-        let Ok((handle, content)) = popout::open_mentions(app.clone(), bounds, display, cx) else {
+        let mention_store = app.read(cx).mention_store.clone();
+        let Ok((handle, content)) =
+            popout::open_mentions(app.clone(), mention_store, bounds, display, cx)
+        else {
             return;
         };
         app.update(cx, |this, cx| {
             this.mentions_window = Some(handle);
+            this.mentions_window_view = Some(content.downgrade());
             cx.observe_release(&content, move |this, _, _| {
                 if this.mentions_window == Some(handle) {
                     this.mentions_window = None;
+                    this.mentions_window_view = None;
                 }
             })
             .detach();
@@ -1349,9 +1358,7 @@ impl BackseaterApp {
 
         if channels_changed && keep_log {
             self.tabs[ix].config = config.clone();
-            self.tabs[ix]
-                .view
-                .update(cx, |view, cx| view.reconnect(config, cx));
+            self.update_tab_views(ix, cx, |view, cx| view.reconnect(config.clone(), true, cx));
         } else if channels_changed {
             // Rebuild the tab's view on a fresh connection to the new channels.
             // The view is created against the main window (where tabs render),
@@ -1393,7 +1400,7 @@ impl BackseaterApp {
             let _settings_sub = Self::subscribe_tab_settings(&view, id, cx);
             self.tabs[ix] = TabEntry {
                 id,
-                config,
+                config: config.clone(),
                 view,
                 unread: false,
                 flash_start: None,
@@ -1402,6 +1409,16 @@ impl BackseaterApp {
                 _activate_sub,
                 _settings_sub,
             };
+            // Keep any popped-out mirrors of this tab pointing at the new channels.
+            self.popout_views
+                .retain(|(_, weak)| weak.upgrade().is_some());
+            for (pop_id, weak) in &self.popout_views {
+                if *pop_id == id {
+                    if let Some(pop_view) = weak.upgrade() {
+                        pop_view.update(cx, |v, cx| v.reconnect(config.clone(), false, cx));
+                    }
+                }
+            }
         } else {
             self.tabs[ix].config = config;
         }
@@ -1410,8 +1427,8 @@ impl BackseaterApp {
     }
 
     /// Shows/hides panel `kind` in tab `ix`'s layout, pushing the new layout to
-    /// the live view and persisting. Applies immediately (no Save), matching the
-    /// settings checklist's live toggles.
+    /// the live view and any popouts mirroring it, then persisting. Applies
+    /// immediately (no Save), matching the settings checklist's live toggles.
     fn set_panel_shown(
         &mut self,
         ix: usize,
@@ -1424,7 +1441,7 @@ impl BackseaterApp {
         };
         tab.config.layout.set_enabled(kind, show);
         let layout = tab.config.layout.clone();
-        tab.view.update(cx, |view, cx| view.set_layout(layout, cx));
+        self.update_tab_views(ix, cx, |view, cx| view.set_layout(layout.clone(), cx));
         self.persist(cx);
         cx.notify();
     }
@@ -1436,8 +1453,7 @@ impl BackseaterApp {
             return;
         };
         tab.config.mentions_all_tabs = all;
-        tab.view
-            .update(cx, |view, cx| view.set_mentions_all(all, cx));
+        self.update_tab_views(ix, cx, |view, cx| view.set_mentions_all(all, cx));
         self.persist(cx);
         cx.notify();
     }
@@ -1620,6 +1636,13 @@ impl BackseaterApp {
     /// alter row layout outside the rows' own data (the mod-button strip, fonts, etc.).
     fn remeasure_tabs(&mut self, cx: &mut Context<Self>) {
         self.mentions_feed.remeasure();
+        if let Some(view) = self
+            .mentions_window_view
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+        {
+            view.update(cx, |w, cx| w.remeasure(cx));
+        }
         self.for_each_view(cx, |view, cx| view.remeasure(cx));
     }
 
@@ -2173,7 +2196,10 @@ impl BackseaterApp {
                     .label("Restart")
                     .outline()
                     .xsmall()
-                    .on_click(|_, _, _| updater::restart_to_update()),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.flush_layout_save(cx);
+                        updater::restart_to_update();
+                    })),
             )
             .child(
                 div()
@@ -2349,10 +2375,13 @@ impl BackseaterApp {
             })
     }
 
+    pub(crate) fn chat_font_size(&self) -> f32 {
+        self.settings.font_size
+    }
+
     /// The global Mentions tab's body: the shared all-tabs feed at full size,
-    /// on the chat surface, tailing like the side panels. `pub(crate)` so the
-    /// popped-out Mentions window ([`popout::MentionsWindow`]) can render it too.
-    pub(crate) fn mentions_tab_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// on the chat surface, tailing like the side panels.
+    fn mentions_tab_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let font_size = self.settings.font_size;
         let body = self
             .mentions_feed

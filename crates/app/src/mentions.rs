@@ -199,6 +199,7 @@ impl FeedList {
                 .into_any_element();
         }
         let store = store.clone();
+        let selection = selectable::Selection::new();
         let content = list(self.state.clone(), move |ix, _, cx| {
             let Some((_, entry)) = store.read(cx).entries.get(ix) else {
                 return div().into_any_element();
@@ -206,7 +207,7 @@ impl FeedList {
             div()
                 .px(px(6.))
                 .pb_1()
-                .child(feed_row(entry, &store, ix, font_size, cx))
+                .child(feed_row(entry, &store, &selection, ix, font_size, cx))
                 .into_any_element()
         })
         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
@@ -227,11 +228,11 @@ impl FeedList {
 fn feed_row(
     entry: &MentionEntry,
     store: &Entity<MentionStore>,
+    selection: &selectable::Selection,
     ix: usize,
     font_size: f32,
     cx: &App,
 ) -> gpui::AnyElement {
-    let selection = selectable::Selection::new();
     let mut ordinal = 0;
     let name_click: render::NameClick = {
         let view = entry.view.clone();
@@ -265,7 +266,7 @@ fn feed_row(
             ..Default::default()
         },
         font_size,
-        &selection,
+        selection,
         &mut ordinal,
         render::RowHandlers {
             name_click: Some(name_click),

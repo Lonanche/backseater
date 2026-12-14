@@ -22,8 +22,17 @@ const REFRESH_LEAD: Duration = Duration::from_secs(120);
 /// Delay before retrying a failed token renewal.
 const REFRESH_RETRY: Duration = Duration::from_secs(30);
 
+pub(crate) enum NextFrame {
+    Frame(PusherFrame),
+    Closed,
+    Timeout,
+}
+
 pub(crate) enum Feed {
-    Pusher(Box<Socket>),
+    Pusher {
+        socket: Box<Socket>,
+        keepalive: pusher::Keepalive,
+    },
     Centrifugo {
         session: Box<centrifugo::Session<MaybeTlsStream<TcpStream>>>,
         client_id: String,
@@ -70,7 +79,13 @@ impl Feed {
                     pusher::subscribe(&mut ws, alias).await?;
                 }
                 tracing::debug!("kick chat {primary} over Pusher");
-                Ok((Feed::Pusher(Box::new(ws)), pending))
+                Ok((
+                    Feed::Pusher {
+                        socket: Box::new(ws),
+                        keepalive: pusher::Keepalive::default(),
+                    },
+                    pending,
+                ))
             }
             Realtime::Centrifugo { url } => {
                 let token = api::fetch_realtime_token(&client_id).await?;
@@ -107,10 +122,21 @@ impl Feed {
         }
     }
 
-    /// The next event; `Ok(None)` when the server closed the connection.
-    pub(crate) async fn next_frame(&mut self) -> anyhow::Result<Option<PusherFrame>> {
+    /// The next event, yielding [`NextFrame::Timeout`] if `deadline` elapses
+    /// while waiting for incoming data (without cancelling in-flight ping/pong
+    /// writes or token renewals).
+    pub(crate) async fn next_frame_until(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<NextFrame> {
         match self {
-            Feed::Pusher(ws) => pusher::next_frame(ws).await,
+            Feed::Pusher { socket, keepalive } => {
+                match pusher::next_frame_until(socket, keepalive, deadline).await? {
+                    pusher::NextEvent::Frame(f) => Ok(NextFrame::Frame(f)),
+                    pusher::NextEvent::Closed => Ok(NextFrame::Closed),
+                    pusher::NextEvent::Timeout => Ok(NextFrame::Timeout),
+                }
+            }
             Feed::Centrifugo {
                 session,
                 client_id,
@@ -118,49 +144,74 @@ impl Feed {
                 refresh_at,
                 refresh_task,
             } => loop {
+                if let Some(new_ttl) = session.take_refreshed_ttl() {
+                    *ttl = Some(new_ttl);
+                    *refresh_at = Some(refresh_deadline(new_ttl));
+                }
                 let due = if refresh_task.is_none() {
                     *refresh_at
                 } else {
                     None
                 };
-                let refresh_timer = async move {
-                    match due {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
+                // Pick the earliest of caller deadline and refresh deadline so
+                // `session.next_frame_until` handles cancel-safe wakeup without
+                // dropping an in-flight WebSocket write.
+                let next_wake = match (deadline, due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
                 };
-                let fetch_done = async {
-                    match refresh_task.as_mut() {
-                        Some(handle) => handle.await,
-                        None => std::future::pending().await,
+                if refresh_task.is_some() {
+                    // Drive refresh task completion alongside cancel-safe read.
+                    // Note: we only poll `fetch_done` when a task is running, and
+                    // `session.next_frame_until` returns immediately on a frame or
+                    // caller deadline.
+                    let task = refresh_task.as_mut().unwrap();
+                    tokio::select! {
+                        res = task => {
+                            *refresh_task = None;
+                            *refresh_at = Some(match res {
+                                Ok(Ok(token)) => {
+                                    session.refresh(&token).await?;
+                                    ttl.map_or(Instant::now() + REFRESH_RETRY, refresh_deadline)
+                                }
+                                Ok(Err(err)) => {
+                                    tracing::warn!("kick chat token renewal failed: {err:#}");
+                                    Instant::now() + REFRESH_RETRY
+                                }
+                                Err(err) => {
+                                    tracing::warn!("kick chat token renewal task failed: {err}");
+                                    Instant::now() + REFRESH_RETRY
+                                }
+                            });
+                            continue;
+                        }
+                        ev = session.next_frame_until(next_wake) => match ev? {
+                            centrifugo::NextEvent::Frame(f) => return Ok(NextFrame::Frame(f)),
+                            centrifugo::NextEvent::Closed => return Ok(NextFrame::Closed),
+                            centrifugo::NextEvent::Timeout => {
+                                if deadline.is_some_and(|d| Instant::now() >= d) {
+                                    return Ok(NextFrame::Timeout);
+                                }
+                            }
+                        }
                     }
-                };
-                tokio::select! {
-                    frame = session.next_frame() => return frame,
-                    () = refresh_timer => {
-                        let cid = client_id.clone();
-                        *refresh_task = Some(tokio::spawn(async move {
-                            api::fetch_realtime_token(&cid).await
-                        }));
-                    }
-                    res = fetch_done => {
-                        *refresh_task = None;
-                        // A failed renewal retries; if the token runs out first, the
-                        // server disconnects and the caller reconnects.
-                        *refresh_at = Some(match res {
-                            Ok(Ok(token)) => {
-                                session.refresh(&token).await?;
-                                ttl.map_or(Instant::now() + REFRESH_RETRY, refresh_deadline)
+                } else {
+                    match session.next_frame_until(next_wake).await? {
+                        centrifugo::NextEvent::Frame(f) => return Ok(NextFrame::Frame(f)),
+                        centrifugo::NextEvent::Closed => return Ok(NextFrame::Closed),
+                        centrifugo::NextEvent::Timeout => {
+                            if due.is_some_and(|d| Instant::now() >= d) {
+                                let cid = client_id.clone();
+                                *refresh_task = Some(tokio::spawn(async move {
+                                    api::fetch_realtime_token(&cid).await
+                                }));
                             }
-                            Ok(Err(err)) => {
-                                tracing::warn!("kick chat token renewal failed: {err:#}");
-                                Instant::now() + REFRESH_RETRY
+                            if deadline.is_some_and(|d| Instant::now() >= d) {
+                                return Ok(NextFrame::Timeout);
                             }
-                            Err(err) => {
-                                tracing::warn!("kick chat token renewal task failed: {err}");
-                                Instant::now() + REFRESH_RETRY
-                            }
-                        });
+                        }
                     }
                 }
             },

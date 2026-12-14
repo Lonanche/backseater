@@ -8,14 +8,13 @@ use std::collections::HashMap;
 
 use gpui::prelude::*;
 use gpui::{
-    div, image_cache, img, list, px, App, Context, Entity, FontWeight, MouseButton, SharedString,
+    div, image_cache, list, px, App, Context, Entity, FontWeight, MouseButton, SharedString,
     WeakEntity, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 
 use super::ChatView;
-use crate::image_cache::LruImageCache;
 use crate::{PICKER_COLUMNS, PICKER_GRID_HEIGHT};
 
 /// One row in the (virtualized) emote-picker grid: a section header labelling a
@@ -56,9 +55,6 @@ pub(super) struct EmoteCell {
     animated: bool,
     /// The owning view, to insert the emote name into its input on click.
     host: WeakEntity<ChatView>,
-    /// The app-wide image cache, set on the img directly so the cell renders the
-    /// same cached/disk-backed image as chat regardless of ancestor cache scope.
-    image_cache: Entity<LruImageCache>,
 }
 
 /// Fixed picker-cell box. Width/height are constant so the cached cell's bounds are
@@ -80,49 +76,21 @@ impl Render for EmoteCell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let host = self.host.clone();
         let name = self.name.clone();
-        // Animated cells render a **poster** (`poster://<url>`, first-frame-only
-        // decode — see `image_cache`; full-animation decodes were most of the
-        // CPU while fast-scrolling) with the real animated img *overlaid* — the
-        // poster stays visible underneath while the full decode loads, so
-        // scrolling fills instantly and the swap doesn't flicker. The animation's
-        // repaint notify lands on *this* cell view (see the type doc), so a
-        // frame tick repaints just the cell that advanced.
-        let image = if self.animated {
-            let poster =
-                SharedString::from(format!("{}{}", crate::image_cache::POSTER_PREFIX, self.url));
-            div()
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    img(poster)
-                        .image_cache(&self.image_cache)
-                        .h(px(PICKER_EMOTE_PX))
-                        .max_w(px(PICKER_CELL_W)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::animated_img::animated_img(
-                                "img",
-                                self.url.clone(),
-                                px(PICKER_EMOTE_PX),
-                            )
-                            .max_w(px(PICKER_CELL_W)),
-                        ),
-                )
-                .into_any_element()
-        } else {
+        // Animated cells show the cheap first-frame `poster://` ONLY while the
+        // full animated decode is in flight, then swap cleanly to the animated
+        // image (no permanent poster layer underneath → no alpha ghosting or
+        // double-pinning/overdraw).
+        let mut image =
             crate::animated_img::animated_img("img", self.url.clone(), px(PICKER_EMOTE_PX))
-                .max_w(px(PICKER_CELL_W))
-                .into_any_element()
-        };
+                .max_w(px(PICKER_CELL_W));
+        if self.animated {
+            image = image.poster(SharedString::from(format!(
+                "{}{}",
+                crate::image_cache::POSTER_PREFIX,
+                self.url
+            )));
+        }
+        let image = image.into_any_element();
         // Fill the fixed cell box (matches `picker_cell_style`) and center the emote.
         div()
             .id("picker-emote")
@@ -343,13 +311,11 @@ impl ChatView {
             #[allow(clippy::map_entry)]
             if !self.picker_cells.contains_key(&url) {
                 let host = host.clone();
-                let image_cache = self.image_cache.clone();
                 let cell = cx.new(|_| EmoteCell {
                     name,
                     animated,
                     url: url.clone(),
                     host,
-                    image_cache,
                 });
                 self.picker_cells.insert(url, cell);
             }

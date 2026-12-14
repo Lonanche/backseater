@@ -12,7 +12,7 @@ use velopack::sources::GithubSource;
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 /// Where releases are published; the updater reads the same feed `vpk upload
-/// github` writes (see `.github/workflows/release.yml`).
+/// github` writes (see `.github/workflows/ci.yml`).
 const REPO_URL: &str = "https://github.com/Lonanche/backseater";
 /// Re-check cadence after the launch check, while no update has been found.
 pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -88,29 +88,20 @@ pub(crate) fn version_label() -> &'static str {
     })
 }
 
-/// Prevents overlapping `check_and_download` runs (e.g. toggling beta updates
-/// while a download is already in progress on a background thread).
-static CHECKING: AtomicBool = AtomicBool::new(false);
-
-struct CheckingGuard;
-impl Drop for CheckingGuard {
-    fn drop(&mut self) {
-        CHECKING.store(false, Ordering::Release);
-    }
-}
+/// Serializes `check_and_download` runs so toggling beta updates while a check
+/// is in progress waits for the active run and then either surfaces its ready
+/// update or re-checks under the new channel immediately (instead of skipping
+/// and sleeping 4 hours).
+static CHECK_LOCK: Mutex<()> = Mutex::new(());
 
 /// Checks GitHub Releases for a newer build and downloads it, returning its
 /// version once it's ready to apply. Blocking (network + disk) — call from a
 /// background thread, never the UI thread.
 pub(crate) fn check_and_download() -> Option<String> {
-    if CHECKING
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        tracing::debug!("update check already in progress; skipping duplicate run");
-        return None;
+    let _guard = CHECK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ready) = READY.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(ready.TargetFullRelease.Version.clone());
     }
-    let _guard = CheckingGuard;
     let manager = match manager() {
         Ok(m) => m,
         // Not a Velopack install (dev build / portable) — normal, updater off.

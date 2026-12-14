@@ -139,15 +139,24 @@ pub fn open(
     Ok((handle.into(), content.expect("build_root_view always runs")))
 }
 
-/// The root content of the popped-out global Mentions window. Unlike a channel
-/// popout (which owns a `ChatView`), the Mentions feed has no channel — its body
-/// renders against `BackseaterApp` (it reads the shared `mention_store` +
-/// scroll/new-flag state), so this holds a weak handle to the app and re-renders
-/// whenever it notifies (a new mention arrives). Rendered full-bleed; the feed
-/// manages its own scroll and app subscription.
+/// The root content of the popped-out global Mentions window. Owns its own
+/// [`crate::mentions::FeedList`] (so its `ListState` height cache and scroll
+/// position are independent from the main window's Mentions tab) and observes
+/// the shared `mention_store` directly instead of all of `BackseaterApp`.
 pub struct MentionsWindow {
     app: WeakEntity<crate::BackseaterApp>,
-    _observe_app: Subscription,
+    mention_store: Entity<MentionStore>,
+    feed: crate::mentions::FeedList,
+    _observe_mentions: Subscription,
+}
+
+impl MentionsWindow {
+    /// Re-measures the popout's mention list (called when global font/layout
+    /// settings change).
+    pub fn remeasure(&mut self, cx: &mut Context<Self>) {
+        self.feed.remeasure();
+        cx.notify();
+    }
 }
 
 impl Render for MentionsWindow {
@@ -159,11 +168,15 @@ impl Render for MentionsWindow {
             window.remove_window();
             return gpui::div().into_any_element();
         };
-        let body = app.update(cx, |app, cx| app.mentions_tab_body(cx));
-        gpui::div()
+        let font_size = app.read(cx).chat_font_size();
+        let body = self.feed.render(&self.mention_store, font_size, cx);
+        let dialog_layer = Root::render_dialog_layer(window, cx);
+        gpui_component::v_flex()
             .size_full()
-            .bg(cx.theme().background)
+            .min_h_0()
+            .bg(gpui::rgb(crate::render::chat_bg()))
             .child(body)
+            .children(dialog_layer)
             .into_any_element()
     }
 }
@@ -179,6 +192,7 @@ pub const MENTIONS_WINDOW_SIZE: Size<Pixels> = Size {
 /// release to learn the window closed).
 pub fn open_mentions(
     app: Entity<crate::BackseaterApp>,
+    mention_store: Entity<MentionStore>,
     bounds: Bounds<Pixels>,
     parent_display: Option<DisplayId>,
     cx: &mut App,
@@ -201,7 +215,9 @@ pub fn open_mentions(
         |window, cx| {
             let view = cx.new(|cx| MentionsWindow {
                 app: app.downgrade(),
-                _observe_app: cx.observe(&app, |_, _, cx| cx.notify()),
+                _observe_mentions: cx.observe(&mention_store, |_, _, cx| cx.notify()),
+                mention_store,
+                feed: crate::mentions::FeedList::default(),
             });
             content = Some(view.clone());
             cx.new(|cx| Root::new(view, window, cx))

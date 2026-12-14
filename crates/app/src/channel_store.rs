@@ -1337,6 +1337,63 @@ fn row_historical(row: &Row) -> bool {
 }
 
 /// The process-wide registry of live channel models, keyed by [`ChannelKey`].
+/// Scrollback state carried over when a tab adds or removes a platform with
+/// `keep_log` enabled so the removed platform's rows remain visible and the
+/// kept platform's live messages/events aren't wiped or re-faded as historical.
+pub(crate) struct ScrollbackSnapshot {
+    rows: VecDeque<Row>,
+    row_keys: HashSet<u64>,
+    events: VecDeque<RetainedEvent>,
+    events_base: u64,
+    struck_ids: HashMap<Platform, HashMap<String, ((), std::time::Instant)>>,
+    struck_authors: HashMap<Platform, HashMap<String, (DateTime<Utc>, std::time::Instant)>>,
+    suspicious_ids: HashMap<Platform, HashMap<String, (SuspiciousMark, std::time::Instant)>>,
+    cosmetics: HashMap<Platform, HashMap<String, (bks_emotes::Cosmetics, std::time::Instant)>>,
+}
+
+impl ChannelModel {
+    /// Captures this model's current scrollback, retained events, and render
+    /// side-tables for transfer to a newly created model on `keep_log` reconnect.
+    pub(crate) fn scrollback_snapshot(&self) -> ScrollbackSnapshot {
+        ScrollbackSnapshot {
+            rows: self.rows.clone(),
+            row_keys: self.row_keys.clone(),
+            events: self.events.clone(),
+            events_base: self.events_base,
+            struck_ids: self.struck_ids.clone(),
+            struck_authors: self.struck_authors.clone(),
+            suspicious_ids: self.suspicious_ids.clone(),
+            cosmetics: self.cosmetics.clone(),
+        }
+    }
+
+    /// Seeds a freshly created empty model with prior scrollback from a `keep_log`
+    /// reconnect. No-op if this model already received rows (e.g. shared with
+    /// another tab) or if `snapshot` is empty.
+    pub(crate) fn seed_scrollback_if_empty(
+        &mut self,
+        snapshot: ScrollbackSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.rows.is_empty()
+            || !self.events.is_empty()
+            || (snapshot.rows.is_empty() && snapshot.events.is_empty())
+        {
+            return;
+        }
+        self.rows = snapshot.rows;
+        self.row_keys = snapshot.row_keys;
+        self.events = snapshot.events;
+        self.events_base = snapshot.events_base;
+        self.struck_ids = snapshot.struck_ids;
+        self.struck_authors = snapshot.struck_authors;
+        self.suspicious_ids = snapshot.suspicious_ids;
+        self.cosmetics = snapshot.cosmetics;
+        self.rows_generation += 1;
+        cx.notify();
+    }
+}
+
 /// Holds only weak refs so a model drops when its last view closes.
 #[derive(Default)]
 struct ChannelStore {
@@ -1413,9 +1470,11 @@ fn model_from_connection(
                 if ok.is_err() {
                     break; // model dropped (last view closed)
                 }
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(1))
-                    .await;
+                if !rx.is_empty() {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(1))
+                        .await;
+                }
             }
         });
         ChannelModel {

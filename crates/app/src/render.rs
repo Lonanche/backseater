@@ -983,6 +983,17 @@ impl RowIds {
     fn reply(&self) -> (SharedString, usize) {
         self.keyed(KIND_REPLY, 0)
     }
+
+    /// Stable hover id for a link within this row — keyed by the row's stable
+    /// base id + URL rather than shifting document ordinals, so front trims in
+    /// busy chat never cause a hovered link's underline to jump to another row.
+    fn link_hover_id(&self, url: &str) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.base.hash(&mut hasher);
+        url.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// The per-row context threaded through the token builders: the row's stable ids
@@ -1364,11 +1375,10 @@ fn paint_name_solid(ctx: &RenderCtx, ordinal: &mut usize, text: &str, _c: u32) -
     .into_any_element()
 }
 
-/// Builds the name as a horizontal run of per-character selectable tokens, each
-/// colored by sampling `stops` at the character's fractional position across the
-/// name — approximating a gradient fill (GPUI fills glyphs with a flat color).
-/// `fallback` colors the name if the stop list is empty. The first character marks
-/// the row start (for selection ordering).
+/// Builds the name as a single shaped selectable token with per-character
+/// `HighlightStyle` color runs sampled from `stops` across the name. Keeping it
+/// in one `StyledText` preserves font kerning, ligatures, and grapheme clusters
+/// while avoiding per-char DOM/Taffy node explosion.
 fn paint_name_gradient(
     ctx: &RenderCtx,
     ordinal: &mut usize,
@@ -1376,25 +1386,34 @@ fn paint_name_gradient(
     stops: &[PaintStop],
     fallback: u32,
 ) -> gpui::AnyElement {
-    let chars: Vec<char> = text.chars().collect();
-    let last = chars.len().saturating_sub(1).max(1) as f32;
-    let mut spans: Vec<gpui::AnyElement> = Vec::with_capacity(chars.len());
-    for (i, ch) in chars.into_iter().enumerate() {
-        let ord = *ordinal;
-        *ordinal += 1;
-        let t = i as f32 / last;
-        let color = sample_gradient(stops, t).unwrap_or(fallback);
-        let token = SelectableText::new(
-            ctx.ids.token(ord),
-            ord,
-            ch.to_string(),
-            ctx.selection.clone(),
-        )
-        .starts_row(i == 0);
-        spans.push(div().text_color(rgb(color)).child(token).into_any_element());
-    }
-    // `h_flex` keeps the characters on one line; the name never wraps mid-word.
-    h_flex().children(spans).into_any_element()
+    let ord = *ordinal;
+    *ordinal += 1;
+    let char_count = text.chars().count();
+    let last = char_count.saturating_sub(1).max(1) as f32;
+    let highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = text
+        .char_indices()
+        .enumerate()
+        .map(|(i, (byte_start, ch))| {
+            let t = i as f32 / last;
+            let color = sample_gradient(stops, t).unwrap_or(fallback);
+            (
+                byte_start..byte_start + ch.len_utf8(),
+                gpui::HighlightStyle {
+                    color: Some(rgb(color).into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    SelectableText::new(
+        ctx.ids.token(ord),
+        ord,
+        text.to_string(),
+        ctx.selection.clone(),
+    )
+    .starts_row(true)
+    .with_highlights(highlights)
+    .into_any_element()
 }
 
 /// Samples a gradient defined by `stops` (sorted by `at`, positions in `0..=1`) at
@@ -1462,9 +1481,10 @@ fn push_link(
     } else {
         vec![text.to_string()]
     };
-    // All pieces of this link share an id (the first piece's ordinal) so the
-    // shared hover state underlines the whole link, not just the hovered piece.
-    let link_id = *ordinal as u64;
+    // All pieces of this link share a stable id (hashed from row base + URL) so
+    // the shared hover state underlines the whole link without drifting when
+    // earlier rows trim off the front of the log.
+    let link_id = ctx.ids.link_hover_id(url);
     for piece in pieces {
         let ord = *ordinal;
         *ordinal += 1;

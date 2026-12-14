@@ -28,36 +28,83 @@ fn frame_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
 const PUSHER_IDLE_PING: std::time::Duration = std::time::Duration::from_secs(60);
 const PUSHER_PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Keepalive state carried across cancel-safe [`next_frame_until`] calls so a
+/// caller deadline timeout never resets an in-flight Pusher ping grace timer.
+pub(crate) struct Keepalive {
+    ping_sent: bool,
+    deadline: tokio::time::Instant,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self {
+            ping_sent: false,
+            deadline: tokio::time::Instant::now() + PUSHER_IDLE_PING,
+        }
+    }
+}
+
+/// Outcome of polling a Pusher socket with an optional caller deadline.
+pub(crate) enum NextEvent {
+    Frame(PusherFrame),
+    Closed,
+    Timeout,
+}
+
 pub(crate) async fn next_frame<S>(
     socket: &mut WebSocketStream<S>,
 ) -> anyhow::Result<Option<PusherFrame>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut ping_sent = false;
+    let mut keepalive = Keepalive::default();
+    match next_frame_until(socket, &mut keepalive, None).await? {
+        NextEvent::Frame(f) => Ok(Some(f)),
+        NextEvent::Closed => Ok(None),
+        NextEvent::Timeout => unreachable!("no caller deadline"),
+    }
+}
+
+pub(crate) async fn next_frame_until<S>(
+    socket: &mut WebSocketStream<S>,
+    keepalive: &mut Keepalive,
+    caller_deadline: Option<tokio::time::Instant>,
+) -> anyhow::Result<NextEvent>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     loop {
-        let timeout = if ping_sent {
-            PUSHER_PONG_GRACE
-        } else {
-            PUSHER_IDLE_PING
+        let caller_sleep = async {
+            match caller_deadline {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
         };
-        let frame = match tokio::time::timeout(timeout, socket.next()).await {
-            Ok(Some(frame)) => {
-                ping_sent = false;
-                frame
+        let frame = tokio::select! {
+            biased;
+            frame = socket.next() => {
+                keepalive.ping_sent = false;
+                keepalive.deadline = tokio::time::Instant::now() + PUSHER_IDLE_PING;
+                match frame {
+                    Some(frame) => frame,
+                    None => return Ok(NextEvent::Closed),
+                }
             }
-            Ok(None) => return Ok(None),
-            Err(_) if !ping_sent => {
-                socket
-                    .send(WsMessage::Text(
-                        r#"{"event":"pusher:ping","data":{}}"#.into(),
-                    ))
-                    .await
-                    .context("sending Kick Pusher keepalive ping")?;
-                ping_sent = true;
-                continue;
+            () = caller_sleep => return Ok(NextEvent::Timeout),
+            () = tokio::time::sleep_until(keepalive.deadline) => {
+                if !keepalive.ping_sent {
+                    socket
+                        .send(WsMessage::Text(
+                            r#"{"event":"pusher:ping","data":{}}"#.into(),
+                        ))
+                        .await
+                        .context("sending Kick Pusher keepalive ping")?;
+                    keepalive.ping_sent = true;
+                    keepalive.deadline = tokio::time::Instant::now() + PUSHER_PONG_GRACE;
+                    continue;
+                }
+                anyhow::bail!("Kick Pusher connection timed out");
             }
-            Err(_) => anyhow::bail!("Kick Pusher connection timed out"),
         };
         match frame.context("Kick websocket error")? {
             WsMessage::Text(text) => {
@@ -77,7 +124,7 @@ where
                             .context("answering Kick Pusher ping")?;
                     }
                     "pusher:pong" => {}
-                    _ => return Ok(Some(frame)),
+                    _ => return Ok(NextEvent::Frame(frame)),
                 }
             }
             WsMessage::Ping(data) => {
@@ -89,7 +136,7 @@ where
             WsMessage::Close(Some(close)) => {
                 anyhow::bail!("Kick Pusher closed ({}): {}", close.code, close.reason);
             }
-            WsMessage::Close(None) => return Ok(None),
+            WsMessage::Close(None) => return Ok(NextEvent::Closed),
             _ => {}
         }
     }

@@ -124,6 +124,7 @@ pub fn animated_img(
     AnimatedImage {
         id: id.into(),
         url: url.into(),
+        poster_url: None,
         height,
         max_width: None,
     }
@@ -133,6 +134,10 @@ pub fn animated_img(
 pub struct AnimatedImage {
     id: ElementId,
     url: SharedString,
+    /// Optional static poster (`poster://<url>`) shown ONLY while `url` is
+    /// still loading — immediately dropped once the full animation loads so
+    /// transparent frames never ghost over a static frame underneath.
+    poster_url: Option<SharedString>,
     height: Pixels,
     max_width: Option<Pixels>,
 }
@@ -142,6 +147,12 @@ impl AnimatedImage {
     /// (object-fit: contain) — for fixed-width grid cells (the picker).
     pub fn max_w(mut self, width: Pixels) -> Self {
         self.max_width = Some(width);
+        self
+    }
+
+    /// Fallback poster URL rendered only while the full animated image is loading.
+    pub fn poster(mut self, url: impl Into<SharedString>) -> Self {
+        self.poster_url = Some(url.into());
         self
     }
 }
@@ -177,11 +188,16 @@ impl Element for AnimatedImage {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         // Loading, or failed (the cache logs failures + retries after a cooldown)
-        // → render an empty box; the next repaint after the load lands fills it
-        // (the cache notifies the view when a spawned load completes).
+        // → fall back to the optional static poster while the full animation
+        // loads, then drop the poster pin as soon as the animation is ready so
+        // alpha-transparent animated frames never ghost over frame 0.
         let data = match crate::image_cache::load_image(&self.url, window, cx) {
             Some(Ok(data)) => Some(data),
-            _ => None,
+            _ => self
+                .poster_url
+                .as_ref()
+                .and_then(|poster| crate::image_cache::load_image(poster, window, cx))
+                .and_then(Result::ok),
         };
 
         let image = window.with_optional_element_state(global_id, |state, window| {

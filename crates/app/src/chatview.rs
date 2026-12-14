@@ -132,6 +132,7 @@ const SEARCH_MIN_SIZE: gpui::Size<Pixels> = gpui::Size {
 /// timeout/delete, 7TV cosmetics) lives in per-view side-tables ([`struck_ids`]/
 /// [`struck_authors`]/[`cosmetics`]) resolved at render time, not mutated onto the
 /// message.
+#[derive(Clone)]
 pub(crate) enum Row {
     Message {
         msg: std::sync::Arc<Message>,
@@ -1358,8 +1359,9 @@ impl ChatView {
     /// new channel set (attaching to an existing one if another tab already has it,
     /// else connecting fresh). Dropping the old `channel`/subscription releases this
     /// view's hold on the previous model, which tears down if it was the last view.
-    pub(crate) fn reconnect(&mut self, config: TabConfig, cx: &mut Context<Self>) {
+    pub(crate) fn reconnect(&mut self, config: TabConfig, keep_log: bool, cx: &mut Context<Self>) {
         self.config = config;
+        let old_channel = self.channel.clone();
         let key = crate::channel_store::ChannelKey::new(
             &self.config.twitch_channel,
             &self.config.kick_channel,
@@ -1375,6 +1377,10 @@ impl ChatView {
             self.session.clone(),
             cx,
         );
+        if keep_log && channel != old_channel {
+            let snapshot = old_channel.read(cx).scrollback_snapshot();
+            channel.update(cx, |model, cx| model.seed_scrollback_if_empty(snapshot, cx));
+        }
         self.controller = channel.read(cx).controller.clone();
         // A fresh model means a fresh list — any hover-pause freeze is moot.
         self.log_paused = false;
@@ -4876,35 +4882,17 @@ impl ChatView {
     /// card itself is `occlude`d so clicking it doesn't close it.
     fn render_emote_popup(
         &self,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let popup = self.emote_popup.as_ref()?;
-        let viewport = window.viewport_size();
-        // Clamp the anchor so the (fixed-ish) card stays on-screen.
         const CARD_W: f32 = 260.;
-        const CARD_H: f32 = 200.;
-        // Gap between the clicked emote and the card so the emote stays visible.
-        const GAP: f32 = 20.;
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let anchor_x = f32::from(popup.anchor.x);
-        let anchor_y = f32::from(popup.anchor.y);
-        let x = anchor_x.min(vw - CARD_W).max(8.);
-        // Prefer opening below the click; if there isn't room (the emote sits low
-        // in the log), flip the card above it so it isn't clipped or covering the
-        // emote we clicked. Clamp to the viewport either way.
-        let y = if anchor_y + GAP + CARD_H <= vh - 8. {
-            anchor_y + GAP
-        } else {
-            (anchor_y - GAP - CARD_H).max(8.)
-        };
+        // Small vertical nudge below the clicked emote; `anchored().snap_to_window_with_margin`
+        // keeps the card inside the window on all edges regardless of titlebar/tab-strip offsets.
+        let anchor = gpui::point(popup.anchor.x, popup.anchor.y + px(14.));
 
         let mut card = v_flex()
             .occlude()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
             .w(px(CARD_W))
             .p_3()
             .gap_2()
@@ -4959,21 +4947,29 @@ impl ChatView {
             );
         }
 
-        // The backdrop fills the window behind the card; a click anywhere on it
-        // (i.e. outside the occluded card) closes the popup.
+        // Render backdrop + window-anchored card in a deferred overlay layer so
+        // `popup.anchor` (window coordinates) aligns accurately with the clicked emote.
         Some(
-            div()
-                .absolute()
-                .inset_0()
-                .child(card)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.emote_popup = None;
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
+            gpui::deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.emote_popup = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        gpui::anchored()
+                            .position(anchor)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(card),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
         )
     }
 

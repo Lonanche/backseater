@@ -475,6 +475,18 @@ impl ChatroomUpdatedEvent {
     }
 }
 
+/// Parses a Kick realtime event payload, logging schema drift at debug instead
+/// of silently dropping unparseable events.
+fn parse_kick_event<T: serde::de::DeserializeOwned>(kind: &str, raw: &str) -> Option<T> {
+    match serde_json::from_str(raw) {
+        Ok(ev) => Some(ev),
+        Err(err) => {
+            tracing::debug!("unparsed kick {kind} ({err}): {raw}");
+            None
+        }
+    }
+}
+
 /// One connection attempt: resolve the channel, subscribe to its feed, pump
 /// events until the socket dies (`Err`, retried by the caller) or closes/the
 /// tab is gone (`Ok`). The first successful join (`first_attempt`) fetches the full
@@ -522,16 +534,18 @@ async fn run_client(
     .await
     .context("Kick chat connection/subscription timed out")??;
 
-    let _ = tx
-        .send(ChatEvent::System(format!("connected to kick #{channel}")))
-        .await;
-    let _ = tx
-        .send(ChatEvent::Channel(ChannelMeta {
-            platform: Platform::Kick,
-            id: info.user_id.to_string(),
-            name: channel.clone(),
-        }))
-        .await;
+    if *first_attempt {
+        let _ = tx
+            .send(ChatEvent::System(format!("connected to kick #{channel}")))
+            .await;
+        let _ = tx
+            .send(ChatEvent::Channel(ChannelMeta {
+                platform: Platform::Kick,
+                id: info.user_id.to_string(),
+                name: channel.clone(),
+            }))
+            .await;
+    }
 
     // `ChatroomUpdatedEvent` only reports changes, so seed the modes active at join.
     let _ = tx
@@ -631,24 +645,16 @@ async fn run_client(
         }
         let envelope = match pending.pop_front() {
             Some(frame) => frame,
-            None => {
-                let next = match gift_chunks.deadline() {
-                    Some(at) => match tokio::time::timeout_at(at, feed.next_frame()).await {
-                        Ok(next) => next,
-                        Err(_) => {
-                            for ev in gift_chunks.take_stale(tokio::time::Instant::now()) {
-                                send_gift(&tx, ev).await;
-                            }
-                            continue;
-                        }
-                    },
-                    None => feed.next_frame().await,
-                };
-                let Some(frame) = next? else {
-                    break;
-                };
-                frame
-            }
+            None => match feed.next_frame_until(gift_chunks.deadline()).await? {
+                crate::feed::NextFrame::Frame(frame) => frame,
+                crate::feed::NextFrame::Closed => break,
+                crate::feed::NextFrame::Timeout => {
+                    for ev in gift_chunks.take_stale(tokio::time::Instant::now()) {
+                        send_gift(&tx, ev).await;
+                    }
+                    continue;
+                }
+            },
         };
 
         // Kick sends the same event under two name forms depending on which
@@ -662,17 +668,9 @@ async fn run_client(
 
         // Log every event (name + raw data) at debug except the high-volume plain
         // chat messages (they'd drown out everything else); run with
-        // RUST_LOG=bks_kick=debug (or RUST_LOG=debug) to see them. Sub events get a
-        // louder, clearly-marked info-level dump of the full raw structure so an
-        // attached resub message (if Kick sends one) is visible without enabling debug.
+        // RUST_LOG=bks_kick=debug (or RUST_LOG=debug) to see them.
         if event != "ChatMessageEvent" {
             tracing::debug!(kind = %event, "kick event: {}", envelope.data);
-        }
-        if event == "SubscriptionEvent" {
-            tracing::info!(
-                "=== KICK SUB EVENT (full raw structure) === {}",
-                envelope.data
-            );
         }
 
         match event {
@@ -680,7 +678,7 @@ async fn run_client(
             // not need extra notices; the debug log above records them.
             "pusher_internal:subscription_succeeded" => {}
             "ChatMessageEvent" => {
-                let Ok(chat) = serde_json::from_str::<KickChatMessage>(&envelope.data) else {
+                let Some(chat) = parse_kick_event::<KickChatMessage>(event, &envelope.data) else {
                     continue;
                 };
                 *last_seen = chrono::Utc::now();
@@ -705,7 +703,7 @@ async fn run_client(
             // Ban/timeout: fade the target's messages (ClearChat) and post a
             // notice naming the moderator + duration when known.
             "UserBannedEvent" => {
-                if let Ok(ev) = serde_json::from_str::<UserBannedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<UserBannedEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::ClearChat {
                             platform: Platform::Kick,
@@ -720,14 +718,14 @@ async fn run_client(
             // Unban/untimeout: a notice naming who was unbanned by whom. Past
             // messages stay struck (we don't un-fade them).
             "UserUnbannedEvent" => {
-                if let Ok(ev) = serde_json::from_str::<UserUnbannedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<UserUnbannedEvent>(event, &envelope.data) {
                     let _ = tx.send(ChatEvent::Notice(unban_notice(&ev))).await;
                 }
             }
             // A single deleted message: strike + fade that row, and note when AI
             // moderation removed it (with the rules it flagged, if any).
             "MessageDeletedEvent" => {
-                if let Ok(ev) = serde_json::from_str::<MessageDeletedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<MessageDeletedEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::DeleteMessage {
                             platform: Platform::Kick,
@@ -741,7 +739,7 @@ async fn run_client(
             }
             // Public sub/gift events → highlighted event rows.
             "SubscriptionEvent" => {
-                if let Ok(ev) = serde_json::from_str::<SubscriptionEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<SubscriptionEvent>(event, &envelope.data) {
                     // The sub's typed message (if any) rode the preceding
                     // `ChatMessageSentEvent`; attach it as a chat line under the sub
                     // text, the same way Twitch resubs render.
@@ -772,7 +770,9 @@ async fn run_client(
                 }
             }
             "GiftedSubscriptionsEvent" => {
-                if let Ok(ev) = serde_json::from_str::<GiftedSubscriptionsEvent>(&envelope.data) {
+                if let Some(ev) =
+                    parse_kick_event::<GiftedSubscriptionsEvent>(event, &envelope.data)
+                {
                     if let Some(ev) = gift_chunks.add(ev) {
                         send_gift(&tx, ev).await;
                     }
@@ -780,7 +780,7 @@ async fn run_client(
             }
             // Host: another channel hosting this one (Kick's equivalent of a raid).
             "StreamHostEvent" => {
-                if let Ok(ev) = serde_json::from_str::<StreamHostEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<StreamHostEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::Event {
                             platform: Platform::Kick,
@@ -799,7 +799,7 @@ async fn run_client(
             }
             // Kicks gifted: Kick's bits/cheer equivalent.
             "KicksGifted" => {
-                if let Ok(ev) = serde_json::from_str::<KicksGiftedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<KicksGiftedEvent>(event, &envelope.data) {
                     let text = kicks_event_text(&ev);
                     let details = kicks_event_details(&ev);
                     let message = kicks_message(&channel, &info.subscriber_badges, ev);
@@ -819,14 +819,9 @@ async fn run_client(
             // message (same shape as a live one), so it goes through the regular
             // builder; `duration` (seconds) gives the expiry from now.
             "PinnedMessageCreatedEvent" => {
-                match serde_json::from_str::<PinnedInfo>(&envelope.data) {
-                    Ok(pin) => {
-                        let event = pin_event(&channel, &info.subscriber_badges, pin, true);
-                        let _ = tx.send(event).await;
-                    }
-                    Err(err) => {
-                        tracing::debug!("unparsed kick pin event ({err}): {}", envelope.data)
-                    }
+                if let Some(pin) = parse_kick_event::<PinnedInfo>(event, &envelope.data) {
+                    let event = pin_event(&channel, &info.subscriber_badges, pin, true);
+                    let _ = tx.send(event).await;
                 }
             }
             // The pin was removed (its data is empty) — clear the banner.
@@ -839,7 +834,7 @@ async fn run_client(
             }
             // Channel-point reward redemption.
             "RewardRedeemedEvent" => {
-                if let Ok(ev) = serde_json::from_str::<RewardRedeemedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<RewardRedeemedEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::Event {
                             platform: Platform::Kick,
@@ -868,7 +863,7 @@ async fn run_client(
             // which we subscribe to above. Kick's Pusher event carries no category,
             // so `game` is empty (the tab tooltip just won't show one).
             "StreamerIsLive" => {
-                if let Ok(ev) = serde_json::from_str::<StreamerIsLiveEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<StreamerIsLiveEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::Live {
                             platform: Platform::Kick,
@@ -905,7 +900,7 @@ async fn run_client(
             // can attach it as a chat line. Only the `subscribe` action with a
             // non-empty message is of interest — see KICK_EVENTS.md.
             "ChatMessageSentEvent" => {
-                if let Ok(ev) = serde_json::from_str::<ChatMessageSentEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<ChatMessageSentEvent>(event, &envelope.data) {
                     let is_sub = ev.message.action.as_deref() == Some("subscribe");
                     let text = ev.message.optional_message.unwrap_or_default();
                     if is_sub && !text.trim().is_empty() {
@@ -928,7 +923,7 @@ async fn run_client(
             // Chat-restriction modes changed (emote-only/sub-only/slow/followers).
             // A full snapshot; the store dedupes the no-op case.
             "ChatroomUpdatedEvent" => {
-                if let Ok(ev) = serde_json::from_str::<ChatroomUpdatedEvent>(&envelope.data) {
+                if let Some(ev) = parse_kick_event::<ChatroomUpdatedEvent>(event, &envelope.data) {
                     let _ = tx
                         .send(ChatEvent::ChatModes {
                             platform: Platform::Kick,
