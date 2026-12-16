@@ -4,6 +4,8 @@
 //! new platform means producing [`Message`] values; the UI only ever reads them.
 
 mod emote;
+#[cfg(feature = "http")]
+pub mod http;
 mod ignore;
 mod links;
 mod mention;

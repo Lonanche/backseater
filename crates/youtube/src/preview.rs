@@ -7,44 +7,20 @@
 //! and a process-wide cached [`InnertubeContext`] (bootstrapped once, refreshed
 //! if a fetch fails — the context can expire).
 
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use bks_preview::{LinkPreview, LinkPreviewProvider, PreviewKind, PreviewTarget};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
 
 use crate::api::{InnertubeContext, PLAYER_URL};
 use crate::resolve::is_video_id;
 
 /// The YouTube video preview provider. Register one in the app's provider list.
 #[derive(Default)]
-pub struct YoutubePreviewProvider {
-    /// The bootstrapped InnerTube session, shared across fetches and lazily
-    /// (re)created. `None` until the first fetch, or after one expired.
-    ctx: Mutex<Option<Arc<InnertubeContext>>>,
-}
+pub struct YoutubePreviewProvider;
 
 impl YoutubePreviewProvider {
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The current context, bootstrapping one if needed.
-    async fn context(&self) -> anyhow::Result<Arc<InnertubeContext>> {
-        let mut guard = self.ctx.lock().await;
-        if let Some(ctx) = guard.as_ref() {
-            return Ok(ctx.clone());
-        }
-        let ctx = Arc::new(InnertubeContext::bootstrap().await?);
-        *guard = Some(ctx.clone());
-        Ok(ctx)
-    }
-
-    /// Drops the cached context so the next fetch bootstraps a fresh one (used
-    /// after a fetch fails — the visitor data / key may have expired).
-    async fn invalidate(&self) {
-        *self.ctx.lock().await = None;
+        Self
     }
 }
 
@@ -77,7 +53,7 @@ impl LinkPreviewProvider for YoutubePreviewProvider {
     }
 
     async fn fetch(&self, target: &PreviewTarget) -> anyhow::Result<LinkPreview> {
-        let ctx = self.context().await?;
+        let ctx = InnertubeContext::shared().await?;
         let resp = match ctx
             .post(PLAYER_URL, &target.id, json!({ "videoId": target.id }))
             .await
@@ -85,7 +61,7 @@ impl LinkPreviewProvider for YoutubePreviewProvider {
             Ok(resp) => resp,
             Err(err) => {
                 // A stale context can 400/403; drop it so the next attempt re-boots.
-                self.invalidate().await;
+                InnertubeContext::invalidate().await;
                 return Err(err);
             }
         };

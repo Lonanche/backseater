@@ -23,14 +23,5 @@ pub mod youtube;
 /// exchange/refresh, user lookup), with timeouts — reqwest's default has none,
 /// so a stalled connection would hang a login/refresh forever.
 pub(crate) fn http_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .expect("building auth http client")
-        })
-        .clone()
+    bks_core::http::shared_client().clone()
 }

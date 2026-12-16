@@ -10,19 +10,21 @@
 //! ([`probe_live_video_id`]) — so a tab set to a channel auto-follows whatever
 //! it's streaming right now, and yields `None` when the channel is offline.
 
-use once_cell::sync::Lazy;
+use std::sync::LazyLock;
+
 use regex::Regex;
 
 use crate::api::client;
 
 /// An 11-char YouTube video id (`[A-Za-z0-9_-]{11}`).
-static VIDEO_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap());
+static VIDEO_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").unwrap());
 /// A `UC…` channel id (24 chars).
-static CHANNEL_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"^UC[A-Za-z0-9_-]{22}$").unwrap());
+static CHANNEL_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^UC[A-Za-z0-9_-]{22}$").unwrap());
 
 /// Patterns that pull a canonical watch video id out of channel/embed page HTML,
 /// tried in order (first match wins).
-static EMBED_LIVE_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
+static EMBED_LIVE_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r#"<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})""#,
         r#"<meta property="og:url" content="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})""#,
@@ -36,7 +38,7 @@ static EMBED_LIVE_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
 });
 
 /// Patterns that pull the owner channel id (`UC…`) out of a channel page's HTML.
-static CHANNEL_ID_HTML_RES: Lazy<Vec<Regex>> = Lazy::new(|| {
+static CHANNEL_ID_HTML_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r#""channelId":"(UC[A-Za-z0-9_-]{22})""#,
         r#""externalId":"(UC[A-Za-z0-9_-]{22})""#,

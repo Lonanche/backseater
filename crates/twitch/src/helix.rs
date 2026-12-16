@@ -102,6 +102,33 @@ impl Helix {
         self.request(reqwest::Method::GET, url)
     }
 
+    /// Sends a GET request (without query args) and retries up to twice on
+    /// HTTP 429 Too Many Requests, respecting Twitch's `Ratelimit-Reset` epoch
+    /// header (capped to 10s so callers don't stall indefinitely).
+    async fn send_get_with_ratelimit_retry(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        what: &'static str,
+    ) -> anyhow::Result<reqwest::Response> {
+        const MAX_RETRIES: usize = 2;
+        for attempt in 0..=MAX_RETRIES {
+            let mut req = self.get(url.to_string());
+            if !query.is_empty() {
+                req = req.query(query);
+            }
+            let resp = req.send().await.context(what)?;
+            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RETRIES {
+                let wait = ratelimit_delay(resp.headers());
+                tracing::debug!("twitch helix 429 on {what}; retrying in {wait:?}");
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+            return Ok(resp);
+        }
+        unreachable!()
+    }
+
     fn post(&self, url: String) -> reqwest::RequestBuilder {
         self.request(reqwest::Method::POST, url)
     }
@@ -151,11 +178,12 @@ impl Helix {
     pub async fn user_info(&self, login: &str) -> anyhow::Result<UserInfo> {
         let login = bks_core::channel_login(login);
         let resp: UsersResponse = self
-            .get(format!("{HELIX}/users"))
-            .query(&[("login", login.as_str())])
-            .send()
-            .await
-            .context("looking up user")?
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/users"),
+                &[("login", login.as_str())],
+                "looking up user",
+            )
+            .await?
             .error_for_status()?
             .json()
             .await?;
@@ -224,6 +252,64 @@ impl Helix {
         Ok(emotes)
     }
 
+    /// Cached, in-flight-coalesced variant of `user_emotes(Some(broadcaster_id))`
+    /// so opening/switching Twitch tabs does not re-paginate every personal
+    /// emote for the same channel within a 10-minute window.
+    pub async fn channel_user_emotes(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<std::sync::Arc<Vec<Emote>>> {
+        use std::collections::{HashMap, VecDeque};
+        use std::sync::{Arc, OnceLock};
+        use std::time::{Duration, Instant};
+        use tokio::sync::Mutex;
+
+        const TTL: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 64;
+        type Slot = Arc<Mutex<Option<(Instant, Arc<Vec<Emote>>)>>>;
+        struct ChannelUserCache {
+            entries: HashMap<(String, String), Slot>,
+            order: VecDeque<(String, String)>,
+        }
+        static CACHE: OnceLock<Mutex<ChannelUserCache>> = OnceLock::new();
+
+        let cache = CACHE.get_or_init(|| {
+            Mutex::new(ChannelUserCache {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+            })
+        });
+        let key = (self.moderator_id.clone(), broadcaster_id.to_string());
+        let entry = {
+            let mut map = cache.lock().await;
+            if let Some(slot) = map.entries.get(&key) {
+                slot.clone()
+            } else {
+                while map.entries.len() >= MAX_ENTRIES {
+                    if let Some(old) = map.order.pop_front() {
+                        map.entries.remove(&old);
+                    } else {
+                        break;
+                    }
+                }
+                let slot = Arc::new(Mutex::new(None));
+                map.entries.insert(key.clone(), slot.clone());
+                map.order.push_back(key);
+                slot
+            }
+        };
+
+        let mut guard = entry.lock().await;
+        if let Some((at, cached)) = guard.as_ref() {
+            if at.elapsed() < TTL {
+                return Ok(cached.clone());
+            }
+        }
+        let emotes = Arc::new(self.user_emotes(Some(broadcaster_id)).await?);
+        *guard = Some((Instant::now(), emotes.clone()));
+        Ok(emotes)
+    }
+
     /// Fetches a channel's own emote set (sub tiers, follower, bits) by numeric
     /// `broadcaster_id`, following pagination. Unlike [`user_emotes`](Self::user_emotes)
     /// this is not scoped to what the caller can *use* — it lists the channel's
@@ -259,10 +345,8 @@ impl Helix {
                 url.push_str(&format!("&after={}", bks_core::encode_url_component(c)));
             }
             let resp: UserEmotesResponse = self
-                .get(url)
-                .send()
-                .await
-                .context(what)?
+                .send_get_with_ratelimit_retry(&url, &[], what)
+                .await?
                 .error_for_status()?
                 .json()
                 .await?;
@@ -977,4 +1061,20 @@ async fn ensure_ok(resp: reqwest::Response, action: &str) -> anyhow::Result<()> 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     Err(anyhow!("{action} failed ({status}): {body}"))
+}
+
+fn ratelimit_delay(headers: &reqwest::header::HeaderMap) -> std::time::Duration {
+    let default = std::time::Duration::from_secs(2);
+    let Some(reset) = headers
+        .get("ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    else {
+        return default;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::time::Duration::from_secs(reset.saturating_sub(now).clamp(1, 10))
 }

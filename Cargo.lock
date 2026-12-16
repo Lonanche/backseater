@@ -781,6 +781,7 @@ version = "0.8.0"
 dependencies = [
  "anyhow",
  "base64",
+ "bks-core",
  "dirs",
  "keyring",
  "open",
@@ -799,6 +800,7 @@ version = "0.8.0"
 dependencies = [
  "chrono",
  "regex",
+ "reqwest",
  "serde",
  "tracing",
 ]
@@ -815,6 +817,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
 ]
 
@@ -829,7 +832,6 @@ dependencies = [
  "bks-preview",
  "chrono",
  "futures-util",
- "once_cell",
  "reqwest",
  "serde",
  "serde_json",
@@ -913,7 +915,6 @@ dependencies = [
  "bks-preview",
  "chrono",
  "http-body-util",
- "once_cell",
  "prost",
  "regex",
  "reqwest",

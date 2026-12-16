@@ -12,9 +12,10 @@
 //! YouTube only publishes relative stamps ("Streamed 5 hours ago"), so the
 //! times are approximate — coarse for old streams (months round to 30 days).
 
+use std::sync::LazyLock;
+
 use bks_platform::LastStream;
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -29,7 +30,7 @@ const STREAMS_TAB_PARAMS: &str = "EgdzdHJlYW1z8gYECgJ6AA%3D%3D";
 /// live …" tooltip line. `None` on any failure or when the channel has no
 /// finished streams (the tooltip then just shows "offline").
 pub async fn fetch_last_stream(source: &str) -> Option<LastStream> {
-    let ctx = InnertubeContext::bootstrap().await.ok()?;
+    let ctx = InnertubeContext::shared().await.ok()?;
     let channel_id = resolve_channel_id(&ctx, source).await?;
     let resp = ctx
         .post(
@@ -160,7 +161,7 @@ fn build(
 }
 
 /// "Streamed 5 hours ago" → 5h. Only finished streams carry this stamp.
-static STREAMED_AGO_RE: Lazy<Regex> = Lazy::new(|| {
+static STREAMED_AGO_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Streamed (\d+) (second|minute|hour|day|week|month|year)s? ago$").unwrap()
 });
 

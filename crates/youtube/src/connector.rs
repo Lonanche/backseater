@@ -25,13 +25,13 @@ use serde_json::{json, Value};
 use crate::api::{InnertubeContext, GET_LIVE_CHAT_URL, NEXT_URL, PLAYER_URL, UPDATED_METADATA_URL};
 use crate::builder::{item_to_event, parse_runs_text};
 
-/// How long to wait before re-checking a channel that isn't live yet, and before
-/// reconnecting after a recoverable error.
+/// Base delay before re-checking a channel that isn't live yet.
 const OFFLINE_RETRY: Duration = Duration::from_secs(15);
-/// Floor for the server-provided poll delay, so a `timeoutMs: 0` can't busy-loop.
+const MAX_OFFLINE_RETRY: Duration = Duration::from_secs(60);
+/// Floor and ceiling for the server-provided poll delay.
 const MIN_POLL_DELAY: Duration = Duration::from_millis(1000);
-/// How often to refresh the concurrent-viewer count while live (rides the chat
-/// poll loop as its own throttled `updated_metadata` request).
+const MAX_POLL_DELAY: Duration = Duration::from_secs(30);
+/// How often to refresh the concurrent-viewer count while live.
 const VIEWER_POLL: Duration = Duration::from_secs(30);
 
 /// Anonymous YouTube connector. Each `join` resolves the source and runs its own
@@ -70,6 +70,11 @@ impl ChatSource for YouTubeSource {
 /// The outer loop: resolve → connect → poll, waiting for the stream to be live
 /// and reconnecting when a live session ends. Returns only when the UI drops the
 /// stream (a send error).
+fn offline_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(2);
+    (OFFLINE_RETRY * (1 << shift)).min(MAX_OFFLINE_RETRY)
+}
+
 async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
     // The `Channel` meta (for emote loading) is emitted once, keyed on the owner
     // channel id we learn on the first successful `next`. We (re)send it each live
@@ -81,27 +86,33 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
     // requests.
     let fixed_video = crate::resolve::extract_video_id(&source).is_some();
     let mut offline_sent = false;
+    let mut offline_attempt: u32 = 0;
+    let mut error_attempt: u32 = 0;
     loop {
         let video_id = match crate::resolve::resolve_live_video_id(&source).await {
             Some(id) => id,
             None => {
-                // Not live (or resolution failed). Wait, then retry — no chat until
-                // then. We don't spam an error row; being offline is normal.
+                // Not live (or resolution failed). Wait with gentle backoff,
+                // then retry — no chat until then.
                 if !offline_sent {
                     offline_sent = true;
                     let last = crate::streams::fetch_last_stream(&source).await;
                     let _ = tx.send(offline_live(last)).await;
                 }
-                if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                let wait = offline_backoff(offline_attempt);
+                offline_attempt = offline_attempt.saturating_add(1);
+                if sleep_or_stop(&tx, wait).await {
                     return Ok(());
                 }
                 continue;
             }
         };
         offline_sent = false;
+        offline_attempt = 0;
 
         match watch_live_chat(&source, &video_id, &tx).await {
             Ok(Outcome::StreamEnded) => {
+                error_attempt = 0;
                 if !offline_sent {
                     offline_sent = true;
                     let last = crate::streams::fetch_last_stream(&source).await;
@@ -118,6 +129,7 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                 }
             }
             Ok(Outcome::NotLive) => {
+                error_attempt = 0;
                 // No live chat continuation yet: could be an ended VOD or an
                 // upcoming scheduled broadcast. Emit offline once and poll
                 // slowly for fixed videos so scheduled streams still connect.
@@ -127,9 +139,11 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                     let _ = tx.send(offline_live(last)).await;
                 }
                 let wait = if fixed_video {
-                    OFFLINE_RETRY * 4
+                    MAX_OFFLINE_RETRY
                 } else {
-                    OFFLINE_RETRY
+                    let w = offline_backoff(offline_attempt);
+                    offline_attempt = offline_attempt.saturating_add(1);
+                    w
                 };
                 if sleep_or_stop(&tx, wait).await {
                     return Ok(());
@@ -138,7 +152,10 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
             Ok(Outcome::Stopped) => return Ok(()),
             Err(err) => {
                 tracing::warn!("youtube live chat error for {source}: {err:#}");
-                if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                InnertubeContext::invalidate().await;
+                let wait = bks_core::reconnect_delay(error_attempt);
+                error_attempt = error_attempt.saturating_add(1);
+                if sleep_or_stop(&tx, wait).await {
                     return Ok(());
                 }
             }
@@ -156,9 +173,16 @@ enum Outcome {
     Stopped,
 }
 
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Connects to one live session and polls its chat until it ends or the UI drops.
 async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow::Result<Outcome> {
-    let ctx = InnertubeContext::bootstrap().await?;
+    let ctx = InnertubeContext::shared().await?;
 
     // `next` gives the initial continuation + live metadata.
     let next = ctx
@@ -219,6 +243,40 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
     }
     crate::seen::set_live_video(source, Some(video_id));
     let _live_guard = LiveVideoGuard(source);
+
+    // Run viewer-count polling concurrently so a slow `updated_metadata` call
+    // never stalls live chat message delivery.
+    let _viewer_guard = {
+        let ctx = ctx.clone();
+        let source = source.to_string();
+        let video_id = video_id.to_string();
+        let tx = tx.clone();
+        AbortOnDrop(tokio::spawn(async move {
+            let mut viewers: Option<u64> = None;
+            loop {
+                if let Some(fetched) = fetch_viewer_count(&ctx, &video_id).await {
+                    tracing::debug!("youtube viewer count for {source}: {fetched:?}");
+                    if viewers != fetched {
+                        viewers = fetched;
+                        if tx
+                            .send(ChatEvent::Viewers {
+                                platform: Platform::YouTube,
+                                count: viewers,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                if sleep_or_stop(&tx, VIEWER_POLL).await {
+                    break;
+                }
+            }
+        }))
+    };
+
     poll_live_chat(source, video_id, &ctx, continuation, tx).await
 }
 
@@ -253,30 +311,8 @@ async fn poll_live_chat(
     // `get_live_chat`). Once the first `get_live_chat` response lands with real
     // view-selector tokens, we switch to unfiltered "Live chat" once.
     let mut checked_chat_view = false;
-    let mut viewers: Option<u64> = None;
-    let mut next_viewer_check = tokio::time::Instant::now();
 
     loop {
-        // Throttled viewer-count refresh for the status bar. A failed *request*
-        // keeps the previous count; a response that carries no viewership
-        // (e.g. "No one watching") clears it — otherwise a stale number would
-        // stay frozen on screen for the rest of the session.
-        if tokio::time::Instant::now() >= next_viewer_check {
-            next_viewer_check = tokio::time::Instant::now() + VIEWER_POLL;
-            if let Some(fetched) = fetch_viewer_count(ctx, video_id).await {
-                tracing::debug!("youtube viewer count for {source}: {fetched:?}");
-                if viewers != fetched {
-                    viewers = fetched;
-                    let _ = tx
-                        .send(ChatEvent::Viewers {
-                            platform: Platform::YouTube,
-                            count: viewers,
-                        })
-                        .await;
-                }
-            }
-        }
-
         let body = json!({ "continuation": continuation });
         let resp = ctx.post(GET_LIVE_CHAT_URL, video_id, body).await?;
 
@@ -476,7 +512,7 @@ fn next_continuation(live_chat: &Value) -> Option<(String, Duration)> {
             if let Some(token) = data["continuation"].as_str() {
                 if !token.is_empty() {
                     let ms = data["timeoutMs"].as_u64().unwrap_or(1000);
-                    let delay = Duration::from_millis(ms).max(MIN_POLL_DELAY);
+                    let delay = Duration::from_millis(ms).clamp(MIN_POLL_DELAY, MAX_POLL_DELAY);
                     return Some((token.to_string(), delay));
                 }
             }

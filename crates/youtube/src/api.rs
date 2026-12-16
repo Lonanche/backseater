@@ -13,11 +13,14 @@
 //! still send browser-looking headers (UA, consent cookie) so responses match
 //! what the web app gets.
 
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::{Duration, Instant};
+
 use anyhow::Context;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
+use tokio::sync::Mutex;
 
 /// A YouTube video watched by an anonymous browser to seed InnerTube — the
 /// "Me at the zoo" embed. Its HTML carries the API key / client version /
@@ -42,7 +45,7 @@ pub const UPDATED_METADATA_URL: &str =
 
 /// One process-wide client, shared across every YouTube read (pools connections).
 /// Browser-looking default headers are baked in so responses match the web app.
-static CLIENT: Lazy<Client> = Lazy::new(|| {
+static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
         reqwest::header::USER_AGENT,
@@ -88,7 +91,42 @@ pub struct InnertubeContext {
     pub visitor_data: String,
 }
 
+const CONTEXT_TTL: Duration = Duration::from_secs(1800);
+
+struct CachedContext {
+    ctx: Arc<InnertubeContext>,
+    fetched_at: Instant,
+}
+
+fn shared_context_slot() -> &'static Mutex<Option<CachedContext>> {
+    static SLOT: OnceLock<Mutex<Option<CachedContext>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
 impl InnertubeContext {
+    /// Returns a process-wide cached [`InnertubeContext`], refreshing after
+    /// [`CONTEXT_TTL`] or when explicitly invalidated via [`Self::invalidate`].
+    pub async fn shared() -> anyhow::Result<Arc<Self>> {
+        let mut guard = shared_context_slot().lock().await;
+        if let Some(cached) = guard.as_ref() {
+            if cached.fetched_at.elapsed() < CONTEXT_TTL {
+                return Ok(cached.ctx.clone());
+            }
+        }
+        let ctx = Arc::new(Self::bootstrap().await?);
+        *guard = Some(CachedContext {
+            ctx: ctx.clone(),
+            fetched_at: Instant::now(),
+        });
+        Ok(ctx)
+    }
+
+    /// Clears the shared [`InnertubeContext`] cache after a failed request so the
+    /// next caller bootstraps fresh keys/visitor data.
+    pub async fn invalidate() {
+        *shared_context_slot().lock().await = None;
+    }
+
     /// Scrapes a fresh context from the bootstrap embed page. Errors if any of the
     /// three fields is missing (YouTube changed the page or served a consent wall).
     pub async fn bootstrap() -> anyhow::Result<Self> {
@@ -175,9 +213,9 @@ fn extract(text: &str, re: &Regex) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-static API_KEY_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""INNERTUBE_API_KEY":"([^"]+)""#).unwrap());
-static CLIENT_VERSION_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""INNERTUBE_CLIENT_VERSION":"([^"]+)""#).unwrap());
-static VISITOR_DATA_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#""visitorData":"([^"]+)""#).unwrap());
+static API_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""INNERTUBE_API_KEY":"([^"]+)""#).unwrap());
+static CLIENT_VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""INNERTUBE_CLIENT_VERSION":"([^"]+)""#).unwrap());
+static VISITOR_DATA_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""visitorData":"([^"]+)""#).unwrap());

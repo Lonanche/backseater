@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bks-core.workspace = true
+bks-core = { workspace = true, features = ["http"] }
 bks-platform.workspace = true
 bks-preview.workspace = true
 anyhow.workspace = true

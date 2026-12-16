@@ -116,6 +116,17 @@ fn cache_cell<T>(cache: &Cache<T>, key: &str) -> Arc<tokio::sync::OnceCell<T>> {
         })
 }
 
+fn paint_cache() -> &'static Cache<Option<NamePaint>> {
+    static CACHE: OnceLock<Cache<Option<NamePaint>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024)))
+}
+
+fn badge_cache() -> &'static Cache<Option<Badge>> {
+    static CACHE: OnceLock<Cache<Option<Badge>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024)))
+}
+
+#[cfg(test)]
 async fn cached<T: Clone, F: std::future::Future<Output = T>>(
     cache: &Cache<T>,
     key: &str,
@@ -125,7 +136,9 @@ async fn cached<T: Clone, F: std::future::Future<Output = T>>(
 }
 
 /// A shared pending cell coalesces the same user across channels. The permit
-/// covers the entire resolution, including paint/badge lookups.
+/// covers the entire resolution, including paint/badge lookups. Transient
+/// HTTP/GraphQL errors return `Err(())` so `OnceCell::get_or_try_init` leaves
+/// the slot uncached for retry on the next sighting.
 pub async fn resolve(twitch_id: &str) -> Cosmetics {
     if !enabled() || twitch_id.is_empty() {
         return Cosmetics::default();
@@ -139,20 +152,61 @@ pub async fn resolve(twitch_id: &str) -> Cosmetics {
             if !enabled() {
                 return Err(());
             }
-            let style = fetch_user_style(twitch_id).await.unwrap_or_default();
-            let paint = match style.paint_id {
-                Some(id) => paint_def(&id).await,
-                None => None,
-            };
-            let badge = match style.badge_id {
-                Some(id) => badge_def(&id).await,
-                None => None,
-            };
-            Ok(Cosmetics { paint, badge })
+            let style = fetch_user_style(twitch_id).await.map_err(|err| {
+                tracing::debug!("7tv user style lookup failed for {twitch_id}: {err:#}");
+            })?;
+            resolve_style_cosmetics(style).await
         })
         .await
         .cloned()
         .unwrap_or_default()
+}
+
+async fn resolve_style_cosmetics(style: UserStyle) -> Result<Cosmetics, ()> {
+    // When both paint_id and badge_id are present and uncached, batch both IDs
+    // into one GraphQL request instead of firing two sequential POSTs.
+    if let (Some(pid), Some(bid)) = (&style.paint_id, &style.badge_id) {
+        let p_cell = cache_cell(paint_cache(), pid);
+        let b_cell = cache_cell(badge_cache(), bid);
+        match (p_cell.get(), b_cell.get()) {
+            (Some(paint), Some(badge)) => {
+                return Ok(Cosmetics {
+                    paint: paint.clone(),
+                    badge: badge.clone(),
+                });
+            }
+            (None, None) => {
+                let parsed = fetch_cosmetics_batch(&[pid.as_str(), bid.as_str()])
+                    .await
+                    .map_err(|err| {
+                        tracing::debug!("7tv cosmetics batch fetch failed: {err:#}");
+                    })?;
+                let paint = parsed
+                    .paints
+                    .into_iter()
+                    .find(|raw| raw.id.as_deref().is_none_or(|id| id == pid))
+                    .and_then(parse_paint);
+                let badge = parsed
+                    .badges
+                    .into_iter()
+                    .find(|raw| raw.id == *bid)
+                    .and_then(parse_badge);
+                let _ = p_cell.set(paint.clone());
+                let _ = b_cell.set(badge.clone());
+                return Ok(Cosmetics { paint, badge });
+            }
+            _ => {}
+        }
+    }
+    let paint = match style.paint_id {
+        Some(id) => paint_def(&id).await?,
+        None => None,
+    };
+    let badge = match style.badge_id {
+        Some(id) => badge_def(&id).await?,
+        None => None,
+    };
+    Ok(Cosmetics { paint, badge })
 }
 
 #[derive(Deserialize)]
@@ -175,12 +229,12 @@ struct Style {
 }
 
 async fn fetch_user_style(twitch_id: &str) -> anyhow::Result<UserStyle> {
-    let resp = shared_client()
-        .get(format!("{USER_URL}{twitch_id}"))
-        .send()
-        .await?
-        .error_for_status()?;
-    let body: UserResponse = resp.json().await?;
+    let url = format!("{USER_URL}{}", bks_core::encode_url_component(twitch_id));
+    let resp = shared_client().get(url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(UserStyle::default());
+    }
+    let body: UserResponse = resp.error_for_status()?.json().await?;
     let style = body.user.map(|u| u.style).unwrap_or_default();
     Ok(UserStyle {
         // 7TV serializes "no cosmetic" as an empty string sometimes; treat it as None.
@@ -190,36 +244,40 @@ async fn fetch_user_style(twitch_id: &str) -> anyhow::Result<UserStyle> {
 }
 
 /// Resolves (and caches) a paint id to a [`NamePaint`], `None` if unknown or it
-/// can't be rendered as a name color.
-async fn paint_def(id: &str) -> Option<NamePaint> {
-    static CACHE: OnceLock<Cache<Option<NamePaint>>> = OnceLock::new();
-    cached(
-        CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024))),
-        id,
-        || async { fetch_cosmetics(id).await.ok().and_then(|c| c.0) },
-    )
-    .await
+/// can't be rendered as a name color. Transient fetch errors propagate `Err(())`
+/// so they are not negative-cached.
+async fn paint_def(id: &str) -> Result<Option<NamePaint>, ()> {
+    cache_cell(paint_cache(), id)
+        .get_or_try_init(|| async {
+            let parsed = fetch_cosmetics_batch(&[id]).await.map_err(|err| {
+                tracing::debug!("7tv paint fetch failed for {id}: {err:#}");
+            })?;
+            Ok(parsed.paints.into_iter().find_map(parse_paint))
+        })
+        .await
+        .cloned()
 }
 
-async fn badge_def(id: &str) -> Option<Badge> {
-    static CACHE: OnceLock<Cache<Option<Badge>>> = OnceLock::new();
-    cached(
-        CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024))),
-        id,
-        || async { fetch_cosmetics(id).await.ok().and_then(|c| c.1) },
-    )
-    .await
+async fn badge_def(id: &str) -> Result<Option<Badge>, ()> {
+    cache_cell(badge_cache(), id)
+        .get_or_try_init(|| async {
+            let parsed = fetch_cosmetics_batch(&[id]).await.map_err(|err| {
+                tracing::debug!("7tv badge fetch failed for {id}: {err:#}");
+            })?;
+            Ok(parsed.badges.into_iter().find_map(parse_badge))
+        })
+        .await
+        .cloned()
 }
 
-/// The GraphQL cosmetics query: one id at a time (we cache per id, so batching
-/// buys little and keeps the call simple). Returns the paint + badge definitions
-/// for that id (only one of them will match a given cosmetic id).
+/// The GraphQL cosmetics query: supports resolving 1 or more cosmetic ObjectIDs
+/// (`[paint_id, badge_id]`) in a single request.
 const COSMETICS_QUERY: &str = r#"query($id:[ObjectID!]){cosmetics(list:$id){paints{id name color function angle repeat stops{at color}gradients{function angle repeat stops{at color}}}badges{id name tooltip host{url files{name format}}}}}"#;
 
-async fn fetch_cosmetics(id: &str) -> anyhow::Result<(Option<NamePaint>, Option<Badge>)> {
+async fn fetch_cosmetics_batch(ids: &[&str]) -> anyhow::Result<GqlCosmetics> {
     let body = serde_json::json!({
         "query": COSMETICS_QUERY,
-        "variables": { "id": [id] },
+        "variables": { "id": ids },
     });
     let resp = shared_client()
         .post(GQL_URL)
@@ -228,10 +286,7 @@ async fn fetch_cosmetics(id: &str) -> anyhow::Result<(Option<NamePaint>, Option<
         .await?
         .error_for_status()?;
     let parsed: GqlResponse = resp.json().await?;
-    let cosmetics = parsed.data.map(|d| d.cosmetics).unwrap_or_default();
-    let paint = cosmetics.paints.into_iter().find_map(parse_paint);
-    let badge = cosmetics.badges.into_iter().find_map(parse_badge);
-    Ok((paint, badge))
+    Ok(parsed.data.map(|d| d.cosmetics).unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -257,6 +312,8 @@ struct GqlCosmetics {
 /// per-gradient form whose first entry, when present, overrides them.
 #[derive(Deserialize)]
 struct RawPaint {
+    #[serde(default)]
+    id: Option<String>,
     name: String,
     /// Signed 32-bit RGBA (as 7TV packs it); `None` for gradient/url paints.
     #[serde(default)]
@@ -447,6 +504,7 @@ mod tests {
     #[test]
     fn parses_linear_gradient_paint() {
         let raw = RawPaint {
+            id: None,
             name: "Cool".into(),
             color: None,
             function: Some("LINEAR_GRADIENT".into()),
@@ -479,6 +537,7 @@ mod tests {
     fn url_paint_collapses_to_solid() {
         // A URL paint with shadows but a flat color falls back to solid.
         let raw = RawPaint {
+            id: None,
             name: "Doppler".into(),
             color: Some(0x12345678u32 as i32 as i64),
             function: Some("URL".into()),
@@ -493,6 +552,7 @@ mod tests {
     #[test]
     fn prefers_gradients_array_over_legacy() {
         let raw = RawPaint {
+            id: None,
             name: "New".into(),
             color: None,
             function: Some("URL".into()), // legacy says URL …

@@ -76,11 +76,7 @@ impl YoutubeActions {
         client_secret: String,
     ) -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(20))
-                .build()
-                .expect("building youtube actions client"),
+            client: bks_core::http::shared_client().clone(),
             tokens: Mutex::new(Tokens {
                 access_token,
                 refresh_token,

@@ -14,10 +14,9 @@
 //! Bounded: the oldest messages fall out past [`MAX_MESSAGES`].
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use chrono::{DateTime, Utc};
-use once_cell::sync::Lazy;
 
 const MAX_MESSAGES: usize = 20_000;
 
@@ -55,7 +54,7 @@ struct Seen {
     last_chat: HashMap<String, DateTime<Utc>>,
 }
 
-static SEEN: Lazy<Mutex<Seen>> = Lazy::new(Mutex::default);
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 pub(crate) fn set_live_video(source: &str, video_id: Option<&str>) {
     let mut seen = SEEN.lock().unwrap();

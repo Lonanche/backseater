@@ -8,7 +8,7 @@
 //! cache keys on the full request URL, which never collides across providers.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bks_core::Emote;
@@ -25,8 +25,12 @@ pub(crate) fn preferred_scale() -> u8 {
 /// app runs for hours.
 const CACHE_TTL: Duration = Duration::from_secs(600);
 
+/// Upper bound on cached URLs so long sessions joining many channels stay bounded.
+const MAX_CACHE_ENTRIES: usize = 512;
+
 /// A cached fetch: the emotes plus when they were stored (for TTL).
 type CacheEntry = (Instant, Vec<Emote>);
+type InFlightMap = HashMap<String, Arc<tokio::sync::OnceCell<Vec<Emote>>>>;
 
 /// The process-wide cache of emote fetches keyed by request URL.
 fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
@@ -34,27 +38,67 @@ fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn in_flight() -> &'static Mutex<InFlightMap> {
+    static IN_FLIGHT: OnceLock<Mutex<InFlightMap>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard {
+    url: String,
+    cell: Arc<tokio::sync::OnceCell<Vec<Emote>>>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let mut map = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.url)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cell))
+        {
+            map.remove(&self.url);
+        }
+    }
+}
+
 /// Returns the cached emotes for `url` if still within [`CACHE_TTL`].
 pub(crate) fn cache_get(url: &str) -> Option<Vec<Emote>> {
-    let map = cache().lock().unwrap();
+    let map = cache().lock().unwrap_or_else(|e| e.into_inner());
     map.get(url)
         .and_then(|(at, emotes)| (at.elapsed() < CACHE_TTL).then(|| emotes.clone()))
 }
 
-/// Stores `emotes` for `url` with the current time as the freshness stamp, and
-/// drops any entries past their TTL (they'd otherwise accumulate forever — the
-/// map is only ever written, never read-through-and-removed).
+/// Stores `emotes` for `url` with the current time as the freshness stamp,
+/// evicting expired entries and keeping total entries within [`MAX_CACHE_ENTRIES`].
 pub(crate) fn cache_put(url: &str, emotes: &[Emote]) {
-    let mut map = cache().lock().unwrap();
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+    if !map.contains_key(url) && map.len() >= MAX_CACHE_ENTRIES {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
     map.insert(url.to_string(), (Instant::now(), emotes.to_vec()));
 }
 
+/// Evicts `url` from the process-wide emote cache (e.g. after live EventAPI
+/// updates so the next full reload sees fresh state).
+pub fn invalidate_url(url: &str) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(url);
+}
+
 /// The shared scaffold of every provider fetch (7TV/BTTV/FFZ, global and
-/// per-channel): serve from the process-wide cache, else GET `url`, optionally
-/// treat a 404 as an empty set (`not_found_is_empty` — a channel with no
-/// account on the provider), parse the JSON body, `map` it to emotes, and
-/// cache the result (an empty set caches too, so a 404 isn't retried).
+/// per-channel): serve from the process-wide cache, coalesce concurrent in-flight
+/// requests for the same `url`, else GET `url`, optionally treat a 404 as an
+/// empty set (`not_found_is_empty` — a channel with no account on the provider),
+/// parse the JSON body, `map` it to emotes, and cache the result (an empty set
+/// caches too, so a 404 isn't retried).
 pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
@@ -64,32 +108,38 @@ pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
     if let Some(cached) = cache_get(url) {
         return Ok(cached);
     }
-    let resp = client.get(url).send().await?;
-    if not_found_is_empty && resp.status() == reqwest::StatusCode::NOT_FOUND {
-        cache_put(url, &[]);
-        return Ok(Vec::new());
-    }
-    let body: Resp = resp.error_for_status()?.json().await?;
-    let emotes = map(body);
-    cache_put(url, &emotes);
-    Ok(emotes)
+    let cell = {
+        let mut inflight = in_flight().lock().unwrap_or_else(|e| e.into_inner());
+        inflight
+            .entry(url.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new()))
+            .clone()
+    };
+    let _guard = InFlightGuard {
+        url: url.to_string(),
+        cell: cell.clone(),
+    };
+    cell.get_or_try_init(|| async move {
+        if let Some(cached) = cache_get(url) {
+            return Ok(cached);
+        }
+        let resp = client.get(url).send().await?;
+        if not_found_is_empty && resp.status() == reqwest::StatusCode::NOT_FOUND {
+            cache_put(url, &[]);
+            return Ok(Vec::new());
+        }
+        let body: Resp = resp.error_for_status()?.json().await?;
+        let emotes = map(body);
+        cache_put(url, &emotes);
+        Ok(emotes)
+    })
+    .await
+    .cloned()
 }
 
-/// One shared `reqwest::Client` for all emote fetches (and the 7TV GraphQL client
-/// in `seventv_api`), reusing keep-alive / connection pooling across providers.
-/// Timeouts are set here — reqwest's default has none, so a stalled connection
-/// would hang a provider load forever.
+/// Returns the process-wide shared `reqwest::Client`.
 pub(crate) fn shared_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(20))
-                .build()
-                .expect("building emotes http client")
-        })
-        .clone()
+    bks_core::http::shared_client().clone()
 }
 
 /// A **crate-wide** lock for tests that mutate the process-global [`PREFERRED_SCALE`].
@@ -123,6 +173,8 @@ mod tests {
         let got = cache_get(url).expect("freshly cached value should be present");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name, "Kappa");
+        invalidate_url(url);
+        assert!(cache_get(url).is_none());
     }
 
     #[test]

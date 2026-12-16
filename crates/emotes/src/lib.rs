@@ -1,4 +1,5 @@
 mod bttv;
+mod event_api;
 mod ffz;
 mod http;
 mod paints;
@@ -7,13 +8,15 @@ mod seventv;
 mod seventv_api;
 
 pub use bttv::BttvProvider;
+pub use event_api::{register_emote_set, EmoteSetDelta, SeventvRegistration};
 pub use ffz::FfzProvider;
+pub use http::invalidate_url;
 pub use paints::{
     enabled as paints_enabled, resolve as resolve_cosmetics, set_enabled as set_paints_enabled,
     Cosmetics, COSMETICS_TTL,
 };
 pub use registry::{EmoteMap, EmoteRegistry};
-pub use seventv::SeventvProvider;
+pub use seventv::{SeventvChannelMeta, SeventvProvider};
 pub use seventv_api::fetch_emote;
 
 use async_trait::async_trait;

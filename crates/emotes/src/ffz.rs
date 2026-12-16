@@ -151,7 +151,10 @@ impl EmoteProvider for FfzProvider {
     }
 
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
-        let url = format!("{CHANNEL_URL}{channel_id}");
+        let url = format!(
+            "{CHANNEL_URL}{}",
+            bks_core::encode_url_component(channel_id)
+        );
         // A channel with no FFZ room returns 404; treated as "no emotes".
         fetch_cached(&self.client, &url, true, |body: RoomResponse| {
             collect(body.sets.into_values())

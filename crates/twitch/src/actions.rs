@@ -93,7 +93,11 @@ impl TwitchActions {
         let (usable, channel_emotes) = tokio::join!(
             async {
                 match &broadcaster_id {
-                    Some(id) => self.helix.user_emotes(Some(id)).await,
+                    Some(id) => self
+                        .helix
+                        .channel_user_emotes(id)
+                        .await
+                        .map(|s| (*s).clone()),
                     None => self
                         .helix
                         .personal_user_emotes()

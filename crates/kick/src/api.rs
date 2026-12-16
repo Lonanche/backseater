@@ -11,8 +11,9 @@
 //! The OAuth token exchange (which needs the client *secret*) still goes through
 //! the broker; only the read endpoints moved in-process.
 
+use std::sync::LazyLock;
+
 use anyhow::Context;
-use once_cell::sync::Lazy;
 use serde::Deserialize;
 use wreq::Client;
 use wreq_util::Emulation;
@@ -24,7 +25,7 @@ const HISTORY_BASE: &str = "https://web.kick.com/api/v1/chat/";
 /// every Kick read. Building it sets up the BoringSSL fingerprint once; reusing it
 /// also pools connections. Browser-looking headers are added per-request
 /// ([`kick_get`]) since a bare request still 403s even with the right handshake.
-static CLIENT: Lazy<Client> = Lazy::new(|| {
+static CLIENT: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .emulation(Emulation::Chrome136)
         // No default timeout otherwise — a stalled connection would hang a

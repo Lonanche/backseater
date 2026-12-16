@@ -95,13 +95,7 @@ impl KickActions {
     /// access token transparently; pass them from the saved [`Credentials`].
     pub fn new(access_token: String, refresh_token: String, broker_url: String) -> Self {
         Self {
-            // Timeouts, since reqwest's default has none — a stalled connection
-            // would hang a send/moderation action forever.
-            client: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .expect("building kick http client"),
+            client: bks_core::http::shared_client().clone(),
             tokens: Mutex::new(Tokens {
                 access_token,
                 refresh_token,

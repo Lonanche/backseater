@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bks-core.workspace = true
+bks-core = { workspace = true, features = ["http"] }
 bks-platform.workspace = true
 bks-preview.workspace = true
 anyhow.workspace = true
@@ -25,7 +25,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # (needs NASM + libclang on Windows — see CLAUDE.md).
 wreq = { version = "5", features = ["json"] }
 wreq-util = "2"
-once_cell = "1"
 futures-util = "0.3"
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 

@@ -15,9 +15,10 @@ use bks_platform::{
 };
 use serde::Deserialize;
 
-use crate::api::{self, parse_kick_time, PinnedInfo, SubscriberBadge};
+use crate::api::{self, parse_kick_time, PinnedInfo, Realtime, SubscriberBadge};
 use crate::builder::{build_message, renewal_months, KickChatMessage};
 use crate::feed::Feed;
+use crate::feed_manager::FeedEvent;
 
 /// Anonymous Kick connector. Each `join` resolves the channel and runs its own
 /// realtime socket; events cross to the UI only through the returned stream.
@@ -487,6 +488,17 @@ fn parse_kick_event<T: serde::de::DeserializeOwned>(kind: &str, raw: &str) -> Op
     }
 }
 
+enum Transport {
+    Pusher {
+        feed: Feed,
+        pending: std::collections::VecDeque<crate::pusher::PusherFrame>,
+    },
+    Centrifugo {
+        _reg: crate::feed_manager::FeedRegistration,
+        rx: tokio::sync::mpsc::Receiver<FeedEvent>,
+    },
+}
+
 /// One connection attempt: resolve the channel, subscribe to its feed, pump
 /// events until the socket dies (`Err`, retried by the caller) or closes/the
 /// tab is gone (`Ok`). The first successful join (`first_attempt`) fetches the full
@@ -527,12 +539,23 @@ async fn run_client(
         aliases.push(format!("channel.{}", info.user_id));
         aliases.push(format!("channel_{}", info.user_id));
     }
-    let (mut feed, mut pending) = tokio::time::timeout(
-        std::time::Duration::from_secs(20),
-        Feed::open(info.channel_id, &chatroom, &aliases),
-    )
-    .await
-    .context("Kick chat connection/subscription timed out")??;
+    let client_id = uuid::Uuid::new_v4().to_string();
+    let mut transport = match api::fetch_realtime(info.channel_id, &client_id).await? {
+        Realtime::Pusher { url } => {
+            let (feed, pending) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                Feed::open_pusher(url, &chatroom, &aliases),
+            )
+            .await
+            .context("Kick chat connection/subscription timed out")??;
+            Transport::Pusher { feed, pending }
+        }
+        Realtime::Centrifugo { url } => {
+            let (ftx, frx) = tokio::sync::mpsc::channel(256);
+            let reg = crate::feed_manager::register(url, chatroom.clone(), aliases, ftx);
+            Transport::Centrifugo { _reg: reg, rx: frx }
+        }
+    };
 
     if *first_attempt {
         let _ = tx
@@ -643,18 +666,72 @@ async fn run_client(
         if tx.is_closed() {
             break;
         }
-        let envelope = match pending.pop_front() {
-            Some(frame) => frame,
-            None => match feed.next_frame_until(gift_chunks.deadline()).await? {
-                crate::feed::NextFrame::Frame(frame) => frame,
-                crate::feed::NextFrame::Closed => break,
-                crate::feed::NextFrame::Timeout => {
-                    for ev in gift_chunks.take_stale(tokio::time::Instant::now()) {
-                        send_gift(&tx, ev).await;
+        let envelope = match &mut transport {
+            Transport::Pusher { feed, pending } => match pending.pop_front() {
+                Some(frame) => frame,
+                None => match feed.next_frame_until(gift_chunks.deadline()).await? {
+                    crate::feed::NextFrame::Frame(frame) => frame,
+                    crate::feed::NextFrame::Closed => break,
+                    crate::feed::NextFrame::Timeout => {
+                        for ev in gift_chunks.take_stale(tokio::time::Instant::now()) {
+                            send_gift(&tx, ev).await;
+                        }
+                        continue;
                     }
-                    continue;
-                }
+                },
             },
+            Transport::Centrifugo { rx, .. } => {
+                let recv_fut = async {
+                    match gift_chunks.deadline() {
+                        Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
+                            Ok(msg) => Ok(msg),
+                            Err(_) => Err(()),
+                        },
+                        None => Ok(rx.recv().await),
+                    }
+                };
+                match recv_fut.await {
+                    Ok(Some(FeedEvent::Frame(frame))) => frame,
+                    Ok(Some(FeedEvent::Reconnected)) => {
+                        let (tx, channel) = (tx.clone(), channel.clone());
+                        let sub_badges = info.subscriber_badges.clone();
+                        let channel_id = info.channel_id;
+                        let after = *last_seen - chrono::Duration::seconds(30);
+                        tokio::spawn(async move {
+                            match crate::history::fetch_gap(
+                                &channel,
+                                channel_id,
+                                &sub_badges,
+                                after,
+                            )
+                            .await
+                            {
+                                Ok(events) => {
+                                    for event in events {
+                                        if tx.send(event).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!("kick gap history fetch failed: {err:#}");
+                                }
+                            }
+                        });
+                        continue;
+                    }
+                    Ok(Some(FeedEvent::PrimaryUnsubscribed)) => {
+                        anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+                    }
+                    Ok(None) => break,
+                    Err(()) => {
+                        for ev in gift_chunks.take_stale(tokio::time::Instant::now()) {
+                            send_gift(&tx, ev).await;
+                        }
+                        continue;
+                    }
+                }
+            }
         };
 
         // Kick sends the same event under two name forms depending on which

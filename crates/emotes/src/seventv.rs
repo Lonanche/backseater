@@ -4,6 +4,9 @@
 //! `/users/{platform}/{id}` (Twitch uses the numeric `room-id`; Kick uses the
 //! channel's numeric user id). Global emotes are shared across platforms.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
 use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
@@ -19,21 +22,21 @@ const YOUTUBE_USER_URL: &str = "https://7tv.io/v3/users/youtube/";
 /// One entry in an emote set's `emotes` array. `name` is the (possibly aliased)
 /// name shown in chat; `data` carries the image host shared across aliases.
 #[derive(Deserialize)]
-struct ActiveEmote {
-    id: String,
-    name: String,
-    data: Option<EmoteData>,
+pub(crate) struct ActiveEmote {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) data: Option<EmoteData>,
 }
 
 #[derive(Deserialize)]
-struct EmoteData {
+pub(crate) struct EmoteData {
     #[serde(default)]
-    animated: bool,
-    host: Host,
+    pub(crate) animated: bool,
+    pub(crate) host: Host,
     /// The emote's creator, shown in the tooltip as "By: <name>". Absent for some
     /// emotes (deleted/anonymous owners), in which case the line is omitted.
     #[serde(default)]
-    owner: Option<Owner>,
+    pub(crate) owner: Option<Owner>,
 }
 
 #[derive(Deserialize)]
@@ -74,12 +77,35 @@ pub(crate) struct File {
 #[derive(Deserialize)]
 struct EmoteSet {
     #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
     emotes: Vec<ActiveEmote>,
+}
+
+#[derive(Deserialize)]
+struct UserObject {
+    #[serde(default)]
+    id: String,
 }
 
 #[derive(Deserialize)]
 struct UserResponse {
     emote_set: Option<EmoteSet>,
+    #[serde(default)]
+    user: Option<UserObject>,
+}
+
+/// Live-update metadata discovered while loading a channel's 7TV emote set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeventvChannelMeta {
+    pub emote_set_id: String,
+    pub user_id: Option<String>,
+    pub cache_url: String,
+}
+
+fn meta_cache() -> &'static Mutex<HashMap<String, Option<SeventvChannelMeta>>> {
+    static META: OnceLock<Mutex<HashMap<String, Option<SeventvChannelMeta>>>> = OnceLock::new();
+    META.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 pub struct SeventvProvider {
@@ -112,6 +138,38 @@ impl SeventvProvider {
             client: shared_client(),
             user_url: YOUTUBE_USER_URL,
         }
+    }
+
+    /// Returns the URL used to look up `channel_id` on 7TV.
+    pub fn channel_url(&self, channel_id: &str) -> String {
+        format!(
+            "{}{}",
+            self.user_url,
+            bks_core::encode_url_component(channel_id)
+        )
+    }
+
+    /// Fetches the channel's 7TV emotes along with the active emote set's EventAPI
+    /// subscription metadata (when the channel has an active 7TV emote set).
+    pub async fn load_channel_meta(
+        &self,
+        channel_id: &str,
+    ) -> anyhow::Result<(Vec<Emote>, Option<SeventvChannelMeta>)> {
+        let emotes = self.load_channel(channel_id).await?;
+        let meta = self.cached_channel_meta(channel_id);
+        Ok((emotes, meta))
+    }
+
+    /// Returns cached EventAPI metadata captured during a prior `load_channel`
+    /// for `channel_id`, if the channel has an active 7TV emote set.
+    pub fn cached_channel_meta(&self, channel_id: &str) -> Option<SeventvChannelMeta> {
+        let url = self.channel_url(channel_id);
+        meta_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&url)
+            .cloned()
+            .flatten()
     }
 }
 
@@ -162,7 +220,7 @@ pub(crate) fn best_image_url(host: &Host, _animated: bool) -> Option<String> {
     largest_url(host, "WEBP").or_else(|| largest_url(host, "GIF"))
 }
 
-fn to_emote(active: ActiveEmote) -> Option<Emote> {
+pub(crate) fn to_emote(active: ActiveEmote) -> Option<Emote> {
     let data = active.data?;
     let url = best_image_url(&data.host, data.animated)?;
     let author = data.owner.and_then(Owner::name);
@@ -198,14 +256,36 @@ impl EmoteProvider for SeventvProvider {
     }
 
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
-        let url = format!("{}{channel_id}", self.user_url);
+        let url = self.channel_url(channel_id);
         // Cached per channel URL so a reconnect (e.g. a login flip re-joining
         // every tab) reuses the set instead of re-fetching it. A channel with no
         // 7TV account returns 404; treated as "no emotes".
         fetch_cached(&self.client, &url, true, |user: UserResponse| {
-            user.emote_set
-                .map(|s| collect(s.emotes))
-                .unwrap_or_default()
+            let user_id = user.user.map(|u| u.id).filter(|id| !id.is_empty());
+            match user.emote_set {
+                Some(set) => {
+                    let meta =
+                        set.id
+                            .filter(|id| !id.is_empty())
+                            .map(|emote_set_id| SeventvChannelMeta {
+                                emote_set_id,
+                                user_id,
+                                cache_url: url.clone(),
+                            });
+                    meta_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(url.clone(), meta);
+                    collect(set.emotes)
+                }
+                None => {
+                    meta_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(url.clone(), None);
+                    Vec::new()
+                }
+            }
         })
         .await
     }

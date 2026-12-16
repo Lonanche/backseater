@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bks-core = { workspace = true, features = ["http"] }
 anyhow.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "rt"] }
 serde.workspace = true

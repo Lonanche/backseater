@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-bks-core.workspace = true
+bks-core = { workspace = true, features = ["http"] }
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
@@ -15,3 +15,4 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

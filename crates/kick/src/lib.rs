@@ -7,6 +7,7 @@ mod builder;
 mod centrifugo;
 mod connector;
 mod feed;
+mod feed_manager;
 mod history;
 mod preview;
 mod pusher;

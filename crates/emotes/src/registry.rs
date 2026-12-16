@@ -58,6 +58,58 @@ impl EmoteRegistry {
             .or_insert_with(|| Arc::new(emote));
     }
 
+    /// Inserts or replaces a channel emote (used by live EventAPI updates).
+    pub fn upsert_channel_emote(&mut self, channel: &str, emote: Emote) {
+        self.per_channel
+            .entry(channel.to_string())
+            .or_default()
+            .insert(emote.name.clone(), Arc::new(emote));
+    }
+
+    /// Removes a channel emote matching `provider` and `id`, returning true if removed.
+    pub fn remove_channel_emote_by_id(&mut self, channel: &str, provider: &str, id: &str) -> bool {
+        let Some(map) = self.per_channel.get_mut(channel) else {
+            return false;
+        };
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, e)| e.id == id && e.tooltip.provider == provider)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let removed = !keys.is_empty();
+        for key in keys {
+            map.remove(&key);
+        }
+        removed
+    }
+
+    /// Renames a channel emote matching `provider` and `id`, returning true if renamed.
+    pub fn rename_channel_emote_by_id(
+        &mut self,
+        channel: &str,
+        provider: &str,
+        id: &str,
+        new_name: &str,
+    ) -> bool {
+        let Some(map) = self.per_channel.get_mut(channel) else {
+            return false;
+        };
+        let Some(old_key) = map
+            .iter()
+            .find(|(_, e)| e.id == id && e.tooltip.provider == provider)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(old_arc) = map.remove(&old_key) {
+            let mut updated = (*old_arc).clone();
+            updated.name = new_name.to_string();
+            map.insert(new_name.to_string(), Arc::new(updated));
+            return true;
+        }
+        false
+    }
+
     /// The shared global set, e.g. to seed another registry via
     /// [`with_globals`](Self::with_globals).
     pub fn globals(&self) -> Arc<EmoteMap> {
@@ -300,5 +352,35 @@ mod tests {
             }],
         );
         assert_eq!(kinds(&els), vec!["T:just plain words"]);
+    }
+
+    #[test]
+    fn live_mutations_upsert_rename_and_remove_without_clobbering_other_providers() {
+        let mut bttv = emote("KEKW");
+        bttv.id = "123".into();
+        bttv.tooltip.provider = "BTTV".into();
+        let mut seventv = emote("catJam");
+        seventv.id = "123".into();
+        seventv.tooltip.provider = "7TV".into();
+
+        let mut reg = EmoteRegistry::new();
+        reg.insert_channel("chan", bttv);
+        reg.upsert_channel_emote("chan", seventv);
+
+        assert!(reg.rename_channel_emote_by_id("chan", "7TV", "123", "catJAM"));
+        assert!(reg.resolve("chan", "catJam").is_none());
+        assert_eq!(
+            reg.resolve("chan", "catJAM").unwrap().tooltip.provider,
+            "7TV"
+        );
+        // BTTV emote sharing the same raw id must stay untouched.
+        assert_eq!(
+            reg.resolve("chan", "KEKW").unwrap().tooltip.provider,
+            "BTTV"
+        );
+
+        assert!(reg.remove_channel_emote_by_id("chan", "7TV", "123"));
+        assert!(reg.resolve("chan", "catJAM").is_none());
+        assert!(reg.resolve("chan", "KEKW").is_some());
     }
 }

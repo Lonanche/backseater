@@ -30,7 +30,7 @@ pub async fn fetch_emote(id: &str) -> anyhow::Result<Emote> {
     }
 
     let resp = shared_client()
-        .get(format!("{EMOTE_URL}{id}"))
+        .get(format!("{EMOTE_URL}{}", bks_core::encode_url_component(id)))
         .send()
         .await
         .context("fetching 7TV emote")?

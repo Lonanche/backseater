@@ -104,7 +104,10 @@ impl EmoteProvider for BttvProvider {
     }
 
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
-        let url = format!("{CHANNEL_URL}{channel_id}");
+        let url = format!(
+            "{CHANNEL_URL}{}",
+            bks_core::encode_url_component(channel_id)
+        );
         // A channel with no BTTV emotes returns 404; treated as "no emotes".
         fetch_cached(&self.client, &url, true, |body: ChannelResponse| {
             let mut emotes = collect(body.channel_emotes);

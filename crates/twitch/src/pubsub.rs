@@ -18,33 +18,66 @@
 //! where `pubsub` is itself a JSON *string* (parsed a second time, like Kick's
 //! Pusher frames).
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use crate::builder::emote_url;
 use anyhow::Context;
 use bks_core::{plural, Author, Color, Message, MessageElement, Platform};
 use bks_platform::{ChatEvent, ChatSink, EventKind};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Hermes endpoint + the public web client id (not a secret; the same id our
 /// badge lookup uses). Works anonymously.
 const HERMES_URL: &str = "wss://hermes.twitch.tv/v1?clientId=kimne78kx3ncx6brgo4mv6wki5h1ko";
+/// Three topics per channel (`points`, `pins`, `vc`), capped at 30 channels (90
+/// topics, comfortably below Hermes' ~100-topic per-socket limit).
+const MAX_CHANNELS_PER_SOCKET: usize = 30;
 
-/// The Hermes envelope. We only care about `notification` frames; `keepalive`
-/// and `subscribeResponse` are housekeeping.
+const TOPICS: [(&str, &str); 3] = [
+    ("points", "community-points-channel-v1"),
+    ("pins", "pinned-chat-updates-v1"),
+    ("vc", "video-playback-by-id"),
+];
+
+/// The Hermes envelope.
 #[derive(Deserialize)]
 struct HermesFrame {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     notification: Option<Notification>,
+    #[serde(rename = "subscribeResponse", default)]
+    subscribe_response: Option<SubscribeResponse>,
+}
+
+#[derive(Deserialize)]
+struct SubscribeResponse {
+    #[serde(default)]
+    result: String,
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]
 struct Notification {
+    #[serde(default)]
+    subscription: Option<SubscriptionRef>,
     /// The inner PubSub payload — a JSON *string* we parse again.
     #[serde(default)]
     pubsub: String,
+}
+
+#[derive(Deserialize)]
+struct SubscriptionRef {
+    #[serde(default)]
+    id: String,
 }
 
 /// The decoded PubSub payload — shared envelope for all three topics; `data`'s
@@ -170,12 +203,268 @@ struct PinEmote {
     id: String,
 }
 
-/// Connects to Hermes and forwards channel-point redemptions for `channel_id` as
-/// [`ChatEvent::Event`] rows. Runs until the socket closes or `tx` is dropped.
-/// Errors are returned to the caller (which posts them as a system notice).
-pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
+enum Command {
+    Register {
+        channel_id: String,
+        id: u64,
+        sink: ChatSink,
+    },
+    Unregister {
+        channel_id: String,
+        id: u64,
+    },
+}
+
+static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Shard {
+    tx: mpsc::UnboundedSender<Command>,
+    channels: HashMap<String, usize>,
+}
+
+struct ManagerInner {
+    shards: Mutex<Vec<Shard>>,
+}
+
+/// Keeps `channel_id` subscribed on the shared Hermes WebSocket until dropped.
+pub struct PubsubRegistration {
+    channel_id: String,
+    id: u64,
+    shard_idx: usize,
+    manager: Arc<ManagerInner>,
+}
+
+impl Drop for PubsubRegistration {
+    fn drop(&mut self) {
+        let mut shards = self
+            .manager
+            .shards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(shard) = shards.get_mut(self.shard_idx) {
+            if let Some(count) = shard.channels.get_mut(&self.channel_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    shard.channels.remove(&self.channel_id);
+                }
+            }
+            let _ = shard.tx.send(Command::Unregister {
+                channel_id: std::mem::take(&mut self.channel_id),
+                id: self.id,
+            });
+        }
+    }
+}
+
+fn manager() -> &'static Arc<ManagerInner> {
+    static M: OnceLock<Arc<ManagerInner>> = OnceLock::new();
+    M.get_or_init(|| {
+        Arc::new(ManagerInner {
+            shards: Mutex::new(Vec::new()),
+        })
+    })
+}
+
+/// Registers `channel_id` on a shared anonymous Twitch Hermes WebSocket.
+/// Multiple tabs (including tabs watching the same channel) share one socket up
+/// to [`MAX_CHANNELS_PER_SOCKET`]. Must run on a tokio runtime.
+pub fn register(channel_id: String, sink: ChatSink) -> PubsubRegistration {
+    let mgr = manager();
+    let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
+    let shard_idx = {
+        let mut shards = mgr.shards.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = shards
+            .iter()
+            .position(|s| s.channels.contains_key(&channel_id))
+            .or_else(|| {
+                shards
+                    .iter()
+                    .position(|s| s.channels.len() < MAX_CHANNELS_PER_SOCKET)
+            })
+            .unwrap_or_else(|| {
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::spawn(async move { socket_task(rx).await });
+                shards.push(Shard {
+                    tx,
+                    channels: HashMap::new(),
+                });
+                shards.len() - 1
+            });
+        let shard = &mut shards[idx];
+        *shard.channels.entry(channel_id.clone()).or_insert(0) += 1;
+        let _ = shard.tx.send(Command::Register {
+            channel_id: channel_id.clone(),
+            id,
+            sink,
+        });
+        idx
+    };
+
+    PubsubRegistration {
+        channel_id,
+        id,
+        shard_idx,
+        manager: mgr.clone(),
+    }
+}
+
+fn channel_id_from_sub_id(sub_id: &str) -> Option<&str> {
+    for (tag, _) in TOPICS {
+        if let Some(rest) = sub_id
+            .strip_prefix("ps-")
+            .and_then(|s| s.strip_prefix(tag))
+            .and_then(|s| s.strip_prefix('-'))
+        {
+            if !rest.is_empty() {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn subscribe_payload(tag: &str, prefix: &str, channel_id: &str) -> String {
+    serde_json::json!({
+        "type": "subscribe",
+        "id": format!("sub-{tag}-{channel_id}"),
+        "subscribe": {
+            "id": format!("ps-{tag}-{channel_id}"),
+            "type": "pubsub",
+            "pubsub": {
+                "topic": format!("{prefix}.{channel_id}")
+            }
+        }
+    })
+    .to_string()
+}
+
+fn unsubscribe_payload(tag: &str, channel_id: &str) -> String {
+    serde_json::json!({
+        "type": "unsubscribe",
+        "id": format!("unsub-{tag}-{channel_id}"),
+        "unsubscribe": {
+            "id": format!("ps-{tag}-{channel_id}")
+        }
+    })
+    .to_string()
+}
+
+async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
+    let mut channels: HashMap<String, HashMap<u64, ChatSink>> = HashMap::new();
+    let mut attempt: u32 = 0;
+
+    loop {
+        if channels.is_empty() && wait_for_channel(&mut channels, &mut commands).await {
+            break;
+        }
+        let started = Instant::now();
+        match run_session(&mut channels, &mut commands).await {
+            Ok(()) => break,
+            Err(err) => {
+                tracing::debug!("twitch hermes disconnected: {err:#}");
+                if started.elapsed() > Duration::from_secs(60) {
+                    attempt = 0;
+                } else {
+                    attempt = attempt.saturating_add(1);
+                }
+                let delay = bks_core::reconnect_delay(attempt);
+                if sleep_or_shutdown(delay, &mut channels, &mut commands).await {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn wait_for_channel(
+    channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    loop {
+        match commands.recv().await {
+            Some(cmd) => {
+                apply_offline_command(cmd, channels);
+                if !channels.is_empty() {
+                    return false;
+                }
+            }
+            None => return true,
+        }
+    }
+}
+
+async fn sleep_or_shutdown(
+    delay: Duration,
+    channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    let timer = tokio::time::sleep(delay);
+    tokio::pin!(timer);
+    loop {
+        tokio::select! {
+            _ = &mut timer => return false,
+            cmd = commands.recv() => match cmd {
+                Some(cmd) => apply_offline_command(cmd, channels),
+                None => return true,
+            }
+        }
+    }
+}
+
+fn apply_offline_command(cmd: Command, channels: &mut HashMap<String, HashMap<u64, ChatSink>>) {
+    match cmd {
+        Command::Register {
+            channel_id,
+            id,
+            sink,
+        } => {
+            channels.entry(channel_id).or_default().insert(id, sink);
+        }
+        Command::Unregister { channel_id, id } => {
+            if let Some(sinks) = channels.get_mut(&channel_id) {
+                sinks.remove(&id);
+                if sinks.is_empty() {
+                    channels.remove(&channel_id);
+                }
+            }
+        }
+    }
+}
+
+async fn send_channel_subscribe<S>(write: &mut S, channel_id: &str) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    for (tag, prefix) in TOPICS {
+        let msg = subscribe_payload(tag, prefix, channel_id);
+        write
+            .send(WsMessage::Text(msg.into()))
+            .await
+            .with_context(|| format!("subscribing to {prefix}.{channel_id}"))?;
+    }
+    Ok(())
+}
+
+async fn send_channel_unsubscribe<S>(write: &mut S, channel_id: &str) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    for (tag, _) in TOPICS {
+        let msg = unsubscribe_payload(tag, channel_id);
+        write
+            .send(WsMessage::Text(msg.into()))
+            .await
+            .context("unsubscribing Twitch Hermes topic")?;
+    }
+    Ok(())
+}
+
+async fn run_session(
+    channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> anyhow::Result<()> {
     let (ws, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
+        Duration::from_secs(15),
         tokio_tungstenite::connect_async(HERMES_URL),
     )
     .await
@@ -183,139 +472,180 @@ pub async fn run(channel_id: String, tx: ChatSink) -> anyhow::Result<()> {
     .context("connecting to Twitch Hermes")?;
     let (mut write, mut read) = ws.split();
 
-    // Subscribe to the channel's community-points + pinned-chat + video-playback
-    // topics (one socket, three subscriptions). Hermes wants a unique id per
-    // request; a suffix off the channel id is enough here.
-    for (tag, topic) in [
-        (
-            "points",
-            format!("community-points-channel-v1.{channel_id}"),
-        ),
-        ("pins", format!("pinned-chat-updates-v1.{channel_id}")),
-        ("vc", format!("video-playback-by-id.{channel_id}")),
-    ] {
-        let subscribe = format!(
-            r#"{{"type":"subscribe","id":"sub-{tag}-{channel_id}","subscribe":{{"id":"ps-{tag}-{channel_id}","type":"pubsub","pubsub":{{"topic":"{topic}"}}}}}}"#
-        );
-        write
-            .send(WsMessage::Text(subscribe.into()))
-            .await
-            .with_context(|| format!("subscribing to {topic}"))?;
+    for channel_id in channels.keys() {
+        send_channel_subscribe(&mut write, channel_id).await?;
     }
 
     // Hermes sends periodic keepalive frames; if silent for 90s (half-open TCP
     // after sleep/wake), probe with a WebSocket Ping and bail 30s later.
-    const IDLE_PING: std::time::Duration = std::time::Duration::from_secs(90);
-    const PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+    const IDLE_PING: Duration = Duration::from_secs(90);
+    const PONG_GRACE: Duration = Duration::from_secs(30);
     let mut ping_sent = false;
 
     loop {
-        // The UI dropped the receiver (tab closed / reconnected): close the
-        // socket instead of holding it open for the rest of the session.
-        if tx.is_closed() {
-            break;
+        if channels.is_empty() {
+            return Err(anyhow::anyhow!("no active Hermes channels"));
         }
         let wait = if ping_sent { PONG_GRACE } else { IDLE_PING };
-        let frame = match tokio::time::timeout(wait, read.next()).await {
-            Ok(Some(frame)) => {
-                ping_sent = false;
-                frame
-            }
-            Ok(None) => break,
-            Err(_) if !ping_sent => {
-                write
-                    .send(WsMessage::Ping(Default::default()))
-                    .await
-                    .context("sending Hermes keepalive ping")?;
-                ping_sent = true;
-                continue;
-            }
-            Err(_) => anyhow::bail!("Twitch Hermes connection timed out"),
-        };
-        let text = match frame.context("hermes websocket error")? {
-            WsMessage::Text(t) => t,
-            WsMessage::Ping(p) => {
-                let _ = write.send(WsMessage::Pong(p)).await;
-                continue;
-            }
-            WsMessage::Close(_) => break,
-            _ => continue,
-        };
-
-        let Ok(envelope) = serde_json::from_str::<HermesFrame>(&text) else {
-            continue;
-        };
-        if envelope.kind != "notification" {
-            continue; // keepalive / subscribeResponse — nothing to do.
-        }
-        let Some(notification) = envelope.notification else {
-            continue;
-        };
-        let Ok(payload) = serde_json::from_str::<PubSubPayload>(&notification.pubsub) else {
-            continue;
-        };
-        let event = match payload.kind.as_str() {
-            "reward-redeemed" => {
-                let Ok(data) = serde_json::from_value::<RedeemData>(payload.data) else {
-                    continue;
-                };
-                ChatEvent::Event {
-                    platform: Platform::Twitch,
-                    kind: EventKind::Reward,
-                    text: redeem_text(&data.redemption),
-                    timestamp: chrono::Utc::now(),
-                    // The viewer's message (for a text-requiring reward) arrives
-                    // separately over IRC (with badges/emotes); the UI pairs it
-                    // with this event and renders it under the header. So no
-                    // message is attached here.
-                    message: None,
-                    details: redeem_details(&data.redemption),
-                }
-            }
-            // A new pin, or an existing pin's duration updated — both carry the
-            // full message, and one mod pin is active at a time, so both just
-            // (re)set the banner.
-            "pin-message" | "update-message" => {
-                match serde_json::from_value::<PinData>(payload.data) {
-                    Ok(data) => match pin_event(data) {
-                        Some(event) => event,
-                        None => continue, // update without the message — keep the current banner
-                    },
-                    Err(err) => {
-                        tracing::debug!(
-                            "unparsed twitch pin payload ({err}): {}",
-                            notification.pubsub
-                        );
-                        continue;
+        tokio::select! {
+            cmd = commands.recv() => match cmd {
+                Some(Command::Register { channel_id, id, sink }) => {
+                    let is_new = !channels.contains_key(&channel_id);
+                    channels.entry(channel_id.clone()).or_default().insert(id, sink);
+                    if is_new {
+                        send_channel_subscribe(&mut write, &channel_id).await?;
                     }
                 }
-            }
-            "unpin-message" => ChatEvent::UnpinMessage {
-                platform: Platform::Twitch,
+                Some(Command::Unregister { channel_id, id }) => {
+                    if let Some(sinks) = channels.get_mut(&channel_id) {
+                        sinks.remove(&id);
+                        if sinks.is_empty() {
+                            channels.remove(&channel_id);
+                            send_channel_unsubscribe(&mut write, &channel_id).await?;
+                        }
+                    }
+                }
+                None => return Ok(()),
             },
-            // The site's live viewer number, pushed every ~30s while
-            // broadcasting. `stream-down` is deliberately NOT mapped to a
-            // count-clear: the topic also fires it on ad transitions / brief
-            // encoder drops mid-stream, which blanked a valid number; a real
-            // offline is cleared by the IVR poll's `Live { live: false }`.
-            "viewcount" => {
-                let Some(count) = payload.viewers else {
+            frame_res = tokio::time::timeout(wait, read.next()) => {
+                let frame = match frame_res {
+                    Ok(Some(frame)) => {
+                        ping_sent = false;
+                        frame
+                    }
+                    Ok(None) => anyhow::bail!("Twitch Hermes websocket closed"),
+                    Err(_) if !ping_sent => {
+                        write
+                            .send(WsMessage::Ping(Default::default()))
+                            .await
+                            .context("sending Hermes keepalive ping")?;
+                        ping_sent = true;
+                        continue;
+                    }
+                    Err(_) => anyhow::bail!("Twitch Hermes connection timed out"),
+                };
+                let text = match frame.context("hermes websocket error")? {
+                    WsMessage::Text(t) => t,
+                    WsMessage::Ping(p) => {
+                        let _ = write.send(WsMessage::Pong(p)).await;
+                        continue;
+                    }
+                    WsMessage::Close(_) => anyhow::bail!("Twitch Hermes sent close"),
+                    _ => continue,
+                };
+                let Ok(envelope) = serde_json::from_str::<HermesFrame>(&text) else {
                     continue;
                 };
-                tracing::debug!("twitch viewer count for channel {channel_id}: {count}");
-                ChatEvent::Viewers {
-                    platform: Platform::Twitch,
-                    count: Some(count),
+                if handle_hermes_frame(envelope, &mut write, channels).await? {
+                    anyhow::bail!("Twitch Hermes requested reconnect");
                 }
             }
-            _ => continue,
-        };
-        if tx.send(event).await.is_err() {
-            break; // UI dropped the receiver.
         }
     }
+}
 
-    Ok(())
+/// Processes one parsed Hermes frame, returning `Ok(true)` if Hermes asked the
+/// socket to reconnect.
+async fn handle_hermes_frame<S>(
+    envelope: HermesFrame,
+    write: &mut S,
+    channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
+) -> anyhow::Result<bool>
+where
+    S: futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    match envelope.kind.as_str() {
+        "reconnect" => return Ok(true),
+        "subscribeResponse" => {
+            if let Some(resp) = envelope.subscribe_response {
+                if let Some(err) = resp.error {
+                    tracing::warn!("twitch hermes subscribe failed ({}): {err}", resp.result);
+                }
+            }
+            return Ok(false);
+        }
+        "notification" => {}
+        _ => return Ok(false),
+    }
+
+    let Some(notification) = envelope.notification else {
+        return Ok(false);
+    };
+    let Some(channel_id) = notification
+        .subscription
+        .as_ref()
+        .and_then(|s| channel_id_from_sub_id(&s.id))
+        .map(str::to_owned)
+    else {
+        return Ok(false);
+    };
+    let Some(event) = parse_pubsub_event(&channel_id, &notification.pubsub) else {
+        return Ok(false);
+    };
+    if let Some(sinks) = channels.get_mut(&channel_id) {
+        let mut dead = Vec::new();
+        for (&id, sink) in sinks.iter() {
+            if sink.send(event.clone()).await.is_err() {
+                dead.push(id);
+            }
+        }
+        for id in dead {
+            sinks.remove(&id);
+        }
+        if sinks.is_empty() {
+            channels.remove(&channel_id);
+            send_channel_unsubscribe(write, &channel_id).await?;
+        }
+    }
+    Ok(false)
+}
+
+fn parse_pubsub_event(channel_id: &str, raw_pubsub: &str) -> Option<ChatEvent> {
+    let payload: PubSubPayload = serde_json::from_str(raw_pubsub).ok()?;
+    match payload.kind.as_str() {
+        "reward-redeemed" => {
+            let data: RedeemData = serde_json::from_value(payload.data).ok()?;
+            Some(ChatEvent::Event {
+                platform: Platform::Twitch,
+                kind: EventKind::Reward,
+                text: redeem_text(&data.redemption),
+                timestamp: chrono::Utc::now(),
+                // The viewer's message (for a text-requiring reward) arrives
+                // separately over IRC (with badges/emotes); the UI pairs it
+                // with this event and renders it under the header. So no
+                // message is attached here.
+                message: None,
+                details: redeem_details(&data.redemption),
+            })
+        }
+        // A new pin, or an existing pin's duration updated — both carry the
+        // full message, and one mod pin is active at a time, so both just
+        // (re)set the banner.
+        "pin-message" | "update-message" => match serde_json::from_value::<PinData>(payload.data) {
+            Ok(data) => pin_event(data),
+            Err(err) => {
+                tracing::debug!("unparsed twitch pin payload ({err}): {raw_pubsub}");
+                None
+            }
+        },
+        "unpin-message" => Some(ChatEvent::UnpinMessage {
+            platform: Platform::Twitch,
+        }),
+        // The site's live viewer number, pushed every ~30s while
+        // broadcasting. `stream-down` is deliberately NOT mapped to a
+        // count-clear: the topic also fires it on ad transitions / brief
+        // encoder drops mid-stream, which blanked a valid number; a real
+        // offline is cleared by the IVR poll's `Live { live: false }`.
+        "viewcount" => {
+            let count = payload.viewers?;
+            tracing::debug!("twitch viewer count for channel {channel_id}: {count}");
+            Some(ChatEvent::Viewers {
+                platform: Platform::Twitch,
+                count: Some(count),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// A pin payload's unix timestamp as UTC; `None` for 0/absent. Values that look
@@ -605,5 +935,76 @@ mod tests {
             pin_time(1700000000000),
             chrono::DateTime::from_timestamp(1700000000, 0)
         );
+    }
+
+    #[test]
+    fn subscription_id_routing_and_subscribe_unsubscribe_shapes() {
+        assert_eq!(channel_id_from_sub_id("ps-points-12345"), Some("12345"));
+        assert_eq!(channel_id_from_sub_id("ps-pins-99"), Some("99"));
+        assert_eq!(channel_id_from_sub_id("ps-vc-42"), Some("42"));
+        assert_eq!(channel_id_from_sub_id("ps-points-"), None);
+        assert_eq!(channel_id_from_sub_id("other-123"), None);
+
+        let sub: Value =
+            serde_json::from_str(&subscribe_payload("vc", "video-playback-by-id", "42")).unwrap();
+        assert_eq!(sub["type"], "subscribe");
+        assert_eq!(sub["subscribe"]["id"], "ps-vc-42");
+        assert_eq!(
+            sub["subscribe"]["pubsub"]["topic"],
+            "video-playback-by-id.42"
+        );
+
+        let unsub: Value = serde_json::from_str(&unsubscribe_payload("vc", "42")).unwrap();
+        assert_eq!(unsub["type"], "unsubscribe");
+        assert_eq!(unsub["unsubscribe"]["id"], "ps-vc-42");
+    }
+
+    #[tokio::test]
+    async fn handle_hermes_frame_routes_by_subscription_id_and_flags_reconnect() {
+        let (tx1, mut rx1) = tokio::sync::mpsc::channel(4);
+        let (tx2, mut rx2) = tokio::sync::mpsc::channel(4);
+        let mut channels: HashMap<String, HashMap<u64, ChatSink>> = HashMap::new();
+        channels
+            .entry("100".to_string())
+            .or_default()
+            .insert(1, tx1);
+        channels
+            .entry("200".to_string())
+            .or_default()
+            .insert(2, tx2);
+
+        let (client, _server) = tokio::io::duplex(1024);
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            client,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+
+        let notif: HermesFrame = serde_json::from_value(serde_json::json!({
+            "type": "notification",
+            "notification": {
+                "subscription": { "id": "ps-vc-200" },
+                "pubsub": r#"{"type":"viewcount","viewers":77}"#
+            }
+        }))
+        .unwrap();
+        assert!(!handle_hermes_frame(notif, &mut ws, &mut channels)
+            .await
+            .unwrap());
+        assert!(rx1.try_recv().is_err());
+        assert!(matches!(
+            rx2.recv().await,
+            Some(ChatEvent::Viewers {
+                count: Some(77),
+                ..
+            })
+        ));
+
+        let reconnect: HermesFrame =
+            serde_json::from_value(serde_json::json!({ "type": "reconnect" })).unwrap();
+        assert!(handle_hermes_frame(reconnect, &mut ws, &mut channels)
+            .await
+            .unwrap());
     }
 }

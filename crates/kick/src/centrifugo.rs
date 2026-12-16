@@ -34,16 +34,34 @@ pub(crate) struct Session<S> {
     refreshed_ttl: Option<Duration>,
     /// Primary chatroom channel; an `unsub` push on a best-effort alias is
     /// logged and ignored, while an `unsub` on the primary channel ends the session.
+    #[cfg(test)]
     primary: Option<String>,
     /// How long the socket may stay without any frame before it counts as dead.
     silence: Duration,
 }
 
 /// Outcome of polling the session with an optional caller deadline.
+#[cfg(test)]
 pub(crate) enum NextEvent {
     Frame(PusherFrame),
     Closed,
     Timeout,
+}
+
+/// Outcome of polling a multiplexed session.
+pub(crate) enum MultiEvent {
+    Frame(PusherFrame),
+    Unsubscribed(String),
+    SubscribeFailed { channel: String, error: String },
+    Closed,
+    Timeout,
+}
+
+enum MultiInternal {
+    Frame(PusherFrame),
+    Unsubscribed(String),
+    SubscribeFailed { channel: String, error: String },
+    None,
 }
 
 /// Kick pings every 25 s; this long with no frame at all means the
@@ -86,6 +104,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             subscribing: HashMap::new(),
             refreshing: None,
             refreshed_ttl: None,
+            #[cfg(test)]
             primary: None,
             silence: fixed_silence.unwrap_or(SILENCE),
         };
@@ -133,6 +152,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// `primary` is confirmed. A refused alias is only logged: Kick refuses
     /// feeds it doesn't have, and chat still works without them. Events that
     /// arrive before the confirmation are returned so none are lost.
+    #[cfg(test)]
     pub(crate) async fn subscribe(
         &mut self,
         primary: &str,
@@ -171,6 +191,125 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
+    /// Subscribes to a batch of channels without blocking on confirmation,
+    /// registering every command id in `self.subscribing` so errors can be
+    /// matched back to the exact channel in [`next_multi_event_until`].
+    pub(crate) async fn subscribe_many(&mut self, channels: &[&str]) -> anyhow::Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        let mut commands = Vec::with_capacity(channels.len());
+        for &channel in channels {
+            let id = self.take_id();
+            self.subscribing.insert(id, channel.to_owned());
+            commands.push(
+                serde_json::json!({ "id": id, "subscribe": { "channel": channel } }).to_string(),
+            );
+        }
+        self.send(commands.join("\n")).await
+    }
+
+    /// Unsubscribes from `channel` so multiplexed slots are freed cleanly.
+    pub(crate) async fn unsubscribe(&mut self, channel: &str) -> anyhow::Result<()> {
+        let id = self.take_id();
+        self.send(Self::unsubscribe_command(id, channel)).await
+    }
+
+    pub(crate) fn unsubscribe_command(id: u64, channel: &str) -> String {
+        serde_json::json!({ "id": id, "unsubscribe": { "channel": channel } }).to_string()
+    }
+
+    /// Like `next_frame_until`, but surfaces per-channel subscribe errors and
+    /// `unsub` pushes instead of killing a shared multiplexed socket.
+    pub(crate) async fn next_multi_event_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<MultiEvent> {
+        loop {
+            match self.next_reply_until(deadline).await? {
+                Reply::Value(message) => match self.handle_multi(message)? {
+                    MultiInternal::Frame(frame) => return Ok(MultiEvent::Frame(frame)),
+                    MultiInternal::Unsubscribed(ch) => return Ok(MultiEvent::Unsubscribed(ch)),
+                    MultiInternal::SubscribeFailed { channel, error } => {
+                        return Ok(MultiEvent::SubscribeFailed { channel, error });
+                    }
+                    MultiInternal::None => {}
+                },
+                Reply::Closed => return Ok(MultiEvent::Closed),
+                Reply::Timeout => return Ok(MultiEvent::Timeout),
+            }
+        }
+    }
+
+    fn handle_multi(&mut self, message: Value) -> anyhow::Result<MultiInternal> {
+        if let Some(id) = reply_id(&message) {
+            let channel = self.subscribing.remove(&id);
+            let was_refresh = self.refreshing == Some(id);
+            if was_refresh {
+                self.refreshing = None;
+            }
+            if let Some(error) = message.get("error") {
+                match channel {
+                    Some(channel) => {
+                        return Ok(MultiInternal::SubscribeFailed {
+                            channel,
+                            error: error.to_string(),
+                        });
+                    }
+                    None if !was_refresh => {
+                        // Reply to an unsubscribe or other best-effort command.
+                        tracing::debug!("kick realtime command {id} error: {error}");
+                    }
+                    None => anyhow::bail!("Kick realtime token refresh failed: {error}"),
+                }
+            } else if was_refresh {
+                if let Some(refresh) = message.get("refresh") {
+                    let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
+                    if let Some(ttl) = refresh
+                        .get("ttl")
+                        .and_then(Value::as_u64)
+                        .filter(|_| expires)
+                    {
+                        self.refreshed_ttl = Some(Duration::from_secs(ttl));
+                    }
+                }
+            }
+            return Ok(MultiInternal::None);
+        }
+        let Some(push) = message.get("push") else {
+            return Ok(MultiInternal::None);
+        };
+        if let Some(disconnect) = push.get("disconnect") {
+            anyhow::bail!("Kick realtime disconnected: {disconnect}");
+        }
+        let channel = push
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if push.get("unsub").is_some() {
+            if let Some(ch) = channel {
+                return Ok(MultiInternal::Unsubscribed(ch));
+            }
+            return Ok(MultiInternal::None);
+        }
+        let Some(data) = push.get("pub").and_then(|p| p.get("data")) else {
+            return Ok(MultiInternal::None);
+        };
+        let Some(event) = data.get("event").and_then(Value::as_str) else {
+            return Ok(MultiInternal::None);
+        };
+        let data = match data.get("data") {
+            Some(Value::String(data)) => data.clone(),
+            Some(data) => data.to_string(),
+            None => String::new(),
+        };
+        Ok(MultiInternal::Frame(PusherFrame {
+            event: event.to_owned(),
+            channel,
+            data,
+        }))
+    }
+
     /// Renews the connection token before it expires.
     pub(crate) async fn refresh(&mut self, token: &str) -> anyhow::Result<()> {
         let id = self
@@ -198,6 +337,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// Like `next_frame`, but yields `NextEvent::Timeout` if `deadline` elapses
     /// while waiting for incoming data — without ever cancelling an in-flight
     /// WebSocket ping/pong write.
+    #[cfg(test)]
     pub(crate) async fn next_frame_until(
         &mut self,
         deadline: Option<tokio::time::Instant>,
@@ -216,6 +356,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
 
     /// Interprets one reply or push; `Some` for an event.
+    #[cfg(test)]
     fn handle(&mut self, message: Value) -> anyhow::Result<Option<PusherFrame>> {
         if let Some(id) = reply_id(&message) {
             let channel = self.subscribing.remove(&id);
@@ -598,5 +739,15 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unsubscribed chatrooms.1.v2"));
+    }
+
+    #[test]
+    fn unsubscribe_command_matches_centrifugo_wire_shape() {
+        let parsed: Value = serde_json::from_str(
+            &Session::<tokio::io::DuplexStream>::unsubscribe_command(7, "chatrooms.42.v2"),
+        )
+        .unwrap();
+        assert_eq!(parsed["id"], 7);
+        assert_eq!(parsed["unsubscribe"]["channel"], "chatrooms.42.v2");
     }
 }
