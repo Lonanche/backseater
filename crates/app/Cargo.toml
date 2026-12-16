@@ -42,12 +42,12 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # update source, apply-and-restart. Packaging happens in CI via the `vpk` CLI.
 velopack = "1.2"
 
-# GPUI is unpublished: pin to the exact zed rev that gpui-component is built
-# against (see gpui-component Cargo.toml), or the two won't unify.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe", features = ["font-kit", "runtime_shaders"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "063e55bbc4fb13907a988111e3581595cbcaefde" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "063e55bbc4fb13907a988111e3581595cbcaefde" }
+# Official standalone GPUI + GPUI Component crates.io releases (gpui-component
+# 1.0 pins gpui =0.3.0, so the exact version keeps the two unified).
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+gpui-component = "1.0.0"
+gpui-kit-assets = "1.0.0"
 
 # Streamer-mode OBS detection: enumerate processes via the Toolhelp snapshot API.
 # 0.61 matches a `windows` already in the tree (via gpui), so no second copy.
@@ -63,4 +63,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 serde_json.workspace = true
-gpui = { git = "https://github.com/zed-industries/zed", rev = "1d217ee39d381ac101b7cf49d3d22451ac1093fe", features = ["test-support"] }
+gpui = { version = "=0.3.0", features = ["test-support"] }

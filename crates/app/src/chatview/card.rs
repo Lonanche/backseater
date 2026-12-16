@@ -37,39 +37,63 @@ enum Mod {
     Unban,
 }
 
-pub(super) fn open(host: Entity<ChatView>, card: usercard::UserCard, cx: &mut App) {
+pub(super) async fn open(
+    host: Entity<ChatView>,
+    card: usercard::UserCard,
+    cx: &mut gpui::AsyncApp,
+) {
     let title = format!("{}'s Usercard", card.display_name);
-    let existing = {
-        let host = host.read(cx);
-        host.usercard_window.zip(
-            host.usercard_view
-                .as_ref()
-                .and_then(gpui::WeakEntity::upgrade),
-        )
-    };
-    if let Some((handle, view)) = existing
-        && child_window::focus_existing(handle, Some(&title), cx)
-    {
-        let (channel, font_size) = {
-            let host = host.read(cx);
-            (host.channel.clone(), host.font_size)
-        };
-        let _ = handle.update(cx, |_, window, cx| {
-            view.update(cx, |view, cx| {
-                view.bind_channel(channel, font_size, cx);
-                view.set_card(card, window, cx);
-            });
-        });
-        return;
+    struct OpenParams {
+        parent: gpui::AnyWindowHandle,
+        channel: Entity<ChannelModel>,
+        image_cache: Entity<LruImageCache>,
+        font_size: f32,
+        card: usercard::UserCard,
     }
-    let (parent, channel, image_cache, font_size) = {
+    let mut card = Some(card);
+    let next = cx.update(|cx| {
+        let existing = {
+            let host = host.read(cx);
+            host.usercard_window.zip(
+                host.usercard_view
+                    .as_ref()
+                    .and_then(gpui::WeakEntity::upgrade),
+            )
+        };
+        if let Some((handle, view)) = existing
+            && child_window::focus_existing(handle, Some(&title), cx)
+        {
+            let (channel, font_size) = {
+                let host = host.read(cx);
+                (host.channel.clone(), host.font_size)
+            };
+            let card = card.take().expect("card unused");
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.bind_channel(channel, font_size, cx);
+                    view.set_card(card, window, cx);
+                });
+            });
+            return None;
+        }
         let host = host.read(cx);
-        (
-            host.parent_window,
-            host.channel.clone(),
-            host.image_cache.clone(),
-            host.font_size,
-        )
+        Some(OpenParams {
+            parent: host.parent_window,
+            channel: host.channel.clone(),
+            image_cache: host.image_cache.clone(),
+            font_size: host.font_size,
+            card: card.take().expect("card unused"),
+        })
+    });
+    let Some(OpenParams {
+        parent,
+        channel,
+        image_cache,
+        font_size,
+        card,
+    }) = next
+    else {
+        return;
     };
     let opened = child_window::open_owned(
         &title,
@@ -79,12 +103,17 @@ pub(super) fn open(host: Entity<ChatView>, card: usercard::UserCard, cx: &mut Ap
         Some("usercard"),
         move |window, cx| UserCardView::new(card, channel, image_cache, font_size, window, cx),
         cx,
-    );
+    )
+    .await;
     match opened {
-        Ok((handle, view)) => host.update(cx, |host, _| {
-            host.usercard_window = Some(handle);
-            host.usercard_view = Some(view.downgrade());
-        }),
+        Ok((handle, view)) => {
+            cx.update(|cx| {
+                host.update(cx, |host, _| {
+                    host.usercard_window = Some(handle);
+                    host.usercard_view = Some(view.downgrade());
+                });
+            });
+        }
         Err(error) => tracing::warn!("could not open usercard: {error:#}"),
     }
 }
@@ -1069,7 +1098,7 @@ mod tests {
         let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
         visual.run_until_parked();
         visual.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert!(view.read(cx).history.rows.is_empty());
         });
         assert!(visual.debug_bounds("usercard-actions").is_none());
@@ -1091,7 +1120,7 @@ mod tests {
             visual.run_until_parked();
             visual.update(|window, cx| {
                 // Draw only what the permission event invalidated.
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
                 assert!(view.read(cx).history.rows.is_empty());
             });
             assert_eq!(visual.debug_bounds("usercard-actions").is_some(), is_mod);

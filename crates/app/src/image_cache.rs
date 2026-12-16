@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use futures::FutureExt;
 use gpui::{
-    App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImageCacheItem, ImgResourceLoader,
-    RenderImage, Resource, Window, hash,
+    App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImgResourceLoader, RenderImage,
+    Resource, Window, hash,
 };
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -106,11 +106,30 @@ fn poster_decode_semaphore() -> &'static async_lock::Semaphore {
 /// while still on screen, but a transient failure recovers on its own shortly.
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
 
+/// Loading or loaded image stored inside a [`Slot`].
+enum CachedImage {
+    Loading(futures::future::Shared<gpui::Task<Result<Arc<RenderImage>, ImageCacheError>>>),
+    Loaded(Result<Arc<RenderImage>, ImageCacheError>),
+}
+
+impl CachedImage {
+    fn get(&mut self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        match self {
+            Self::Loading(task) => {
+                let result = task.clone().now_or_never()?;
+                *self = Self::Loaded(result.clone());
+                Some(result)
+            }
+            Self::Loaded(result) => Some(result.clone()),
+        }
+    }
+}
+
 /// One cache slot for a URL: either a (loading/loaded) gpui image, or a failure
 /// awaiting retry after a cooldown.
 enum Slot {
-    /// A gpui image cache item (loading, or loaded OK).
-    Image(ImageCacheItem),
+    /// A cached image load (in-flight or finished).
+    Image(CachedImage),
     /// The last load failed at this instant; retried once the cooldown elapses.
     Failed(Instant),
 }
@@ -990,7 +1009,7 @@ impl LruImageCache {
                         // A second view/window hit an in-flight load: register
                         // its view for notification on completion so cached
                         // views (LogView, EmoteCell, popouts) don't stay blank.
-                        if let ImageCacheItem::Loading(task) = item {
+                        if let CachedImage::Loading(task) = item {
                             let entity = window.current_view();
                             let waiter = (window.window_handle().window_id(), entity);
                             if !entry.waiters.contains(&waiter) {
@@ -1046,7 +1065,7 @@ impl LruImageCache {
         };
         let entity = window.current_view();
         let waiter = (window.window_handle().window_id(), entity);
-        let mut entry = Entry::new(Slot::Image(ImageCacheItem::Loading(task.clone())), now);
+        let mut entry = Entry::new(Slot::Image(CachedImage::Loading(task.clone())), now);
         entry.waiters.push(waiter);
         entry.mark_used(hash, now, window, cx);
         self.entries.insert(hash, entry);
@@ -1103,9 +1122,7 @@ mod tests {
             .map(|&width| image::Frame::new(image::RgbaImage::new(width, 1)))
             .collect::<Vec<_>>();
         Entry::new(
-            Slot::Image(ImageCacheItem::Loaded(Ok(Arc::new(RenderImage::new(
-                frames,
-            ))))),
+            Slot::Image(CachedImage::Loaded(Ok(Arc::new(RenderImage::new(frames))))),
             now,
         )
     }
@@ -1182,7 +1199,7 @@ mod tests {
                 cache.budget = 8;
                 cache.entries.insert(
                     1,
-                    Entry::new(Slot::Image(ImageCacheItem::Loading(task)), Instant::now()),
+                    Entry::new(Slot::Image(CachedImage::Loading(task)), Instant::now()),
                 );
             });
             cache
@@ -1261,10 +1278,10 @@ mod tests {
         let (_, visual) = cx.add_window_view(|_, _| CachedImageRoot(view.clone()));
         visual.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert!(cache.read(cx).entries[&key].is_visible());
             let renders = view.read(cx).renders;
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert_eq!(
                 view.read(cx).renders,
                 renders,
@@ -1284,7 +1301,7 @@ mod tests {
             });
         });
         visual.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
         visual.cx.update(|cx| {
             cache.update(cx, |cache, cx| {
@@ -1326,9 +1343,9 @@ mod tests {
             let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
             visual.run_until_parked();
             visual.update(|window, cx| {
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
                 let renders = view.read(cx).renders;
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
                 assert_eq!(view.read(cx).renders, renders);
             });
             views.push((view, visual));
@@ -1340,7 +1357,7 @@ mod tests {
                     cx.notify();
                 });
                 window.refresh();
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
             });
             visual.cx.update(|cx| {
                 cache.update(cx, |cache, cx| {
@@ -1369,7 +1386,7 @@ mod tests {
             cache.entries.insert(
                 key,
                 Entry::new(
-                    Slot::Image(ImageCacheItem::Loaded(Err(anyhow::anyhow!(
+                    Slot::Image(CachedImage::Loaded(Err(anyhow::anyhow!(
                         "temporary image failure"
                     )
                     .into()))),
@@ -1399,7 +1416,7 @@ mod tests {
             visual.run_until_parked();
             visual.update(|window, cx| {
                 window.refresh();
-                window.draw(cx).clear();
+                window.draw(cx).clear(cx);
                 assert!(matches!(cache.read(cx).entries[&key].slot, Slot::Failed(_)));
             });
             views.push((view, visual));
@@ -1407,7 +1424,7 @@ mod tests {
         views[0].1.update(|window, _| window.remove_window());
         let (view, visual) = &mut views[1];
         let renders = visual.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             cache.update(cx, |cache, _| {
                 // Make the next load succeed without a download or a notify.
                 cache.entries.get_mut(&key).unwrap().slot = ready_entry(&[1], Instant::now()).slot;
@@ -1417,7 +1434,7 @@ mod tests {
         visual.executor().advance_clock(FAILED_RETRY_COOLDOWN);
         visual.run_until_parked();
         visual.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert!(
                 view.read(cx).renders > renders,
                 "cooldown refreshes the cached view"
@@ -1439,21 +1456,21 @@ mod tests {
         let (_, visual) = cx.add_window_view(|_, _| CachedImageRoot(view.clone()));
         let renders = visual.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert!(matches!(cache.read(cx).entries[&key].slot, Slot::Failed(_)));
             view.update(cx, |view, cx| {
                 view.show_image = false;
                 cx.notify();
             });
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert!(!cache.read(cx).entries[&key].is_visible());
             view.read(cx).renders
         });
         visual.executor().advance_clock(FAILED_RETRY_COOLDOWN * 3);
         visual.run_until_parked();
         visual.update(|window, cx| {
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
             assert_eq!(
                 view.read(cx).renders,
                 renders,

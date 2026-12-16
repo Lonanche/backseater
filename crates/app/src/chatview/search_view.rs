@@ -127,17 +127,29 @@ impl ChatView {
     pub(crate) fn open_search(&mut self, cx: &mut Context<Self>) {
         let view = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| Self::show_search_window(view, cx));
+            Self::show_search_window(view, cx).await;
         })
         .detach();
     }
 
-    fn show_search_window(view: Entity<Self>, cx: &mut App) {
-        let title = format!("Search - {}", view.read(cx).config.display_name());
-        if let Some(handle) = view.read(cx).search_window
-            && child_window::focus_existing(handle, Some(&title), cx)
-        {
-            if let Some(search) = view.read(cx).search_view.as_ref().and_then(|v| v.upgrade()) {
+    async fn show_search_window(view: Entity<Self>, cx: &mut gpui::AsyncApp) {
+        let (title, existing, parent_window) = cx.update(|cx| {
+            let v = view.read(cx);
+            (
+                format!("Search - {}", v.config.display_name()),
+                v.search_window
+                    .zip(v.search_view.as_ref().and_then(|v| v.upgrade())),
+                v.parent_window,
+            )
+        });
+        let focused = cx.update(|cx| {
+            let Some(handle) = view.read(cx).search_window else {
+                return false;
+            };
+            if !child_window::focus_existing(handle, Some(&title), cx) {
+                return false;
+            }
+            if let Some((_, search)) = &existing {
                 let _ = handle.update(cx, |_, window, cx| {
                     search
                         .read(cx)
@@ -146,6 +158,9 @@ impl ChatView {
                         .update(cx, |input, cx| input.focus(window, cx));
                 });
             }
+            true
+        });
+        if focused {
             return;
         }
         let host = view.clone();
@@ -153,23 +168,27 @@ impl ChatView {
             &title,
             SEARCH_WINDOW_SIZE,
             SEARCH_MIN_SIZE,
-            view.read(cx).parent_window,
+            parent_window,
             None,
             move |window, cx| SearchView::new(&host, window, cx),
             cx,
-        ) else {
+        )
+        .await
+        else {
             return;
         };
-        view.update(cx, |this, cx| {
-            this.search_window = Some(handle);
-            this.search_view = Some(content.downgrade());
-            cx.observe_release(&content, move |this, _, _| {
-                if this.search_window == Some(handle) {
-                    this.search_window = None;
-                    this.search_view = None;
-                }
-            })
-            .detach();
+        cx.update(|cx| {
+            view.update(cx, |this, cx| {
+                this.search_window = Some(handle);
+                this.search_view = Some(content.downgrade());
+                cx.observe_release(&content, move |this, _, _| {
+                    if this.search_window == Some(handle) {
+                        this.search_window = None;
+                        this.search_view = None;
+                    }
+                })
+                .detach();
+            });
         });
     }
 

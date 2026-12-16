@@ -795,14 +795,15 @@ impl ChatView {
                 let model = this.channel.read(cx);
                 let mut start = None;
                 let count = this.list_state.item_count().min(model.rows.len());
-                for ix in 0..=count {
-                    let changed =
-                        ix < count && changes.iter().any(|change| change.matches(&model.rows[ix]));
-                    if changed {
+                for (ix, row) in model.rows.iter().take(count).enumerate() {
+                    if changes.iter().any(|change| change.matches(row)) {
                         start.get_or_insert(ix);
                     } else if let Some(first) = start.take() {
                         this.list_state.remeasure_items(first..ix);
                     }
+                }
+                if let Some(first) = start {
+                    this.list_state.remeasure_items(first..count);
                 }
                 this.mentions_list_state.remeasure();
                 this.refresh_log(cx);
@@ -1384,7 +1385,7 @@ impl ChatView {
     fn show_usercard(&mut self, card: usercard::UserCard, cx: &mut Context<Self>) {
         let view = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| card::open(view, card, cx));
+            card::open(view, card, cx).await;
         })
         .detach();
     }

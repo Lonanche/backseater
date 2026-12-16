@@ -88,7 +88,7 @@ pub(super) fn settings_shell(
     scroll: &ScrollHandle,
     cx: &App,
 ) -> gpui::AnyElement {
-    use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarShow};
+    use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
     h_flex()
         .size_full()
         .items_stretch()
@@ -105,7 +105,7 @@ pub(super) fn settings_shell(
                 .children(rail),
         )
         // The content pane holds the scrolling body plus an always-visible
-        // scrollbar overlay (`ScrollbarShow::Always` overrides the theme's
+        // scrollbar overlay (`ScrollbarMode::Always` overrides the theme's
         // fade-when-idle default) so people can see there's more settings below
         // the fold. The Scrollbar only paints a thumb when the body overflows.
         .child(
@@ -150,7 +150,7 @@ pub(super) fn settings_shell(
                             Scrollbar::new(scroll)
                                 .id(SharedString::from(scroll_id))
                                 .axis(ScrollbarAxis::Vertical)
-                                .scrollbar_show(ScrollbarShow::Always),
+                                .mode(ScrollbarMode::Always),
                         ),
                 ),
         )

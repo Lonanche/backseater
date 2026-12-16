@@ -90,57 +90,69 @@ pub fn focus_existing(handle: AnyWindowHandle, title: Option<&str>, cx: &mut App
 
 /// Opens a panel whose state and inputs belong to its own view and window.
 #[allow(clippy::too_many_arguments)]
-pub fn open_owned<V: Render + 'static>(
+pub async fn open_owned<V: Render + 'static>(
     title: &str,
     size: Size<Pixels>,
     min_size: Size<Pixels>,
     parent: AnyWindowHandle,
     persist: Option<&'static str>,
-    build: impl FnOnce(&mut Window, &mut gpui::Context<V>) -> V,
-    cx: &mut App,
+    build: impl FnOnce(&mut Window, &mut gpui::Context<V>) -> V + 'static,
+    cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<V>)> {
-    ensure_keybindings(cx);
-    let (parent_bounds, parent_display) = parent_bounds(parent, cx);
-    let bounds = persist
-        .and_then(|key| crate::window_state::child_bounds(key, cx))
-        .unwrap_or_else(|| centered_on(parent_bounds, size));
-    let mut content = None;
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id: resolve_display(bounds, parent_display, cx),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.to_owned().into()),
+    let title = title.to_owned();
+    let (bounds, display_id) = cx.update(|cx| {
+        ensure_keybindings(cx);
+        let (parent_bounds, parent_display) = parent_bounds(parent, cx);
+        let bounds = persist
+            .and_then(|key| crate::window_state::child_bounds(key, cx))
+            .unwrap_or_else(|| centered_on(parent_bounds, size));
+        let display_id = resolve_display(bounds, parent_display, cx);
+        (bounds, display_id)
+    });
+    let content = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let content_slot = content.clone();
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(title.into()),
+                    ..Default::default()
+                }),
+                window_min_size: Some(min_size),
+                is_minimizable: false,
                 ..Default::default()
-            }),
-            window_min_size: Some(min_size),
-            is_minimizable: false,
-            ..Default::default()
-        },
-        |window, cx| {
-            let view = cx.new(|cx| {
-                if let Some(key) = persist {
-                    cx.observe_window_bounds(window, move |_, window, cx| {
-                        crate::window_state::child_changed(
-                            key,
-                            window.window_bounds().get_bounds(),
-                            cx,
-                        );
-                    })
-                    .detach();
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| {
+                    if let Some(key) = persist {
+                        cx.observe_window_bounds(window, move |_, window, cx| {
+                            crate::window_state::child_changed(
+                                key,
+                                window.window_bounds().get_bounds(),
+                                cx,
+                            );
+                        })
+                        .detach();
+                    }
+                    build(window, cx)
+                });
+                *content_slot.borrow_mut() = Some(view.clone());
+                let focus_handle = cx.focus_handle();
+                if window.focused(cx).is_none() {
+                    window.focus(&focus_handle, cx);
                 }
-                build(window, cx)
-            });
-            content = Some(view.clone());
-            let focus_handle = cx.focus_handle();
-            if window.focused(cx).is_none() {
-                window.focus(&focus_handle, cx);
-            }
-            let shell = cx.new(|_| ChildWindowShell { view, focus_handle });
-            cx.new(|cx| Root::new(shell, window, cx))
-        },
-    )?;
-    Ok((handle.into(), content.expect("window content initialized")))
+                let shell = cx.new(|_| ChildWindowShell { view, focus_handle });
+                cx.new(|cx| Root::new(shell, window, cx))
+            },
+        )
+        .await?;
+    let view = content
+        .borrow_mut()
+        .take()
+        .expect("window content initialized");
+    Ok((handle.into(), view))
 }
 
 #[cfg(test)]
@@ -166,23 +178,22 @@ mod tests {
             let view = cx.new(|_| DummyView);
             Root::new(view, window, cx)
         });
-        let (child_handle, _) = cx
-            .update(|cx| {
-                open_owned(
-                    "Child",
-                    gpui::size(px(300.), px(200.)),
-                    gpui::size(px(200.), px(150.)),
-                    parent.into(),
-                    None,
-                    |_, _| DummyView,
-                    cx,
-                )
-            })
-            .unwrap();
+        let mut async_cx = cx.to_async();
+        let (child_handle, _) = open_owned(
+            "Child",
+            gpui::size(px(300.), px(200.)),
+            gpui::size(px(200.), px(150.)),
+            parent.into(),
+            None,
+            |_, _| DummyView,
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
         assert_eq!(cx.update(|cx| cx.windows().len()), 2);
 
         let mut parent_visual = VisualTestContext::from_window(parent.into(), cx);
-        parent_visual.update(|window, cx| window.draw(cx).clear());
+        parent_visual.update(|window, cx| window.draw(cx).clear(cx));
         parent_visual.simulate_keystrokes("escape");
         parent_visual.run_until_parked();
         assert_eq!(
@@ -192,7 +203,7 @@ mod tests {
         );
 
         let mut child_visual = VisualTestContext::from_window(child_handle, cx);
-        child_visual.update(|window, cx| window.draw(cx).clear());
+        child_visual.update(|window, cx| window.draw(cx).clear(cx));
         child_visual.simulate_keystrokes("escape");
         child_visual.run_until_parked();
         assert_eq!(

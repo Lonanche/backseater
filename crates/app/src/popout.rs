@@ -12,7 +12,7 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyWindowHandle, App, Bounds, DisplayId, Entity, Pixels, SharedString, Size, Subscription,
+    AnyWindowHandle, Bounds, DisplayId, Entity, Pixels, SharedString, Size, Subscription,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, px,
 };
 use gpui_component::{ActiveTheme, Root};
@@ -54,14 +54,10 @@ impl Render for PopoutWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Un-stick hover state if the pointer left the window (see stale_hover.rs).
         crate::stale_hover::clear(window, cx);
-        // The view must render the dialog layer itself for `open_alert_dialog`
-        // (pin/unpin confirmations) to appear in this window.
-        let dialog_layer = Root::render_dialog_layer(window, cx);
         gpui::div()
             .size_full()
             .bg(cx.theme().background)
             .child(self.view.clone())
-            .children(dialog_layer)
     }
 }
 
@@ -85,13 +81,14 @@ pub struct PopoutParams {
 /// for why gpui otherwise relocates the window). Returns the window handle so
 /// the app can close it on shutdown; observe the `PopoutWindow` release (via the
 /// returned entity path in the caller) to learn the user closed it.
-pub fn open(
+pub async fn open(
     params: PopoutParams,
     bounds: Bounds<Pixels>,
     parent_display: Option<DisplayId>,
-    cx: &mut App,
+    cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<PopoutWindow>)> {
-    let display_id = crate::child_window::resolve_display(bounds, parent_display, cx);
+    let display_id =
+        cx.update(|cx| crate::child_window::resolve_display(bounds, parent_display, cx));
 
     let title = if params.config.name.is_empty() {
         "Backseater".to_string()
@@ -99,44 +96,51 @@ pub fn open(
         format!("Backseater - {}", params.config.name)
     };
 
-    let mut content = None;
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id,
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(title)),
+    let content = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let content_slot = content.clone();
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(title)),
+                    ..Default::default()
+                }),
+                window_min_size: Some(POPOUT_MIN_SIZE),
                 ..Default::default()
-            }),
-            window_min_size: Some(POPOUT_MIN_SIZE),
-            ..Default::default()
-        },
-        |window, cx| {
-            // Build the ChatView against THIS window so its InputStates bind here.
-            let view = cx.new(|cx| {
-                ChatView::new(
-                    params.session,
-                    params.config,
-                    params.font_size,
-                    params.mentions,
-                    params.ignore,
-                    params.suppress,
-                    params.tab_id,
-                    params.mention_store,
-                    window,
-                    cx,
-                )
-            });
-            // Focus the composer so typing / Ctrl+F work without a click first.
-            view.update(cx, |v, cx| v.focus_composer(window, cx));
-            let popout = cx.new(|_| PopoutWindow { view });
-            content = Some(popout.clone());
-            // The kit's Root supplies this window's tooltip/popover/dialog layers
-            // (the usercard opened from a popout, emote popups, etc.).
-            cx.new(|cx| Root::new(popout, window, cx))
-        },
-    )?;
-    Ok((handle.into(), content.expect("build_root_view always runs")))
+            },
+            move |window, cx| {
+                // Build the ChatView against THIS window so its InputStates bind here.
+                let view = cx.new(|cx| {
+                    ChatView::new(
+                        params.session,
+                        params.config,
+                        params.font_size,
+                        params.mentions,
+                        params.ignore,
+                        params.suppress,
+                        params.tab_id,
+                        params.mention_store,
+                        window,
+                        cx,
+                    )
+                });
+                // Focus the composer so typing / Ctrl+F work without a click first.
+                view.update(cx, |v, cx| v.focus_composer(window, cx));
+                let popout = cx.new(|_| PopoutWindow { view });
+                *content_slot.borrow_mut() = Some(popout.clone());
+                // The kit's Root supplies this window's tooltip/popover/dialog layers
+                // (the usercard opened from a popout, emote popups, etc.).
+                cx.new(|cx| Root::new(popout, window, cx))
+            },
+        )
+        .await?;
+    let popout = content
+        .borrow_mut()
+        .take()
+        .expect("build_root_view always runs");
+    Ok((handle.into(), popout))
 }
 
 /// The root content of the popped-out global Mentions window. Owns its own
@@ -170,13 +174,11 @@ impl Render for MentionsWindow {
         };
         let font_size = app.read(cx).chat_font_size();
         let body = self.feed.render(&self.mention_store, font_size, cx);
-        let dialog_layer = Root::render_dialog_layer(window, cx);
         gpui_component::v_flex()
             .size_full()
             .min_h_0()
             .bg(gpui::rgb(crate::render::chat_bg()))
             .child(body)
-            .children(dialog_layer)
             .into_any_element()
     }
 }
@@ -190,38 +192,49 @@ pub const MENTIONS_WINDOW_SIZE: Size<Pixels> = Size {
 /// Opens the global Mentions feed in its own OS window (against `app`). Same
 /// display-id rule as [`open`]. Returns the handle + content entity (observe its
 /// release to learn the window closed).
-pub fn open_mentions(
+pub async fn open_mentions(
     app: Entity<crate::BackseaterApp>,
     mention_store: Entity<MentionStore>,
     bounds: Bounds<Pixels>,
     parent_display: Option<DisplayId>,
-    cx: &mut App,
+    cx: &mut gpui::AsyncApp,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<MentionsWindow>)> {
-    let display_id = crate::child_window::resolve_display(bounds, parent_display, cx);
-    let title = app.read(cx).mentions_window_title();
+    let (display_id, title) = cx.update(|cx| {
+        (
+            crate::child_window::resolve_display(bounds, parent_display, cx),
+            app.read(cx).mentions_window_title(),
+        )
+    });
 
-    let mut content = None;
-    let handle = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            display_id,
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from(title)),
+    let content = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let content_slot = content.clone();
+    let handle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id,
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(title)),
+                    ..Default::default()
+                }),
+                window_min_size: Some(POPOUT_MIN_SIZE),
                 ..Default::default()
-            }),
-            window_min_size: Some(POPOUT_MIN_SIZE),
-            ..Default::default()
-        },
-        |window, cx| {
-            let view = cx.new(|cx| MentionsWindow {
-                app: app.downgrade(),
-                _observe_mentions: cx.observe(&mention_store, |_, _, cx| cx.notify()),
-                mention_store,
-                feed: crate::mentions::FeedList::default(),
-            });
-            content = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
-        },
-    )?;
-    Ok((handle.into(), content.expect("build_root_view always runs")))
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| MentionsWindow {
+                    app: app.downgrade(),
+                    _observe_mentions: cx.observe(&mention_store, |_, _, cx| cx.notify()),
+                    mention_store,
+                    feed: crate::mentions::FeedList::default(),
+                });
+                *content_slot.borrow_mut() = Some(view.clone());
+                cx.new(|cx| Root::new(view, window, cx))
+            },
+        )
+        .await?;
+    let view = content
+        .borrow_mut()
+        .take()
+        .expect("build_root_view always runs");
+    Ok((handle.into(), view))
 }

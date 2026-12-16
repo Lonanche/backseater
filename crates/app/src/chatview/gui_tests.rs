@@ -83,7 +83,7 @@ impl Harness {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
     }
 
@@ -92,7 +92,7 @@ impl Harness {
         self.draw();
     }
 
-    fn keys(&mut self, keys: &str) {
+    fn keys(&mut self, keys: &'static str) {
         for key in keys.split_whitespace() {
             // Dispatch physical keys without GPUI's simulated IME fallback,
             // which inserts a newline after a propagating single-line Enter.
@@ -602,7 +602,7 @@ fn gui_viewer_list_virtualizes_and_chat_does_not_refilter_it(cx: &mut TestAppCon
     let mut window = VisualTestContext::from_window(window.into(), cx);
     window.run_until_parked();
     window.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert!(window.debug_bounds("viewer-row-0").is_some());
     assert!(window.debug_bounds("viewer-row-4999").is_none());
@@ -624,7 +624,7 @@ fn gui_viewer_list_virtualizes_and_chat_does_not_refilter_it(cx: &mut TestAppCon
         assert_eq!(panel.read(cx).matches.len(), 5_000);
         let input = panel.read(cx).input.clone();
         input.read(cx).focus_handle(cx).focus(window, cx);
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     window.simulate_input("viewer4999");
     window.run_until_parked();
@@ -655,7 +655,7 @@ fn gui_search_repaints_deleted_messages_without_new_chat(cx: &mut TestAppContext
     let mut window = VisualTestContext::from_window(window.into(), cx);
     window.run_until_parked();
     window.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert!(window.debug_bounds("search-hit-0-struck-false").is_some());
     app.cx.update(|_, cx| {
@@ -672,7 +672,7 @@ fn gui_search_repaints_deleted_messages_without_new_chat(cx: &mut TestAppContext
     });
     window.run_until_parked();
     window.update(|window, cx| {
-        window.draw(cx).clear();
+        window.draw(cx).clear(cx);
     });
     assert!(window.debug_bounds("search-hit-0-struck-true").is_some());
     assert!(window.debug_bounds("search-hit-0-struck-false").is_none());

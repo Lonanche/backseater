@@ -917,7 +917,7 @@ impl ChatView {
                 // Wheel scrolling shifts the visible window (the highlight stays
                 // where it is, like a listbox); wheel up at the top / down at the
                 // bottom is a no-op.
-                .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                     let Some(popup) = this.popup.as_mut() else {
                         return;
                     };

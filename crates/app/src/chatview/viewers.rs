@@ -198,24 +198,31 @@ impl ChatView {
         }
         let view = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| Self::show_viewer_list_window(view, cx));
+            Self::show_viewer_list_window(view, cx).await;
         })
         .detach();
     }
 
-    fn show_viewer_list_window(view: Entity<Self>, cx: &mut App) {
-        let title = format!("Viewer List - {}", view.read(cx).config.twitch_channel);
-        if let Some(handle) = view.read(cx).viewer_list_window
-            && child_window::focus_existing(handle, Some(&title), cx)
-        {
-            if let Some(content) = view
-                .read(cx)
-                .viewer_list_view
-                .as_ref()
-                .and_then(|v| v.upgrade())
+    async fn show_viewer_list_window(view: Entity<Self>, cx: &mut gpui::AsyncApp) {
+        let (title, parent_window, focused) = cx.update(|cx| {
+            let title = format!("Viewer List - {}", view.read(cx).config.twitch_channel);
+            let parent_window = view.read(cx).parent_window;
+            if let Some(handle) = view.read(cx).viewer_list_window
+                && child_window::focus_existing(handle, Some(&title), cx)
             {
-                content.update(cx, |this, cx| this.refresh(cx));
+                if let Some(content) = view
+                    .read(cx)
+                    .viewer_list_view
+                    .as_ref()
+                    .and_then(|v| v.upgrade())
+                {
+                    content.update(cx, |this, cx| this.refresh(cx));
+                }
+                return (title, parent_window, true);
             }
+            (title, parent_window, false)
+        });
+        if focused {
             return;
         }
         let host = view.clone();
@@ -223,24 +230,28 @@ impl ChatView {
             &title,
             VIEWERLIST_WINDOW_SIZE,
             VIEWERLIST_MIN_SIZE,
-            view.read(cx).parent_window,
+            parent_window,
             None,
             move |window, cx| ViewerListView::new(&host, window, cx),
             cx,
-        ) else {
+        )
+        .await
+        else {
             return;
         };
-        content.update(cx, |this, cx| this.refresh(cx));
-        view.update(cx, |this, cx| {
-            this.viewer_list_window = Some(handle);
-            this.viewer_list_view = Some(content.downgrade());
-            cx.observe_release(&content, move |this, _, _| {
-                if this.viewer_list_window == Some(handle) {
-                    this.viewer_list_window = None;
-                    this.viewer_list_view = None;
-                }
-            })
-            .detach();
+        cx.update(|cx| {
+            content.update(cx, |this, cx| this.refresh(cx));
+            view.update(cx, |this, cx| {
+                this.viewer_list_window = Some(handle);
+                this.viewer_list_view = Some(content.downgrade());
+                cx.observe_release(&content, move |this, _, _| {
+                    if this.viewer_list_window == Some(handle) {
+                        this.viewer_list_window = None;
+                        this.viewer_list_view = None;
+                    }
+                })
+                .detach();
+            });
         });
     }
 }

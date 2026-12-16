@@ -1152,32 +1152,39 @@ impl BackseaterApp {
         };
         let app = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| Self::open_popout(app, params, cx));
+            Self::open_popout(app, params, cx).await;
         })
         .detach();
     }
 
-    /// The deferred half of [`pop_out_tab`], run from a plain `App` context (no
-    /// entity lease, no window borrowed).
-    fn open_popout(app: Entity<Self>, params: popout::PopoutParams, cx: &mut App) {
+    /// The deferred half of [`pop_out_tab`], run from an async `App` context
+    /// (no entity lease, no window borrowed).
+    async fn open_popout(app: Entity<Self>, params: popout::PopoutParams, cx: &mut gpui::AsyncApp) {
         let tab_id = params.tab_id;
         // Center over the main window, on its display (the display id must travel
         // with the bounds — see `child_window::open_owned`).
-        let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
-        let bounds = child_window::centered_on(parent, popout::POPOUT_WINDOW_SIZE);
-        let Ok((handle, content)) = popout::open(params, bounds, display, cx) else {
+        let (bounds, display) = cx.update(|cx| {
+            let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
+            (
+                child_window::centered_on(parent, popout::POPOUT_WINDOW_SIZE),
+                display,
+            )
+        });
+        let Ok((handle, content)) = popout::open(params, bounds, display, cx).await else {
             return;
         };
-        app.update(cx, |this, cx| {
-            let view = content.read(cx).view().clone();
-            this.track_popout_view(tab_id, &view);
-            this.popouts.push(handle);
-            // Drop the handle when the user closes the window (OS ✕) so the list
-            // doesn't accumulate stale handles across a session.
-            cx.observe_release(&content, move |this, _, _| {
-                this.popouts.retain(|h| *h != handle);
-            })
-            .detach();
+        cx.update(|cx| {
+            app.update(cx, |this, cx| {
+                let view = content.read(cx).view().clone();
+                this.track_popout_view(tab_id, &view);
+                this.popouts.push(handle);
+                // Drop the handle when the user closes the window (OS ✕) so the list
+                // doesn't accumulate stale handles across a session.
+                cx.observe_release(&content, move |this, _, _| {
+                    this.popouts.retain(|h| *h != handle);
+                })
+                .detach();
+            });
         });
     }
 
@@ -1221,38 +1228,46 @@ impl BackseaterApp {
     fn pop_out_mentions(&mut self, cx: &mut Context<Self>) {
         let app = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| Self::open_mentions_window(app, cx));
+            Self::open_mentions_window(app, cx).await;
         })
         .detach();
     }
 
-    /// The deferred half of [`pop_out_mentions`], run from a plain `App` context.
-    fn open_mentions_window(app: Entity<Self>, cx: &mut App) {
-        // Only one Mentions window: focus the existing one if it's still open.
-        if let Some(handle) = app.read(cx).mentions_window
-            && child_window::focus_existing(handle, None, cx)
-        {
+    /// The deferred half of [`pop_out_mentions`], run from an async `App` context.
+    async fn open_mentions_window(app: Entity<Self>, cx: &mut gpui::AsyncApp) {
+        let next = cx.update(|cx| {
+            // Only one Mentions window: focus the existing one if it's still open.
+            if let Some(handle) = app.read(cx).mentions_window
+                && child_window::focus_existing(handle, None, cx)
+            {
+                return None;
+            }
+            // The window closed under us — fall through and open a fresh one.
+            let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
+            let bounds = child_window::centered_on(parent, popout::MENTIONS_WINDOW_SIZE);
+            let mention_store = app.read(cx).mention_store.clone();
+            Some((bounds, display, mention_store))
+        });
+        let Some((bounds, display, mention_store)) = next else {
             return;
-        }
-        // The window closed under us — fall through and open a fresh one.
-        let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
-        let bounds = child_window::centered_on(parent, popout::MENTIONS_WINDOW_SIZE);
-        let mention_store = app.read(cx).mention_store.clone();
+        };
         let Ok((handle, content)) =
-            popout::open_mentions(app.clone(), mention_store, bounds, display, cx)
+            popout::open_mentions(app.clone(), mention_store, bounds, display, cx).await
         else {
             return;
         };
-        app.update(cx, |this, cx| {
-            this.mentions_window = Some(handle);
-            this.mentions_window_view = Some(content.downgrade());
-            cx.observe_release(&content, move |this, _, _| {
-                if this.mentions_window == Some(handle) {
-                    this.mentions_window = None;
-                    this.mentions_window_view = None;
-                }
-            })
-            .detach();
+        cx.update(|cx| {
+            app.update(cx, |this, cx| {
+                this.mentions_window = Some(handle);
+                this.mentions_window_view = Some(content.downgrade());
+                cx.observe_release(&content, move |this, _, _| {
+                    if this.mentions_window == Some(handle) {
+                        this.mentions_window = None;
+                        this.mentions_window_view = None;
+                    }
+                })
+                .detach();
+            });
         });
     }
 
@@ -1263,33 +1278,38 @@ impl BackseaterApp {
     fn show_settings_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
         let app = cx.entity();
         cx.spawn(async move |_, cx| {
-            cx.update(|cx| Self::show_settings_window(app, panel, cx));
+            Self::show_settings_window(app, panel, cx).await;
         })
         .detach();
     }
 
-    /// The deferred half of [`show_settings_panel`], run from a plain `App`
+    /// The deferred half of [`show_settings_panel`], run from an async `App`
     /// context (no entity lease, no window borrowed).
-    fn show_settings_window(app: Entity<Self>, panel: Panel, cx: &mut App) {
-        let existing = app.read(cx).settings_window;
-        let view = app
-            .read(cx)
-            .settings_view
-            .as_ref()
-            .and_then(WeakEntity::upgrade);
-        if let (Some((handle, _)), Some(view)) = (existing, view)
-            && handle
-                .update(cx, |_, window, cx| {
-                    window.set_window_title(panel.title());
-                    view.update(cx, |view, cx| view.set_panel(panel, window, cx));
-                    app.update(cx, |app, _| app.settings_window = Some((handle, panel)));
-                    window.activate_window();
-                })
-                .is_ok()
-        {
+    async fn show_settings_window(app: Entity<Self>, panel: Panel, cx: &mut gpui::AsyncApp) {
+        let parent = cx.update(|cx| {
+            let existing = app.read(cx).settings_window;
+            let view = app
+                .read(cx)
+                .settings_view
+                .as_ref()
+                .and_then(WeakEntity::upgrade);
+            if let (Some((handle, _)), Some(view)) = (existing, view)
+                && handle
+                    .update(cx, |_, window, cx| {
+                        window.set_window_title(panel.title());
+                        view.update(cx, |view, cx| view.set_panel(panel, window, cx));
+                        app.update(cx, |app, _| app.settings_window = Some((handle, panel)));
+                        window.activate_window();
+                    })
+                    .is_ok()
+            {
+                return None;
+            }
+            Some(app.read(cx).main_window)
+        });
+        let Some(parent) = parent else {
             return;
-        }
-        let parent = app.read(cx).main_window;
+        };
         let host = app.clone();
         let Ok((handle, view)) = child_window::open_owned(
             panel.title(),
@@ -1299,21 +1319,25 @@ impl BackseaterApp {
             None,
             move |window, cx| SettingsView::new(host, panel, window, cx),
             cx,
-        ) else {
+        )
+        .await
+        else {
             return;
         };
-        app.update(cx, |app, cx| {
-            app.settings_window = Some((handle, panel));
-            app.settings_view = Some(view.downgrade());
-            cx.observe_release(&view, move |app, _, cx| {
-                if app.settings_window.map(|(handle, _)| handle) == Some(handle) {
-                    app.settings_window = None;
-                    app.settings_view = None;
-                }
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.settings_window = Some((handle, panel));
+                app.settings_view = Some(view.downgrade());
+                cx.observe_release(&view, move |app, _, cx| {
+                    if app.settings_window.map(|(handle, _)| handle) == Some(handle) {
+                        app.settings_window = None;
+                        app.settings_view = None;
+                    }
+                    cx.notify();
+                })
+                .detach();
                 cx.notify();
-            })
-            .detach();
-            cx.notify();
+            });
         });
     }
 
@@ -2906,32 +2930,10 @@ fn apply_theme_surfaces(settings: &settings::Settings, cx: &mut App) {
     // which made tooltips, dialogs, dropdowns and other kit surfaces read as flat
     // black holes next to the chat. Override the kit's surface colors with our
     // coordinated palette so *every* kit popover/panel matches the app.
-    let theme = gpui_component::Theme::global_mut(cx);
     let hsla = |packed: u32| -> gpui::Hsla { gpui::rgb(packed).into() };
     let panel = hsla(render::panel_bg());
     let bar = hsla(render::tab_bar_bg());
     let recessed = hsla(render::tab_inactive_bg());
-    // Popovers (tooltips, dropdowns, menus, alert dialogs) → elevated panel tone.
-    theme.popover = panel;
-    // The window backdrop sits behind the chat surface — a touch darker than chat.
-    theme.background = bar;
-    // Secondary surfaces (input bar, chips, segmented controls) → recessed tone.
-    theme.secondary = recessed;
-    // The (kit) title/tab bars, in case any kit widget uses them.
-    theme.title_bar = bar;
-    theme.tab_bar = bar;
-    // Widgets that read the *resolved tokens* (e.g. the Tooltip uses
-    // `theme.tokens.popover`, not `theme.popover`) bypass the color fields above, so
-    // mirror the same overrides into `tokens` or they keep the kit's near-black.
-    theme.tokens.popover = panel.into();
-    theme.tokens.background = bar.into();
-    theme.tokens.secondary = recessed.into();
-    theme.tokens.title_bar = bar.into();
-    theme.tokens.tab_bar = bar.into();
-
-    // The kit's primary color is plain white in dark mode (black in light), so
-    // switches, checkboxes and primary buttons had no accent and an "on" state
-    // was hard to tell from "off". Point them at the app's accent instead.
     let (primary, primary_hover, primary_active, primary_fg) = render::primary_colors();
     let (primary, primary_hover, primary_active, primary_fg) = (
         hsla(primary),
@@ -2939,31 +2941,54 @@ fn apply_theme_surfaces(settings: &settings::Settings, cx: &mut App) {
         hsla(primary_active),
         hsla(primary_fg),
     );
-    theme.primary = primary;
-    theme.primary_hover = primary_hover;
-    theme.primary_active = primary_active;
-    theme.primary_foreground = primary_fg;
-    theme.button_primary = primary;
-    theme.button_primary_hover = primary_hover;
-    theme.button_primary_active = primary_active;
-    theme.button_primary_foreground = primary_fg;
-    theme.ring = primary;
-    theme.switch_thumb = hsla(0xffffff);
-    theme.tokens.primary = primary.into();
-    theme.tokens.primary_hover = primary_hover.into();
-    theme.tokens.primary_active = primary_active.into();
-    theme.tokens.primary_foreground = primary_fg.into();
-    theme.tokens.button_primary = primary.into();
-    theme.tokens.button_primary_hover = primary_hover.into();
-    theme.tokens.button_primary_active = primary_active.into();
-    theme.tokens.button_primary_foreground = primary_fg.into();
-    theme.tokens.ring = primary.into();
-    theme.tokens.switch_thumb = hsla(0xffffff).into();
+    gpui_component::Theme::update(cx, |theme| {
+        // Popovers (tooltips, dropdowns, menus, alert dialogs) → elevated panel tone.
+        theme.popover = panel;
+        // The window backdrop sits behind the chat surface — a touch darker than chat.
+        theme.background = bar;
+        // Secondary surfaces (input bar, chips, segmented controls) → recessed tone.
+        theme.secondary = recessed;
+        // The (kit) title/tab bars, in case any kit widget uses them.
+        theme.title_bar = bar;
+        theme.tab_bar = bar;
+        // Widgets that read the *resolved tokens* (e.g. the Tooltip uses
+        // `theme.tokens.popover`, not `theme.popover`) bypass the color fields above, so
+        // mirror the same overrides into `tokens` or they keep the kit's near-black.
+        theme.tokens.popover = panel.into();
+        theme.tokens.background = bar.into();
+        theme.tokens.secondary = recessed.into();
+        theme.tokens.title_bar = bar.into();
+        theme.tokens.tab_bar = bar.into();
 
-    // Re-assert the scrollbar preference so a theme switch doesn't revert it:
-    // visible only while scrolling (fades out when idle) — the log keeps a
-    // right gutter for the thumb, so nothing shifts when it appears.
-    theme.scrollbar_show = gpui_component::scroll::ScrollbarShow::Scrolling;
+        // The kit's primary color is plain white in dark mode (black in light), so
+        // switches, checkboxes and primary buttons had no accent and an "on" state
+        // was hard to tell from "off". Point them at the app's accent instead.
+        theme.primary = primary;
+        theme.primary_hover = primary_hover;
+        theme.primary_active = primary_active;
+        theme.primary_foreground = primary_fg;
+        theme.button_primary = primary;
+        theme.button_primary_hover = primary_hover;
+        theme.button_primary_active = primary_active;
+        theme.button_primary_foreground = primary_fg;
+        theme.ring = primary;
+        theme.switch_thumb = hsla(0xffffff);
+        theme.tokens.primary = primary.into();
+        theme.tokens.primary_hover = primary_hover.into();
+        theme.tokens.primary_active = primary_active.into();
+        theme.tokens.primary_foreground = primary_fg.into();
+        theme.tokens.button_primary = primary.into();
+        theme.tokens.button_primary_hover = primary_hover.into();
+        theme.tokens.button_primary_active = primary_active.into();
+        theme.tokens.button_primary_foreground = primary_fg.into();
+        theme.tokens.ring = primary.into();
+        theme.tokens.switch_thumb = hsla(0xffffff).into();
+
+        // Re-assert the scrollbar preference so a theme switch doesn't revert it:
+        // visible only while scrolling (fades out when idle) — the log keeps a
+        // right gutter for the thumb, so nothing shifts when it appears.
+        theme.scrollbar_mode = gpui_component::scroll::ScrollbarMode::Scrolling;
+    });
 }
 
 /// Applies the chosen font family to the kit theme; the kit `Root` element sets
@@ -3027,9 +3052,6 @@ impl Render for BackseaterApp {
         } else {
             div().into_any_element()
         };
-        // Root draws the view + tooltip/menu overlays but not dialogs; the view
-        // must render the dialog layer itself for `open_dialog` to appear.
-        let dialog_layer = Root::render_dialog_layer(window, cx);
 
         // Keys dispatch along the focus path, so with nothing focused the
         // shortcuts below would never fire; park focus on the root then.
@@ -3069,7 +3091,6 @@ impl Render for BackseaterApp {
                     .overflow_hidden()
                     .child(content),
             )
-            .children(dialog_layer)
     }
 }
 
@@ -3123,8 +3144,10 @@ fn main() {
         gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
         // Scrollbars show only while scrolling and fade out when idle, keeping
         // the chat chrome clean while the log tail-follows.
-        gpui_component::Theme::global_mut(cx).scrollbar_show =
-            gpui_component::scroll::ScrollbarShow::Scrolling;
+        gpui_component::Theme::set_scrollbar_mode(
+            gpui_component::scroll::ScrollbarMode::Scrolling,
+            cx,
+        );
 
         // Required so `img(<https url>)` can fetch remote emote images.
         let http = http_client::AppHttpClient::user_agent("backseater/0.1")
@@ -3138,19 +3161,22 @@ fn main() {
             // falling back to defaults when nothing is saved or the saved
             // display is gone.
             let options = cx.update(window_state::main_window_options);
-            let mut app_weak = None;
+            let app_weak = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let app_weak_slot = app_weak.clone();
             let handle = cx
-                .open_window(options, |window, cx| {
+                .open_window(options, move |window, cx| {
                     // Pick emote image sizes for this display's DPI:
                     // 1x at 100% scaling, 2x above. Fetching a bigger variant than the
                     // screen needs is wasted bytes + decode + heap RAM.
                     let scale = if window.scale_factor() > 1.25 { 2 } else { 1 };
                     bks_core::set_preferred_scale(scale);
                     let app = cx.new(|cx| BackseaterApp::new(window, cx));
-                    app_weak = Some(app.downgrade());
+                    *app_weak_slot.borrow_mut() = Some(app.downgrade());
                     cx.new(|cx| Root::new(app, window, cx).bg(cx.theme().background))
                 })
+                .await
                 .expect("failed to open window");
+            let app_weak = app_weak.borrow_mut().take();
             // Closing the main window quits the app even while child windows
             // (settings, usercards) are open — without this the default quit
             // rule ("last window closed") would leave them running orphaned.

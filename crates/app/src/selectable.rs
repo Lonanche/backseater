@@ -452,13 +452,6 @@ impl SelectableText {
     }
 }
 
-impl IntoElement for SelectableText {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for SelectableText {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -558,13 +551,6 @@ impl SelectableImage {
             selection,
             child: child.into_any_element(),
         }
-    }
-}
-
-impl IntoElement for SelectableImage {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
     }
 }
 

@@ -93,7 +93,14 @@ impl Harness {
             Root::new(entity, window, cx)
         });
         let app = app.unwrap();
-        cx.update(|cx| BackseaterApp::show_settings_window(app.clone(), panel, cx));
+        cx.update(|cx| {
+            cx.spawn({
+                let app = app.clone();
+                async move |cx| BackseaterApp::show_settings_window(app, panel, cx).await
+            })
+            .detach();
+        });
+        cx.run_until_parked();
         let (handle, view) = cx.update(|cx| {
             let app = app.read(cx);
             (
@@ -116,7 +123,7 @@ impl Harness {
         self.cx.run_until_parked();
         self.cx.update(|window, cx| {
             window.refresh();
-            window.draw(cx).clear();
+            window.draw(cx).clear(cx);
         });
     }
 }

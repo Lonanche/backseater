@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Corners, Element, ElementId, EntityId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, RenderImage, SharedString, Style, Window, px,
+    LayoutId, Pixels, RenderImage, SharedString, Style, Window, px,
 };
 
 /// Every animated image wakes on multiples of this tick measured from a shared
@@ -268,17 +268,9 @@ impl Element for AnimatedImage {
         let _ = cx;
         if let Some((data, frame_index)) = request_layout.image.take()
             && let Err(err) =
-                window.paint_image(bounds, Corners::default(), data, frame_index, false)
+                window.paint_image(bounds, bounds, Corners::default(), data, frame_index, false)
         {
             tracing::debug!("animated image paint failed for {}: {err:#}", self.url);
         }
-    }
-}
-
-impl IntoElement for AnimatedImage {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
     }
 }
