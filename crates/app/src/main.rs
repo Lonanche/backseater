@@ -1834,6 +1834,16 @@ impl BackseaterApp {
         cx.notify();
     }
 
+    pub(crate) fn set_show_7tv_emote_notices(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on == self.settings.show_7tv_emote_notices {
+            return;
+        }
+        self.settings.show_7tv_emote_notices = on;
+        self.save_settings(cx);
+        self.settings.apply_visibility_flags();
+        cx.notify();
+    }
+
     /// Toggles the pinned-message banner for one platform. Persists, flips the
     /// process-wide flag the chat views render against, and repaints every tab
     /// (the banner lives outside the cached log, so a plain notify reaches it).

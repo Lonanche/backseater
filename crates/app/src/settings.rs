@@ -236,6 +236,10 @@ pub struct Settings {
     /// badges. On by default; toggled live in settings (no restart).
     #[serde(default = "default_true")]
     pub show_7tv_paints: bool,
+    /// Whether to post a chat notice when a channel's 7TV emotes change or
+    /// its active emote set switches live. On by default.
+    #[serde(default = "default_true")]
+    pub show_7tv_emote_notices: bool,
     /// The app color theme (dark/light/a custom profile). Dark by default;
     /// switched live in settings.
     #[serde(default)]
@@ -362,6 +366,7 @@ impl Default for Settings {
             suppressed_terms: Vec::new(),
             suppressed_opacity: DEFAULT_SUPPRESSED_OPACITY,
             show_7tv_paints: true,
+            show_7tv_emote_notices: true,
             theme: ThemeChoice::Dark,
             custom_themes: Vec::new(),
             streamer_mode: StreamerModeChoice::Auto,
@@ -485,6 +490,7 @@ struct RuntimeSettings {
     compact_chat: bool,
     link_preview_mode: LinkPreviewMode,
     streamer_hide_thumbnails: bool,
+    show_7tv_emote_notices: bool,
     global_ignore: Option<bks_core::IgnoreList>,
 }
 
@@ -507,6 +513,7 @@ impl Default for RuntimeSettings {
             compact_chat: false,
             link_preview_mode: LinkPreviewMode::Tooltip,
             streamer_hide_thumbnails: true,
+            show_7tv_emote_notices: true,
             global_ignore: None,
         }
     }
@@ -525,6 +532,7 @@ impl RuntimeSettings {
         self.compact_chat = settings.compact_chat;
         self.link_preview_mode = settings.link_preview_mode;
         self.streamer_hide_thumbnails = settings.streamer_hide_thumbnails;
+        self.show_7tv_emote_notices = settings.show_7tv_emote_notices;
         self.suppressed_opacity = settings.suppressed_opacity.clamp(
             *SUPPRESSED_OPACITY_RANGE.start(),
             *SUPPRESSED_OPACITY_RANGE.end(),
@@ -651,4 +659,9 @@ pub fn show_pinned(platform: bks_core::Platform) -> bool {
         bks_core::Platform::Kick => r.show_pinned_kick,
         _ => false,
     }
+}
+
+/// Whether live 7TV emote add/remove/rename/set-switch chat notices are shown.
+pub fn show_7tv_emote_notices() -> bool {
+    runtime().read().unwrap().show_7tv_emote_notices
 }

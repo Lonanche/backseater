@@ -728,3 +728,104 @@ fn gui_mentions_and_search_do_not_rescan_history_on_live_arrivals(cx: &mut TestA
         assert_eq!(search.results.rows.front().unwrap().id, "500");
     });
 }
+
+#[gpui::test]
+fn gui_live_emote_updates_refresh_picker_and_colon_autocomplete(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    let mut e_keep = emote("catStay");
+    e_keep.id = "1".into();
+    e_keep.url = "https://cdn/1.webp".into();
+    let mut e_rename = emote("catBefore");
+    e_rename.id = "2".into();
+    e_rename.url = "https://cdn/2.webp".into();
+    let mut e_remove = emote("catGone");
+    e_remove.id = "3".into();
+    e_remove.url = "https://cdn/3.webp".into();
+
+    app.cx.update(|window, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
+                    platform: Platform::Twitch,
+                    emotes: Arc::from([
+                        Arc::new(e_keep.clone()),
+                        Arc::new(e_rename.clone()),
+                        Arc::new(e_remove.clone()),
+                    ]),
+                }),
+                cx,
+            );
+        });
+        app.view.update(cx, |view, cx| {
+            view.picker_open = true;
+            view.refresh_picker_filter(cx);
+            view.input.update(cx, |input, cx| {
+                input.set_value(":cat", window, cx);
+            });
+            view.update_input_popup(cx);
+            let popup = view.popup.as_ref().expect("popup should open");
+            let labels: Vec<String> = popup.items.iter().map(|i| i.insert_text()).collect();
+            assert!(labels.iter().any(|s| s == "catStay"));
+            assert!(labels.iter().any(|s| s == "catBefore"));
+            assert!(labels.iter().any(|s| s == "catGone"));
+        });
+    });
+
+    // Push a live updated set: keep catStay, rename catBefore -> catAfter (same URL),
+    // remove catGone, and add catAdded.
+    let mut e_renamed = emote("catAfter");
+    e_renamed.id = "2".into();
+    e_renamed.url = "https://cdn/2.webp".into();
+    let mut e_added = emote("catAdded");
+    e_added.id = "4".into();
+    e_added.url = "https://cdn/4.webp".into();
+
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
+                    platform: Platform::Twitch,
+                    emotes: Arc::from([Arc::new(e_keep), Arc::new(e_renamed), Arc::new(e_added)]),
+                }),
+                cx,
+            );
+        });
+    });
+    app.draw();
+
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        let url2 = SharedString::from("https://cdn/2.webp");
+        let old_key = (url2.clone(), SharedString::from("catBefore"));
+        let new_key = (url2, SharedString::from("catAfter"));
+        assert!(!view.picker_cells.contains_key(&old_key));
+        let renamed_cell = view
+            .picker_cells
+            .get(&new_key)
+            .expect("renamed cell must exist under new (url, name) key");
+        assert_eq!(renamed_cell.read(cx).name.as_ref(), "catAfter");
+        let added_key = (
+            SharedString::from("https://cdn/4.webp"),
+            SharedString::from("catAdded"),
+        );
+        assert!(view.picker_cells.contains_key(&added_key));
+        let gone_key = (
+            SharedString::from("https://cdn/3.webp"),
+            SharedString::from("catGone"),
+        );
+        assert!(!view.picker_cells.contains_key(&gone_key));
+
+        let popup = view
+            .popup
+            .as_ref()
+            .expect("colon popup must remain open and refresh");
+        let labels: Vec<String> = popup.items.iter().map(|i| i.insert_text()).collect();
+        assert!(labels.iter().any(|s| s == "catStay"));
+        assert!(labels.iter().any(|s| s == "catAfter"));
+        assert!(labels.iter().any(|s| s == "catAdded"));
+        assert!(!labels.iter().any(|s| s == "catBefore"));
+        assert!(!labels.iter().any(|s| s == "catGone"));
+    });
+}

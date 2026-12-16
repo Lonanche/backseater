@@ -8,7 +8,7 @@ mod seventv;
 mod seventv_api;
 
 pub use bttv::BttvProvider;
-pub use event_api::{register_emote_set, EmoteSetDelta, SeventvRegistration};
+pub use event_api::{register_channel, register_emote_set, EmoteSetDelta, SeventvRegistration};
 pub use ffz::FfzProvider;
 pub use http::invalidate_url;
 pub use paints::{

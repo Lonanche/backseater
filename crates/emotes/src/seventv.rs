@@ -79,6 +79,8 @@ struct EmoteSet {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     emotes: Vec<ActiveEmote>,
 }
 
@@ -98,7 +100,8 @@ struct UserResponse {
 /// Live-update metadata discovered while loading a channel's 7TV emote set.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeventvChannelMeta {
-    pub emote_set_id: String,
+    pub emote_set_id: Option<String>,
+    pub emote_set_name: Option<String>,
     pub user_id: Option<String>,
     pub cache_url: String,
 }
@@ -161,7 +164,7 @@ impl SeventvProvider {
     }
 
     /// Returns cached EventAPI metadata captured during a prior `load_channel`
-    /// for `channel_id`, if the channel has an active 7TV emote set.
+    /// for `channel_id`, if the channel has an active 7TV emote set or user id.
     pub fn cached_channel_meta(&self, channel_id: &str) -> Option<SeventvChannelMeta> {
         let url = self.channel_url(channel_id);
         meta_cache()
@@ -170,6 +173,16 @@ impl SeventvProvider {
             .get(&url)
             .cloned()
             .flatten()
+    }
+
+    /// Drops any cached [`SeventvChannelMeta`] entry for `channel_id` so the next
+    /// `load_channel_meta` refreshes it from the fetched response.
+    pub fn invalidate_channel_meta(&self, channel_id: &str) {
+        let url = self.channel_url(channel_id);
+        meta_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&url);
     }
 }
 
@@ -264,14 +277,15 @@ impl EmoteProvider for SeventvProvider {
             let user_id = user.user.map(|u| u.id).filter(|id| !id.is_empty());
             match user.emote_set {
                 Some(set) => {
+                    let emote_set_id = set.id.filter(|id| !id.is_empty());
+                    let emote_set_name = set.name.filter(|n| !n.is_empty());
                     let meta =
-                        set.id
-                            .filter(|id| !id.is_empty())
-                            .map(|emote_set_id| SeventvChannelMeta {
-                                emote_set_id,
-                                user_id,
-                                cache_url: url.clone(),
-                            });
+                        (emote_set_id.is_some() || user_id.is_some()).then(|| SeventvChannelMeta {
+                            emote_set_id,
+                            emote_set_name,
+                            user_id,
+                            cache_url: url.clone(),
+                        });
                     meta_cache()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -279,10 +293,16 @@ impl EmoteProvider for SeventvProvider {
                     collect(set.emotes)
                 }
                 None => {
+                    let meta = user_id.map(|uid| SeventvChannelMeta {
+                        emote_set_id: None,
+                        emote_set_name: None,
+                        user_id: Some(uid),
+                        cache_url: url.clone(),
+                    });
                     meta_cache()
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(url.clone(), None);
+                        .insert(url.clone(), meta);
                     Vec::new()
                 }
             }

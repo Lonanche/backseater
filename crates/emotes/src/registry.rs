@@ -66,48 +66,65 @@ impl EmoteRegistry {
             .insert(emote.name.clone(), Arc::new(emote));
     }
 
-    /// Removes a channel emote matching `provider` and `id`, returning true if removed.
-    pub fn remove_channel_emote_by_id(&mut self, channel: &str, provider: &str, id: &str) -> bool {
-        let Some(map) = self.per_channel.get_mut(channel) else {
-            return false;
-        };
+    /// Removes a channel emote matching `provider` and `id`, returning its
+    /// removed name (if any).
+    pub fn remove_channel_emote_by_id(
+        &mut self,
+        channel: &str,
+        provider: &str,
+        id: &str,
+    ) -> Option<String> {
+        let map = self.per_channel.get_mut(channel)?;
         let keys: Vec<String> = map
             .iter()
             .filter(|(_, e)| e.id == id && e.tooltip.provider == provider)
             .map(|(k, _)| k.clone())
             .collect();
-        let removed = !keys.is_empty();
+        let removed_name = keys.first().cloned();
         for key in keys {
             map.remove(&key);
         }
-        removed
+        removed_name
     }
 
-    /// Renames a channel emote matching `provider` and `id`, returning true if renamed.
+    /// Renames a channel emote matching `provider` and `id`, returning its old
+    /// name when found.
     pub fn rename_channel_emote_by_id(
         &mut self,
         channel: &str,
         provider: &str,
         id: &str,
         new_name: &str,
-    ) -> bool {
-        let Some(map) = self.per_channel.get_mut(channel) else {
-            return false;
-        };
-        let Some(old_key) = map
+    ) -> Option<String> {
+        let map = self.per_channel.get_mut(channel)?;
+        let old_key = map
             .iter()
             .find(|(_, e)| e.id == id && e.tooltip.provider == provider)
-            .map(|(k, _)| k.clone())
-        else {
-            return false;
-        };
+            .map(|(k, _)| k.clone())?;
         if let Some(old_arc) = map.remove(&old_key) {
             let mut updated = (*old_arc).clone();
             updated.name = new_name.to_string();
             map.insert(new_name.to_string(), Arc::new(updated));
-            return true;
+            return Some(old_key);
         }
-        false
+        None
+    }
+
+    /// Replaces every channel emote belonging to `provider` while preserving
+    /// emotes from other providers (and keeping existing name collisions in
+    /// earlier-wins order).
+    pub fn replace_provider_channel_emotes(
+        &mut self,
+        channel: &str,
+        provider: &str,
+        emotes: Vec<Emote>,
+    ) {
+        let map = self.per_channel.entry(channel.to_string()).or_default();
+        map.retain(|_, e| e.tooltip.provider != provider);
+        for emote in emotes {
+            map.entry(emote.name.clone())
+                .or_insert_with(|| Arc::new(emote));
+        }
     }
 
     /// The shared global set, e.g. to seed another registry via
@@ -367,7 +384,11 @@ mod tests {
         reg.insert_channel("chan", bttv);
         reg.upsert_channel_emote("chan", seventv);
 
-        assert!(reg.rename_channel_emote_by_id("chan", "7TV", "123", "catJAM"));
+        assert_eq!(
+            reg.rename_channel_emote_by_id("chan", "7TV", "123", "catJAM")
+                .as_deref(),
+            Some("catJam")
+        );
         assert!(reg.resolve("chan", "catJam").is_none());
         assert_eq!(
             reg.resolve("chan", "catJAM").unwrap().tooltip.provider,
@@ -379,8 +400,34 @@ mod tests {
             "BTTV"
         );
 
-        assert!(reg.remove_channel_emote_by_id("chan", "7TV", "123"));
+        assert_eq!(
+            reg.remove_channel_emote_by_id("chan", "7TV", "123")
+                .as_deref(),
+            Some("catJAM")
+        );
         assert!(reg.resolve("chan", "catJAM").is_none());
         assert!(reg.resolve("chan", "KEKW").is_some());
+    }
+
+    #[test]
+    fn replace_provider_channel_emotes_swaps_only_target_provider() {
+        let mut ffz = emote("KEKW");
+        ffz.tooltip.provider = "FFZ".into();
+        let mut old_stv = emote("Old7TV");
+        old_stv.tooltip.provider = "7TV".into();
+        let mut reg = EmoteRegistry::new();
+        reg.insert_channel("chan", ffz);
+        reg.insert_channel("chan", old_stv);
+
+        let mut new_stv = emote("New7TV");
+        new_stv.tooltip.provider = "7TV".into();
+        let mut colliding = emote("KEKW");
+        colliding.id = "stv_kekw".into();
+        colliding.tooltip.provider = "7TV".into();
+        reg.replace_provider_channel_emotes("chan", "7TV", vec![new_stv, colliding]);
+
+        assert!(reg.resolve("chan", "Old7TV").is_none());
+        assert!(reg.resolve("chan", "New7TV").is_some());
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().tooltip.provider, "FFZ");
     }
 }

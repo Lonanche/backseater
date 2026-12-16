@@ -88,6 +88,23 @@ impl SettingsView {
                     ))
                     .child(card_divider())
                     .child(setting_row(
+                        "7TV emote update notices",
+                        Some(
+                            "Show chat notices when channel 7TV emotes are added, removed, \
+                             renamed, or switched.",
+                        ),
+                        Switch::new("show-7tv-emote-notices")
+                            .small()
+                            .checked(self.settings.show_7tv_emote_notices)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.with_app(cx, |app, cx| {
+                                    app.set_show_7tv_emote_notices(*checked, cx);
+                                });
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider())
+                    .child(setting_row(
                         "Live status bar",
                         Some("Channel + viewer count above chat while a stream is live."),
                         Switch::new("show-status-bar")

@@ -228,11 +228,9 @@ pub(crate) struct ChatView {
     /// emote provider) interleaved with rows of emotes, after the
     /// search filter. Recomputed when the search text, the tab, or the sets change.
     picker_rows: Vec<PickerRow>,
-    /// Persistent [`EmoteCell`] views, keyed by emote url. Each picker emote is its
-    /// own cached view so an animation tick repaints only that cell, not the whole
-    /// grid (see [`EmoteCell`]). Cells must persist across renders (a fresh view each
-    /// frame can't be cache-reused); rebuilt to the current filtered set on refilter.
-    picker_cells: HashMap<SharedString, Entity<EmoteCell>>,
+    /// Persistent [`EmoteCell`] views, keyed by `(url, name)` so live renames or
+    /// aliases sharing a CDN URL still rebuild their cell name and click text.
+    picker_cells: HashMap<(SharedString, SharedString), Entity<EmoteCell>>,
     /// Active Tab-completion cycle for the input box, if any.
     completion: Option<Completion>,
     /// The input autocomplete popup, when the word at the cursor is an

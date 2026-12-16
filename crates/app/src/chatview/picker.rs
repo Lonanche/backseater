@@ -50,7 +50,7 @@ const PICKER_EMOTE_PX: f32 = 28.0;
 /// emote url) and reused across renders — a fresh `cx.new` each frame would
 /// always cache-miss.
 pub(super) struct EmoteCell {
-    name: SharedString,
+    pub(super) name: SharedString,
     url: SharedString,
     animated: bool,
     /// The owning view, to insert the emote name into its input on click.
@@ -306,24 +306,26 @@ impl ChatView {
         // Set-based retain: this runs per keystroke (and on every emote-set
         // update), and a linear `shown.iter().any()` inside `retain` was
         // O(cells × shown) — millions of string compares for a big 7TV set.
-        let shown_urls: std::collections::HashSet<&SharedString> =
-            shown.iter().map(|(url, _, _)| url).collect();
-        self.picker_cells.retain(|url, _| shown_urls.contains(url));
-        drop(shown_urls);
+        let shown_keys: std::collections::HashSet<(&SharedString, &SharedString)> =
+            shown.iter().map(|(url, name, _)| (url, name)).collect();
+        self.picker_cells
+            .retain(|(url, name), _| shown_keys.contains(&(url, name)));
+        drop(shown_keys);
         let host = cx.entity().downgrade();
         for (url, name, animated) in shown {
+            let key = (url.clone(), name.clone());
             // Not `entry().or_insert_with`: building the cell needs `cx.new`, which
             // can't borrow `cx` while the entry holds `&mut self.picker_cells`.
             #[allow(clippy::map_entry)]
-            if !self.picker_cells.contains_key(&url) {
+            if !self.picker_cells.contains_key(&key) {
                 let host = host.clone();
                 let cell = cx.new(|_| EmoteCell {
                     name,
                     animated,
-                    url: url.clone(),
+                    url,
                     host,
                 });
-                self.picker_cells.insert(url, cell);
+                self.picker_cells.insert(key, cell);
             }
         }
 
@@ -474,8 +476,11 @@ impl ChatView {
                                         // The `.cached(..)` style fixes the cell's box size so
                                         // the view cache key's bounds stay stable frame-to-frame.
                                         let cells = emotes.iter().filter_map(|emote| {
-                                            let url = SharedString::from(emote.url.clone());
-                                            this.picker_cells.get(&url).map(|cell| {
+                                            let key = (
+                                                SharedString::from(emote.url.clone()),
+                                                SharedString::from(emote.name.clone()),
+                                            );
+                                            this.picker_cells.get(&key).map(|cell| {
                                                 gpui::AnyView::from(cell.clone())
                                                     .cached(picker_cell_style())
                                                     .into_any_element()

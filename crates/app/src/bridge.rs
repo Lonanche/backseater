@@ -626,7 +626,7 @@ pub async fn run_twitch(
     // busy channel can never backpressure `irc_manager`'s app-wide socket.
     let mut pending: std::collections::VecDeque<ChatEvent> = std::collections::VecDeque::new();
     let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<bks_emotes::EmoteSetDelta>(64);
-    let mut seventv_live: Option<(bks_emotes::SeventvRegistration, String, String)> = None;
+    let mut seventv_live: Option<SeventvLiveState> = None;
 
     loop {
         let event = match pending.pop_front() {
@@ -637,17 +637,17 @@ pub async fn run_twitch(
                     None => break,
                 },
                 delta = delta_rx.recv() => {
-                    if let Some(delta) = delta {
-                        if let Some((_, ch_name, cache_url)) = seventv_live.as_ref() {
-                            if apply_seventv_delta(&mut registry, ch_name, cache_url, delta) {
-                                let _ = tx
-                                    .send(ChatEvent::Emotes {
-                                        platform: bks_core::Platform::Twitch,
-                                        emotes: Arc::from(registry.emotes(ch_name)),
-                                    })
-                                    .await;
-                            }
-                        }
+                    if let (Some(delta), Some(live)) = (delta, seventv_live.as_mut()) {
+                        handle_seventv_delta(
+                            bks_core::Platform::Twitch,
+                            &SeventvProvider::new(),
+                            live,
+                            &mut registry,
+                            &[],
+                            delta,
+                            &tx,
+                        )
+                        .await;
                     }
                     continue;
                 }
@@ -755,9 +755,17 @@ pub async fn run_twitch(
                 // (text-only — they aren't shown in chat).
                 if seventv_live.is_none() {
                     if let Some(st_meta) = SeventvProvider::new().cached_channel_meta(&meta.id) {
-                        let reg =
-                            bks_emotes::register_emote_set(st_meta.emote_set_id, delta_tx.clone());
-                        seventv_live = Some((reg, meta.name.clone(), st_meta.cache_url));
+                        let reg = bks_emotes::register_channel(
+                            st_meta.emote_set_id,
+                            st_meta.user_id,
+                            delta_tx.clone(),
+                        );
+                        seventv_live = Some(SeventvLiveState {
+                            reg,
+                            channel_name: meta.name.clone(),
+                            channel_id: meta.id.clone(),
+                            cache_url: st_meta.cache_url,
+                        });
                     }
                 }
                 let _ = tx
@@ -1177,7 +1185,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
     let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
     let mut seen_native_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<bks_emotes::EmoteSetDelta>(64);
-    let mut seventv_live: Option<(bks_emotes::SeventvRegistration, String, String)> = None;
+    let mut seventv_live: Option<SeventvLiveState> = None;
 
     let mut stream = match source.join(&channel).await {
         Ok(stream) => stream,
@@ -1196,13 +1204,17 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 None => break,
             },
             delta = delta_rx.recv() => {
-                if let Some(delta) = delta {
-                    if let Some((_, ch_name, cache_url)) = seventv_live.as_ref() {
-                        if apply_seventv_delta(&mut registry, ch_name, cache_url, delta) {
-                            let merged = merge_picker_emotes(&registry, ch_name, &native_emotes);
-                            emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
-                        }
-                    }
+                if let (Some(delta), Some(live)) = (delta, seventv_live.as_mut()) {
+                    handle_seventv_delta(
+                        bks_core::Platform::Kick,
+                        &SeventvProvider::for_kick(),
+                        live,
+                        &mut registry,
+                        &native_emotes,
+                        delta,
+                        &tx,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -1230,7 +1242,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 {
                     let ch = seventv_live
                         .as_ref()
-                        .map(|(_, c, _)| c.as_str())
+                        .map(|live| live.channel_name.as_str())
                         .unwrap_or(&msg.channel);
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
                     emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
@@ -1250,9 +1262,17 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 if seventv_live.is_none() {
                     if let Some(st_meta) = SeventvProvider::for_kick().cached_channel_meta(&meta.id)
                     {
-                        let reg =
-                            bks_emotes::register_emote_set(st_meta.emote_set_id, delta_tx.clone());
-                        seventv_live = Some((reg, meta.name.clone(), st_meta.cache_url));
+                        let reg = bks_emotes::register_channel(
+                            st_meta.emote_set_id,
+                            st_meta.user_id,
+                            delta_tx.clone(),
+                        );
+                        seventv_live = Some(SeventvLiveState {
+                            reg,
+                            channel_name: meta.name.clone(),
+                            channel_id: meta.id.clone(),
+                            cache_url: st_meta.cache_url,
+                        });
                     }
                 }
                 match native {
@@ -1337,7 +1357,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
     let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
     let mut seen_native_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<bks_emotes::EmoteSetDelta>(64);
-    let mut seventv_live: Option<(bks_emotes::SeventvRegistration, String, String)> = None;
+    let mut seventv_live: Option<SeventvLiveState> = None;
 
     let mut official = OfficialChat::default();
 
@@ -1358,13 +1378,17 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                 None => break,
             },
             delta = delta_rx.recv() => {
-                if let Some(delta) = delta {
-                    if let Some((_, ch_name, cache_url)) = seventv_live.as_ref() {
-                        if apply_seventv_delta(&mut registry, ch_name, cache_url, delta) {
-                            let merged = merge_picker_emotes(&registry, ch_name, &native_emotes);
-                            emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
-                        }
-                    }
+                if let (Some(delta), Some(live)) = (delta, seventv_live.as_mut()) {
+                    handle_seventv_delta(
+                        bks_core::Platform::YouTube,
+                        &SeventvProvider::for_youtube(),
+                        live,
+                        &mut registry,
+                        &native_emotes,
+                        delta,
+                        &tx,
+                    )
+                    .await;
                 }
                 continue;
             }
@@ -1417,7 +1441,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                 {
                     let ch = seventv_live
                         .as_ref()
-                        .map(|(_, c, _)| c.as_str())
+                        .map(|live| live.channel_name.as_str())
                         .unwrap_or(&msg.channel);
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
                     emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
@@ -1440,9 +1464,17 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                     if let Some(st_meta) =
                         SeventvProvider::for_youtube().cached_channel_meta(&meta.id)
                     {
-                        let reg =
-                            bks_emotes::register_emote_set(st_meta.emote_set_id, delta_tx.clone());
-                        seventv_live = Some((reg, meta.name.clone(), st_meta.cache_url));
+                        let reg = bks_emotes::register_channel(
+                            st_meta.emote_set_id,
+                            st_meta.user_id,
+                            delta_tx.clone(),
+                        );
+                        seventv_live = Some(SeventvLiveState {
+                            reg,
+                            channel_name: meta.name.clone(),
+                            channel_id: meta.id.clone(),
+                            cache_url: st_meta.cache_url,
+                        });
                     }
                 }
                 let merged = merge_picker_emotes(&registry, &meta.name, &native_emotes);
@@ -1839,28 +1871,130 @@ async fn load_globals(providers: Vec<Box<dyn EmoteProvider>>) -> GlobalMap {
     registry.globals()
 }
 
+struct SeventvLiveState {
+    reg: bks_emotes::SeventvRegistration,
+    channel_name: String,
+    channel_id: String,
+    cache_url: String,
+}
+
+fn format_seventv_added(emote_name: &str, actor: Option<&str>) -> String {
+    match actor {
+        Some(actor) => format!("[7TV] {actor} added emote {emote_name}"),
+        None => format!("[7TV] Added emote {emote_name}"),
+    }
+}
+
+fn format_seventv_removed(emote_name: Option<&str>, actor: Option<&str>) -> String {
+    match (actor, emote_name) {
+        (Some(actor), Some(name)) => format!("[7TV] {actor} removed emote {name}"),
+        (Some(actor), None) => format!("[7TV] {actor} removed an emote"),
+        (None, Some(name)) => format!("[7TV] Removed emote {name}"),
+        (None, None) => "[7TV] Removed an emote".to_string(),
+    }
+}
+
+fn format_seventv_renamed(old_name: Option<&str>, new_name: &str, actor: Option<&str>) -> String {
+    match (actor, old_name) {
+        (Some(actor), Some(old)) => format!("[7TV] {actor} renamed emote {old} → {new_name}"),
+        (Some(actor), None) => format!("[7TV] {actor} renamed an emote to {new_name}"),
+        (None, Some(old)) => format!("[7TV] Renamed emote {old} → {new_name}"),
+        (None, None) => format!("[7TV] Renamed an emote to {new_name}"),
+    }
+}
+
+fn format_seventv_set_switched(set_name: Option<&str>, actor: Option<&str>) -> String {
+    match (actor, set_name.filter(|s| !s.is_empty())) {
+        (Some(actor), Some(name)) => format!("[7TV] {actor} switched emote set to {name}"),
+        (Some(actor), None) => format!("[7TV] {actor} switched emote set"),
+        (None, Some(name)) => format!("[7TV] Switched emote set to {name}"),
+        (None, None) => "[7TV] Switched emote set".to_string(),
+    }
+}
+
 fn apply_seventv_delta(
     registry: &mut EmoteRegistry,
     channel: &str,
     cache_url: &str,
     delta: bks_emotes::EmoteSetDelta,
-) -> bool {
-    let changed = match delta {
-        bks_emotes::EmoteSetDelta::Added(emote) => {
+) -> Option<String> {
+    let notice = match delta {
+        bks_emotes::EmoteSetDelta::Added { emote, actor } => {
+            let notice = format_seventv_added(&emote.name, actor.as_deref());
             registry.upsert_channel_emote(channel, emote);
-            true
+            Some(notice)
         }
-        bks_emotes::EmoteSetDelta::Removed { id } => {
-            registry.remove_channel_emote_by_id(channel, "7TV", &id)
-        }
-        bks_emotes::EmoteSetDelta::Renamed { id, new_name } => {
-            registry.rename_channel_emote_by_id(channel, "7TV", &id, &new_name)
-        }
+        bks_emotes::EmoteSetDelta::Removed { id, name, actor } => registry
+            .remove_channel_emote_by_id(channel, "7TV", &id)
+            .map(|removed_name| {
+                let shown = name.as_deref().or(Some(removed_name.as_str()));
+                format_seventv_removed(shown, actor.as_deref())
+            }),
+        bks_emotes::EmoteSetDelta::Renamed {
+            id,
+            old_name,
+            new_name,
+            actor,
+        } => registry
+            .rename_channel_emote_by_id(channel, "7TV", &id, &new_name)
+            .map(|prev_name| {
+                let shown = old_name.as_deref().or(Some(prev_name.as_str()));
+                format_seventv_renamed(shown, &new_name, actor.as_deref())
+            }),
+        bks_emotes::EmoteSetDelta::SetSwitched { .. } => None,
     };
-    if changed {
+    if notice.is_some() {
         bks_emotes::invalidate_url(cache_url);
     }
-    changed
+    notice
+}
+
+async fn handle_seventv_delta(
+    platform: bks_core::Platform,
+    provider: &SeventvProvider,
+    live: &mut SeventvLiveState,
+    registry: &mut EmoteRegistry,
+    native_emotes: &[Arc<bks_core::Emote>],
+    delta: bks_emotes::EmoteSetDelta,
+    tx: &Sink,
+) {
+    match delta {
+        bks_emotes::EmoteSetDelta::SetSwitched {
+            new_set_id: _,
+            new_set_name,
+            actor,
+        } => {
+            bks_emotes::invalidate_url(&live.cache_url);
+            provider.invalidate_channel_meta(&live.channel_id);
+            let Ok((emotes, meta)) = provider.load_channel_meta(&live.channel_id).await else {
+                return;
+            };
+            let fetched_set_id = meta.as_ref().and_then(|m| m.emote_set_id.clone());
+            if fetched_set_id.as_deref() == live.reg.emote_set_id() {
+                return;
+            }
+            let set_name = new_set_name.or_else(|| meta.and_then(|m| m.emote_set_name));
+            registry.replace_provider_channel_emotes(&live.channel_name, "7TV", emotes);
+            live.reg.switch_emote_set(fetched_set_id);
+            let merged = merge_picker_emotes(registry, &live.channel_name, native_emotes);
+            emit_emotes(platform, merged, tx).await;
+            if crate::settings::show_7tv_emote_notices() {
+                let notice = format_seventv_set_switched(set_name.as_deref(), actor.as_deref());
+                let _ = tx.send(ChatEvent::Notice(notice)).await;
+            }
+        }
+        other => {
+            if let Some(notice) =
+                apply_seventv_delta(registry, &live.channel_name, &live.cache_url, other)
+            {
+                let merged = merge_picker_emotes(registry, &live.channel_name, native_emotes);
+                emit_emotes(platform, merged, tx).await;
+                if crate::settings::show_7tv_emote_notices() {
+                    let _ = tx.send(ChatEvent::Notice(notice)).await;
+                }
+            }
+        }
+    }
 }
 
 fn merge_picker_emotes(
@@ -1868,6 +2002,9 @@ fn merge_picker_emotes(
     channel: &str,
     native: &[Arc<bks_core::Emote>],
 ) -> Arc<[Arc<bks_core::Emote>]> {
+    if native.is_empty() {
+        return Arc::from(registry.emotes(channel));
+    }
     let mut out = registry.emotes(channel);
     let mut seen: std::collections::HashSet<String> = out.iter().map(|e| e.name.clone()).collect();
     for emote in native {
@@ -2261,5 +2398,136 @@ mod cosmetics_queue_tests {
         queue.enqueue("first", Platform::Twitch);
         assert_eq!(rx.try_recv().unwrap().0, "first");
         assert_eq!(queue.seen.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod seventv_notice_tests {
+    use super::*;
+
+    fn stv_emote(id: &str, name: &str) -> bks_core::Emote {
+        bks_core::Emote {
+            id: id.into(),
+            name: name.into(),
+            url: format!("https://cdn.7tv.app/emote/{id}/1x.webp"),
+            animated: false,
+            tooltip: bks_core::EmoteTooltip {
+                provider: "7TV".into(),
+                author: None,
+            },
+        }
+    }
+
+    #[test]
+    fn notice_formatting_handles_actors_names_and_fallbacks() {
+        assert_eq!(
+            format_seventv_added("catJam", Some("Mod")),
+            "[7TV] Mod added emote catJam"
+        );
+        assert_eq!(
+            format_seventv_added("catJam", None),
+            "[7TV] Added emote catJam"
+        );
+        assert_eq!(
+            format_seventv_removed(Some("Old"), Some("Mod")),
+            "[7TV] Mod removed emote Old"
+        );
+        assert_eq!(
+            format_seventv_removed(None, Some("Mod")),
+            "[7TV] Mod removed an emote"
+        );
+        assert_eq!(
+            format_seventv_removed(Some("Old"), None),
+            "[7TV] Removed emote Old"
+        );
+        assert_eq!(format_seventv_removed(None, None), "[7TV] Removed an emote");
+        assert_eq!(
+            format_seventv_renamed(Some("Before"), "After", Some("Mod")),
+            "[7TV] Mod renamed emote Before → After"
+        );
+        assert_eq!(
+            format_seventv_renamed(None, "After", Some("Mod")),
+            "[7TV] Mod renamed an emote to After"
+        );
+        assert_eq!(
+            format_seventv_renamed(Some("Before"), "After", None),
+            "[7TV] Renamed emote Before → After"
+        );
+        assert_eq!(
+            format_seventv_renamed(None, "After", None),
+            "[7TV] Renamed an emote to After"
+        );
+        assert_eq!(
+            format_seventv_set_switched(Some("Winter"), Some("Streamer")),
+            "[7TV] Streamer switched emote set to Winter"
+        );
+        assert_eq!(
+            format_seventv_set_switched(None, Some("Streamer")),
+            "[7TV] Streamer switched emote set"
+        );
+        assert_eq!(
+            format_seventv_set_switched(Some("Winter"), None),
+            "[7TV] Switched emote set to Winter"
+        );
+        assert_eq!(
+            format_seventv_set_switched(None, None),
+            "[7TV] Switched emote set"
+        );
+    }
+
+    #[test]
+    fn apply_seventv_delta_updates_registry_and_falls_back_to_cached_names() {
+        let mut reg = EmoteRegistry::new();
+        let notice = apply_seventv_delta(
+            &mut reg,
+            "chan",
+            "https://7tv.io/v3/users/twitch/1",
+            bks_emotes::EmoteSetDelta::Added {
+                emote: stv_emote("e1", "catJam"),
+                actor: Some("Alice".into()),
+            },
+        );
+        assert_eq!(notice.as_deref(), Some("[7TV] Alice added emote catJam"));
+
+        let notice = apply_seventv_delta(
+            &mut reg,
+            "chan",
+            "https://7tv.io/v3/users/twitch/1",
+            bks_emotes::EmoteSetDelta::Renamed {
+                id: "e1".into(),
+                old_name: None,
+                new_name: "catJAM".into(),
+                actor: None,
+            },
+        );
+        assert_eq!(
+            notice.as_deref(),
+            Some("[7TV] Renamed emote catJam → catJAM")
+        );
+
+        let notice = apply_seventv_delta(
+            &mut reg,
+            "chan",
+            "https://7tv.io/v3/users/twitch/1",
+            bks_emotes::EmoteSetDelta::Removed {
+                id: "e1".into(),
+                name: None,
+                actor: Some("Bob".into()),
+            },
+        );
+        assert_eq!(notice.as_deref(), Some("[7TV] Bob removed emote catJAM"));
+
+        // Removing an absent id emits no notice.
+        let missing = apply_seventv_delta(
+            &mut reg,
+            "chan",
+            "https://7tv.io/v3/users/twitch/1",
+            bks_emotes::EmoteSetDelta::Removed {
+                id: "missing".into(),
+                name: Some("Ghost".into()),
+                actor: Some("Bob".into()),
+            },
+        );
+        assert!(missing.is_none());
     }
 }
