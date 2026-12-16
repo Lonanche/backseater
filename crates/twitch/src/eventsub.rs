@@ -429,15 +429,17 @@ fn automod_held(event: &Value) -> Option<ChatEvent> {
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|t| t.with_timezone(&Utc))
         .unwrap_or_else(Utc::now);
-    Some(ChatEvent::AutoModHeld {
-        platform: Platform::Twitch,
-        historical: false,
-        message_id,
-        user: name_of(event, "user_name", "user_login"),
-        text,
-        reason,
-        timestamp,
-    })
+    Some(ChatEvent::AutoModHeld(Box::new(
+        bks_platform::AutoModHeldEvent {
+            platform: Platform::Twitch,
+            historical: false,
+            message_id,
+            user: name_of(event, "user_name", "user_login"),
+            text,
+            reason,
+            timestamp,
+        },
+    )))
 }
 
 /// "automod: swearing, level 4" / "blocked term" — why the message was held.
@@ -553,7 +555,6 @@ fn suspicious_message(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
             // fallback color applies, same as a colorless IRC chatter.
             color: None,
             badges: Vec::new(),
-            paint: None,
             user_id: event["user_id"].as_str().unwrap_or_default().to_string(),
         },
         raw_text: text,
@@ -569,7 +570,7 @@ fn suspicious_message(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
         platform: Platform::Twitch,
         status,
         detail: suspicious_detail(event),
-        message: Box::new(message),
+        message: std::sync::Arc::new(message),
     })
 }
 
@@ -777,17 +778,11 @@ mod tests {
             "held_at": "2026-07-03T12:00:00Z",
         });
         match automod_held(&event) {
-            Some(ChatEvent::AutoModHeld {
-                message_id,
-                user,
-                text,
-                reason,
-                ..
-            }) => {
-                assert_eq!(message_id, "msg-1");
-                assert_eq!(user, "Chatter");
-                assert_eq!(text, "bad words here");
-                assert_eq!(reason, "automod: swearing, level 4");
+            Some(ChatEvent::AutoModHeld(ev)) => {
+                assert_eq!(ev.message_id, "msg-1");
+                assert_eq!(ev.user, "Chatter");
+                assert_eq!(ev.text, "bad words here");
+                assert_eq!(ev.reason, "automod: swearing, level 4");
             }
             other => panic!("expected AutoModHeld, got {other:?}"),
         }
@@ -803,7 +798,7 @@ mod tests {
             "blocked_term": { "terms_found": [] },
         });
         match automod_held(&event) {
-            Some(ChatEvent::AutoModHeld { reason, .. }) => assert_eq!(reason, "blocked term"),
+            Some(ChatEvent::AutoModHeld(ev)) => assert_eq!(ev.reason, "blocked term"),
             other => panic!("expected AutoModHeld, got {other:?}"),
         }
     }
@@ -934,8 +929,8 @@ mod tests {
             panic!("expected suspicious message");
         };
         assert!(
-            matches!(&message.elements[..], [bks_core::MessageElement::Gif { id, url, text }]
-            if id == "hi" && url.ends_with("?cid=keep") && text == "[Hi]")
+            matches!(&message.elements[..], [bks_core::MessageElement::Gif(gif)]
+            if gif.id == "hi" && gif.url.ends_with("?cid=keep") && gif.text == "[Hi]")
         );
     }
 

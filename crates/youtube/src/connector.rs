@@ -219,7 +219,7 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
         return Ok(Outcome::Stopped);
     }
     let _ = tx
-        .send(ChatEvent::Live {
+        .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
             platform: Platform::YouTube,
             historical: false,
             live: true,
@@ -230,7 +230,7 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
             // The stream's own watch link — a YouTube live is a specific video, so
             // the tab tooltip can open it directly instead of the channel page.
             link: Some(format!("https://www.youtube.com/watch?v={video_id}")),
-        })
+        })))
         .await;
 
     // The send/moderate actions target this video's chat (cleared on drop too,
@@ -635,7 +635,7 @@ fn viewership_count(resp: &Value) -> Option<u64> {
 /// An offline `Live` event (title/start cleared), carrying the most recent past
 /// stream for the tooltip's "last live …" line when known.
 fn offline_live(last_stream: Option<bks_platform::LastStream>) -> ChatEvent {
-    ChatEvent::Live {
+    ChatEvent::Live(Box::new(bks_platform::LiveEvent {
         platform: Platform::YouTube,
         historical: false,
         live: false,
@@ -644,7 +644,7 @@ fn offline_live(last_stream: Option<bks_platform::LastStream>) -> ChatEvent {
         started_at: None,
         last_stream,
         link: None,
-    }
+    }))
 }
 
 /// Sleeps `delay`, returning `true` when the UI has dropped the stream (checked

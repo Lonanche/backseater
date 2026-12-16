@@ -17,22 +17,75 @@ use serde::Deserialize;
 const IVR_GLOBAL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/global";
 const IVR_CHANNEL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/channel";
 
-/// One resolved badge: its image URL and human-readable title (e.g. "Subscriber",
-/// "Moderator", "VIP"), the latter shown as the hover tooltip.
-#[derive(Debug, Clone)]
-struct BadgeInfo {
-    url: String,
-    title: String,
+/// Maps `"set-id/version"` (as it appears in the IRC `badges` tag) to shared
+/// [`bks_core::Badge`] definitions.
+#[derive(Debug, Default)]
+pub struct BadgeMap {
+    defs: HashMap<String, Arc<bks_core::Badge>>,
+    /// Memoized fallback badges (e.g. `subscriber/117` -> `subscriber/72` URL,
+    /// `subscriber/3003` -> `subscriber/3` URL + Tier 3 title) so high-traffic
+    /// fallbacks share a single `Arc<Badge>` and never allocate per message.
+    resolved: std::sync::Mutex<HashMap<String, Arc<bks_core::Badge>>>,
 }
 
-/// Maps `"set-id/version"` (as it appears in the IRC `badges` tag) to a badge's
-/// image URL and title.
-#[derive(Debug, Default, Clone)]
-pub struct BadgeMap(HashMap<String, BadgeInfo>);
+impl Clone for BadgeMap {
+    fn clone(&self) -> Self {
+        Self {
+            defs: self.defs.clone(),
+            resolved: std::sync::Mutex::default(),
+        }
+    }
+}
+
+fn format_subscriber_title(base_title: &str, tier: Option<u64>) -> String {
+    match tier {
+        Some(tier @ (2 | 3)) => {
+            let title = if base_title.is_empty() {
+                "Subscriber"
+            } else {
+                base_title
+            };
+            format!("{title} · Tier {tier}")
+        }
+        _ => base_title.to_string(),
+    }
+}
 
 impl BadgeMap {
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.defs.is_empty()
+    }
+
+    /// Resolves an IRC badge id like `"subscriber/6"` to a shared [`bks_core::Badge`].
+    ///
+    /// Exact matches return directly from the static definition map with no locking.
+    /// Subscriber tier fallbacks (e.g. `subscriber/117` or `subscriber/3003`) are
+    /// resolved once and cached so repeated messages share the same `Arc<Badge>`.
+    pub fn resolve(&self, set_and_version: &str) -> Option<Arc<bks_core::Badge>> {
+        if let Some(exact) = self.defs.get(set_and_version) {
+            return Some(Arc::clone(exact));
+        }
+        let version = set_and_version
+            .strip_prefix("subscriber/")?
+            .parse::<u64>()
+            .ok()?;
+        if let Some(cached) = self.resolved.lock().unwrap().get(set_and_version).cloned() {
+            return Some(cached);
+        }
+        let base = self.best_subscriber_tier(version)?;
+        let badge = Arc::new(bks_core::Badge {
+            id: set_and_version.to_string(),
+            url: base.url.clone(),
+            title: Some(format_subscriber_title(
+                base.title.as_deref().unwrap_or_default(),
+                Some(version / 1000),
+            )),
+        });
+        self.resolved
+            .lock()
+            .unwrap()
+            .insert(set_and_version.to_string(), Arc::clone(&badge));
+        Some(badge)
     }
 
     /// The image URL for an IRC badge id like `"subscriber/6"`, if known.
@@ -49,29 +102,13 @@ impl BadgeMap {
     /// The hover title, including Tier 2/3 for subscriber badges. The base title
     /// follows the image fallback; the subscription tier comes from the IRC id.
     pub fn title(&self, set_and_version: &str) -> Option<String> {
-        let title = &self.lookup(set_and_version)?.title;
-        // Subscriber versions encode the paid tier in the thousands (e.g. 3072).
-        let tier = set_and_version
-            .strip_prefix("subscriber/")
-            .and_then(|version| version.parse::<u64>().ok())
-            .map(|version| version / 1000);
-        match tier {
-            Some(tier @ (2 | 3)) => {
-                let title = if title.is_empty() {
-                    "Subscriber"
-                } else {
-                    title
-                };
-                Some(format!("{title} · Tier {tier}"))
-            }
-            _ => Some(title.clone()),
-        }
+        self.resolve(set_and_version).and_then(|b| b.title.clone())
     }
 
-    /// Resolves a badge id to its info: exact match, else (for subscribers) the
-    /// nearest lower defined tier. The single resolution path behind `url`/`title`.
-    fn lookup(&self, set_and_version: &str) -> Option<&BadgeInfo> {
-        if let Some(info) = self.0.get(set_and_version) {
+    /// Resolves a badge id to its backing definition: exact match, else (for
+    /// subscribers) the nearest lower defined tier.
+    fn lookup(&self, set_and_version: &str) -> Option<&bks_core::Badge> {
+        if let Some(info) = self.defs.get(set_and_version) {
             return Some(info);
         }
         let months = set_and_version
@@ -84,15 +121,16 @@ impl BadgeMap {
     /// `version` within the same tier (`version / 1000`, where Tier 1 = 0,
     /// Tier 2 = 2, Tier 3 = 3), falling back to Tier 1 (`0`) when a channel
     /// defines no badges for Tier 2/3.
-    fn best_subscriber_tier(&self, version: u64) -> Option<&BadgeInfo> {
+    fn best_subscriber_tier(&self, version: u64) -> Option<&bks_core::Badge> {
         let tier = version / 1000;
         let months = version % 1000;
         let best_in_tier = |target_tier: u64| {
-            self.0
+            self.defs
                 .iter()
                 .filter_map(|(key, info)| {
                     let v = key.strip_prefix("subscriber/")?.parse::<u64>().ok()?;
-                    (v / 1000 == target_tier && v % 1000 <= months).then_some((v % 1000, info))
+                    (v / 1000 == target_tier && v % 1000 <= months)
+                        .then_some((v % 1000, info.as_ref()))
                 })
                 .max_by_key(|(m, _)| *m)
                 .map(|(_, info)| info)
@@ -106,6 +144,7 @@ impl BadgeMap {
     /// Later calls overwrite earlier keys, so extending with channel badges after
     /// globals lets the channel set win.
     fn extend_sets(&mut self, sets: &[IvrBadgeSet]) {
+        self.resolved.lock().unwrap().clear();
         let prefer_2x = bks_core::preferred_scale() >= 2;
         for set in sets {
             for version in &set.versions {
@@ -116,13 +155,18 @@ impl BadgeMap {
                 };
                 if let Some(url) = first.as_deref().or(second.as_deref()) {
                     if !url.is_empty() {
-                        let title = version.title.clone().unwrap_or_default();
-                        self.0.insert(
-                            format!("{}/{}", set.set_id, version.id),
-                            BadgeInfo {
+                        let base_title = version.title.as_deref().unwrap_or_default();
+                        let tier = (set.set_id == "subscriber")
+                            .then(|| version.id.parse::<u64>().ok().map(|v| v / 1000))
+                            .flatten();
+                        let id = format!("{}/{}", set.set_id, version.id);
+                        self.defs.insert(
+                            id.clone(),
+                            Arc::new(bks_core::Badge {
+                                id,
                                 url: url.to_string(),
-                                title,
-                            },
+                                title: Some(format_subscriber_title(base_title, tier)),
+                            }),
                         );
                     }
                 }

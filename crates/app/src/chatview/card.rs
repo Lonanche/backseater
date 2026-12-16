@@ -859,7 +859,7 @@ impl RecentMessages {
             .enumerate()
             .rev()
             .filter_map(|(index, row)| match row {
-                Row::Message { msg } if Self::matches(card, msg) => Some((index, msg.clone())),
+                Row::Message { msg, .. } if Self::matches(card, msg) => Some((index, msg.clone())),
                 _ => None,
             })
             .take(USERCARD_MESSAGES)
@@ -946,7 +946,6 @@ mod tests {
                 user_id: "42".into(),
                 color: None,
                 badges: Vec::new(),
-                paint: None,
             },
             raw_text: id.into(),
             elements: Vec::new(),
@@ -1077,11 +1076,13 @@ mod tests {
             visual.update(|_, cx| {
                 channel.update(cx, |channel, cx| {
                     channel.push(
-                        bks_platform::ChatEvent::ModStatus {
-                            platform: Platform::Kick,
-                            is_mod,
-                            is_broadcaster: false,
-                        },
+                        crate::source_hub::DeliveredEvent::live(
+                            bks_platform::ChatEvent::ModStatus {
+                                platform: Platform::Kick,
+                                is_mod,
+                                is_broadcaster: false,
+                            },
+                        ),
                         cx,
                     );
                 });

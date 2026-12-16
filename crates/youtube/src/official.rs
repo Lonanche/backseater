@@ -595,7 +595,7 @@ fn convert(
             match message(source, &id, &author, &text, timestamp, history) {
                 Some(msg) => {
                     crate::seen::record_official(&msg, roles(&author));
-                    vec![ChatEvent::Message(Box::new(msg))]
+                    vec![ChatEvent::Message(std::sync::Arc::new(msg))]
                 }
                 None => Vec::new(),
             }
@@ -672,8 +672,8 @@ fn convert(
                 None,
                 history,
             );
-            if let Some(ChatEvent::Event { details, .. }) = events.first_mut() {
-                details.gift_count = Some(count);
+            if let Some(ChatEvent::Event(ev)) = events.first_mut() {
+                ev.details.gift_count = Some(count);
             }
             events
         }
@@ -730,7 +730,6 @@ fn message(
             display_name: display,
             color,
             badges: Vec::new(),
-            paint: None,
             user_id: author.channel_id.clone().unwrap_or_default(),
         },
         elements,
@@ -755,19 +754,19 @@ fn event(
     if actor.is_empty() {
         return Vec::new();
     }
-    vec![ChatEvent::Event {
+    vec![ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::YouTube,
         kind,
         text: format!("{actor} {detail}"),
         timestamp,
-        message: attached.map(Box::new),
+        message: attached.map(std::sync::Arc::new),
         details: EventDetails {
             actor: Some(actor.to_string()),
             compact: Some(detail),
             historical,
             ..Default::default()
         },
-    }]
+    }))]
 }
 
 /// A ban or timeout: strike the user's lines and say who did it. On YouTube a

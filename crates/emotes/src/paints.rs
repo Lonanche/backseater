@@ -50,7 +50,7 @@ pub fn enabled() -> bool {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cosmetics {
     pub paint: Option<NamePaint>,
-    pub badge: Option<Badge>,
+    pub badge: Option<Arc<Badge>>,
 }
 
 impl Cosmetics {
@@ -121,8 +121,8 @@ fn paint_cache() -> &'static Cache<Option<NamePaint>> {
     CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024)))
 }
 
-fn badge_cache() -> &'static Cache<Option<Badge>> {
-    static CACHE: OnceLock<Cache<Option<Badge>>> = OnceLock::new();
+fn badge_cache() -> &'static Cache<Option<Arc<Badge>>> {
+    static CACHE: OnceLock<Cache<Option<Arc<Badge>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(TimedCache::new(1024)))
 }
 
@@ -258,7 +258,7 @@ async fn paint_def(id: &str) -> Result<Option<NamePaint>, ()> {
         .cloned()
 }
 
-async fn badge_def(id: &str) -> Result<Option<Badge>, ()> {
+async fn badge_def(id: &str) -> Result<Option<Arc<Badge>>, ()> {
     cache_cell(badge_cache(), id)
         .get_or_try_init(|| async {
             let parsed = fetch_cosmetics_batch(&[id]).await.map_err(|err| {
@@ -413,13 +413,13 @@ fn parse_paint(raw: RawPaint) -> Option<NamePaint> {
 
 /// Converts a raw 7TV badge to a [`Badge`], picking the largest WEBP image. A
 /// badge with no renderable image is dropped.
-fn parse_badge(raw: RawBadge) -> Option<Badge> {
+fn parse_badge(raw: RawBadge) -> Option<Arc<Badge>> {
     let url = largest_url(&raw.host, "WEBP").or_else(|| largest_url(&raw.host, "PNG"))?;
-    Some(Badge {
+    Some(Arc::new(Badge {
         id: format!("7tv:{}", raw.id),
         url,
         title: Some(raw.tooltip.unwrap_or(raw.name)),
-    })
+    }))
 }
 
 #[cfg(test)]

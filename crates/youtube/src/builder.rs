@@ -31,12 +31,12 @@ pub(crate) const MEMBER_NAME_COLOR: Color = Color::rgb(43, 166, 64);
 /// The result of parsing one chat item: a chat message, a highlighted event, or
 /// nothing (an item kind we don't render).
 pub enum ParsedItem {
-    Message(Box<Message>),
+    Message(Arc<Message>),
     Event {
         kind: EventKind,
         text: String,
         timestamp: chrono::DateTime<chrono::Utc>,
-        message: Option<Box<Message>>,
+        message: Option<Arc<Message>>,
         /// Compact events-panel actor (bold name), if the event has a structured
         /// form; `None` falls the panel back to `text`.
         actor: Option<String>,
@@ -82,7 +82,7 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
     let raw_text = elements_to_text(&elements);
     let timestamp = parse_timestamp_usec(&str_field(r, "timestampUsec"));
 
-    ParsedItem::Message(Box::new(Message {
+    ParsedItem::Message(Arc::new(Message {
         id,
         platform: Platform::YouTube,
         channel: channel.to_string(),
@@ -124,7 +124,6 @@ fn build_author(r: &Value, display_name: String, color: Option<Color>) -> Author
         color,
         badges,
         user_id: str_field(r, "authorExternalChannelId"),
-        paint: None,
     }
 }
 
@@ -159,7 +158,7 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
         None
     } else {
         let raw_text = elements_to_text(&elements);
-        Some(Box::new(Message {
+        Some(Arc::new(Message {
             id: str_field(r, "id"),
             platform: Platform::YouTube,
             channel: String::new(),
@@ -394,7 +393,7 @@ fn emoji_fallback_text(emoji: &Value) -> String {
 /// `None` for icon-only mod/owner badges we don't bundle) and whether it's a
 /// membership badge (drives the member name color).
 struct AuthorBadge {
-    badge: Option<Badge>,
+    badge: Option<Arc<Badge>>,
     membership: bool,
 }
 
@@ -413,10 +412,12 @@ fn author_badges(r: &Value) -> Vec<AuthorBadge> {
             // Membership badges carry a custom thumbnail image; mod/owner/verified
             // are icon-only (`icon.iconType`) which we don't have art for yet.
             let membership = !renderer["customThumbnail"].is_null();
-            let badge = best_thumbnail(&renderer["customThumbnail"]).map(|url| Badge {
-                id: format!("member/{tooltip}"),
-                url,
-                title: (!tooltip.is_empty()).then(|| tooltip.clone()),
+            let badge = best_thumbnail(&renderer["customThumbnail"]).map(|url| {
+                Arc::new(Badge {
+                    id: format!("member/{tooltip}"),
+                    url,
+                    title: (!tooltip.is_empty()).then(|| tooltip.clone()),
+                })
             });
             Some(AuthorBadge { badge, membership })
         })
@@ -494,13 +495,12 @@ fn elements_to_text(elements: &[MessageElement]) -> String {
         match el {
             MessageElement::Text { text, .. } => out.push_str(text),
             MessageElement::Emote(e) => out.push_str(&e.name),
-            MessageElement::Gif { text, .. } => out.push_str(text),
+            MessageElement::Gif(gif) => out.push_str(&gif.text),
             MessageElement::Mention { login } => {
                 out.push('@');
                 out.push_str(login);
             }
-            MessageElement::Link { text, .. } => out.push_str(text),
-            MessageElement::Badge(_) => {}
+            MessageElement::Link(link) => out.push_str(link.display()),
         }
     }
     out
@@ -548,9 +548,9 @@ pub fn item_to_event(channel: &str, item: &Value) -> Option<ChatEvent> {
             // The attached message is built without channel context in
             // `build_item`; fill it in here (it's stored on each row).
             if let Some(msg) = message.as_mut() {
-                msg.channel = channel.to_string();
+                Arc::make_mut(msg).channel = channel.to_string();
             }
-            Some(ChatEvent::Event {
+            Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                 platform: Platform::YouTube,
                 kind,
                 text,
@@ -561,7 +561,7 @@ pub fn item_to_event(channel: &str, item: &Value) -> Option<ChatEvent> {
                     compact,
                     ..Default::default()
                 },
-            })
+            })))
         }
         ParsedItem::Ignored => None,
     }
@@ -577,7 +577,7 @@ mod tests {
             .map(|e| match e {
                 MessageElement::Text { text, .. } => format!("T:{text}"),
                 MessageElement::Emote(em) => format!("E:{}:{}", em.name, em.id),
-                MessageElement::Link { text, .. } => format!("L:{text}"),
+                MessageElement::Link(link) => format!("L:{}", link.display()),
                 _ => "?".into(),
             })
             .collect()

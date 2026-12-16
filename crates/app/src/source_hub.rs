@@ -4,14 +4,143 @@
 //! warning and a fresh snapshot, while other feeds continue receiving events.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bks_platform::ChatEvent;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 
 const HISTORY_CAPACITY: usize = 1000;
 const STATE_CAPACITY: usize = 4096;
 const BROADCAST_CAPACITY: usize = 2048;
+
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveredEvent {
+    pub event: Arc<ChatEvent>,
+    pub historical: bool,
+}
+
+impl DeliveredEvent {
+    pub(crate) fn live(event: ChatEvent) -> Self {
+        Self {
+            event: Arc::new(event),
+            historical: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn historical(event: ChatEvent) -> Self {
+        Self {
+            event: Arc::new(event),
+            historical: true,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CloseSignal {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl CloseSignal {
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn closed(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_closed() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum EventSink {
+    Hub {
+        hub: Arc<SourceHub>,
+        signal: Arc<CloseSignal>,
+    },
+    Channel(smol::channel::Sender<DeliveredEvent>),
+}
+
+impl From<smol::channel::Sender<DeliveredEvent>> for EventSink {
+    fn from(tx: smol::channel::Sender<DeliveredEvent>) -> Self {
+        Self::Channel(tx)
+    }
+}
+
+impl EventSink {
+    pub(crate) fn is_closed(&self) -> bool {
+        match self {
+            Self::Hub { signal, .. } => signal.is_closed(),
+            Self::Channel(tx) => tx.is_closed(),
+        }
+    }
+
+    pub(crate) async fn closed(&self) {
+        match self {
+            Self::Hub { signal, .. } => signal.closed().await,
+            Self::Channel(tx) => tx.closed().await,
+        }
+    }
+
+    pub(crate) async fn send(&self, event: ChatEvent) -> Result<(), ()> {
+        match self {
+            Self::Hub { hub, signal } => {
+                if signal.is_closed() {
+                    Err(())
+                } else {
+                    hub.publish(event);
+                    Ok(())
+                }
+            }
+            Self::Channel(tx) => tx.send(DeliveredEvent::live(event)).await.map_err(|_| ()),
+        }
+    }
+
+    pub(crate) fn try_send(
+        &self,
+        event: ChatEvent,
+    ) -> Result<(), smol::channel::TrySendError<DeliveredEvent>> {
+        match self {
+            Self::Hub { hub, signal } => {
+                if signal.is_closed() {
+                    Err(smol::channel::TrySendError::Closed(DeliveredEvent::live(
+                        event,
+                    )))
+                } else {
+                    hub.publish(event);
+                    Ok(())
+                }
+            }
+            Self::Channel(tx) => tx.try_send(DeliveredEvent::live(event)),
+        }
+    }
+
+    pub(crate) async fn send_delivered(&self, delivered: DeliveredEvent) -> Result<(), ()> {
+        match self {
+            Self::Hub { hub, signal } => {
+                if signal.is_closed() {
+                    Err(())
+                } else {
+                    hub.publish_arc(delivered.event);
+                    Ok(())
+                }
+            }
+            Self::Channel(tx) => tx.send(delivered).await.map_err(|_| ()),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct SourceEvent {
@@ -88,16 +217,20 @@ impl SourceHub {
         if let ChatEvent::ClearChat { timestamp, .. } = &mut event {
             timestamp.get_or_insert_with(chrono::Utc::now);
         }
-        let key = match &event {
+        self.publish_arc(Arc::new(event));
+    }
+
+    pub fn publish_arc(&self, event: Arc<ChatEvent>) {
+        let key = match event.as_ref() {
             ChatEvent::Channel(_) => Some(StateKey::Channel),
             ChatEvent::Emotes { .. } => Some(StateKey::Emotes),
-            ChatEvent::Live { .. } => Some(StateKey::Live),
+            ChatEvent::Live(_) => Some(StateKey::Live),
             ChatEvent::Viewers { .. } => Some(StateKey::Viewers),
             ChatEvent::ChatModes { .. } => Some(StateKey::Modes),
             ChatEvent::ModStatus { .. } => Some(StateKey::ModStatus),
             ChatEvent::ModFeed { .. } => Some(StateKey::ModFeed),
             ChatEvent::PinMessage { .. } | ChatEvent::UnpinMessage { .. } => Some(StateKey::Pin),
-            ChatEvent::Cosmetics { user_id, .. } => Some(StateKey::Cosmetics(user_id.clone())),
+            ChatEvent::Cosmetics(c) => Some(StateKey::Cosmetics(c.user_id.clone())),
             ChatEvent::DeleteMessage { message_id, .. } => {
                 Some(StateKey::Deleted(message_id.clone()))
             }
@@ -112,7 +245,7 @@ impl SourceHub {
         inner.sequence += 1;
         let event = SourceEvent {
             sequence: inner.sequence,
-            event: Arc::new(event),
+            event,
         };
         if let Some(key) = key {
             inner.state.insert(key, event.clone());
@@ -170,38 +303,13 @@ impl SourceHub {
     }
 }
 
-/// Seeded rows predate this feed's subscription. Keep notifications and generic
-/// moderation notices silent, matching a connector's normal join backlog.
-/// Actionable source errors are retained unchanged and may mark a tab unread.
-pub(crate) fn historical(event: &ChatEvent) -> ChatEvent {
-    let mut event = event.clone();
-    match &mut event {
-        ChatEvent::Message(message) | ChatEvent::Suspicious { message, .. } => {
-            message.historical = true
-        }
-        ChatEvent::Event {
-            message, details, ..
-        } => {
-            details.historical = true;
-            if let Some(message) = message {
-                message.historical = true;
-            }
-        }
-        ChatEvent::ClearChat { historical, .. }
-        | ChatEvent::Live { historical, .. }
-        | ChatEvent::AutoModHeld { historical, .. } => *historical = true,
-        _ => {}
-    }
-    event
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bks_core::{Author, Message, Platform};
 
     fn message(text: &str) -> ChatEvent {
-        ChatEvent::Message(Box::new(Message {
+        ChatEvent::Message(Arc::new(Message {
             id: text.into(),
             platform: Platform::Twitch,
             channel: "fixture".into(),
@@ -278,7 +386,7 @@ mod tests {
         let hub = SourceHub::new();
         hub.publish(ChatEvent::Emotes {
             platform: Platform::Kick,
-            emotes: vec![],
+            emotes: Arc::from([]),
         });
         for index in 0..STATE_CAPACITY + 20 {
             hub.publish(message(&index.to_string()));
@@ -296,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn replayed_clear_keeps_its_original_time_and_suppresses_notices() {
+    fn replayed_clear_keeps_its_original_time_for_shared_replay() {
         let hub = SourceHub::new();
         hub.publish(ChatEvent::ClearChat {
             platform: Platform::Kick,
@@ -306,16 +414,13 @@ mod tests {
         });
         let replay = hub.subscribe(0);
         let original = &replay.seed[0].event;
-        let ChatEvent::ClearChat {
-            timestamp: Some(at),
-            ..
-        } = &**original
-        else {
-            panic!("clear must be timestamped")
-        };
-        assert!(
-            matches!(historical(original), ChatEvent::ClearChat { timestamp: Some(replayed_at), historical: true, .. } if replayed_at == *at)
-        );
+        assert!(matches!(
+            &**original,
+            ChatEvent::ClearChat {
+                timestamp: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

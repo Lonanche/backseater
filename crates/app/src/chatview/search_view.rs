@@ -60,7 +60,7 @@ impl SearchView {
             &model.rows,
             model.rows_generation(),
             &self.list,
-            |plain, msg| {
+            |plain, _, msg| {
                 plain && search::matches(msg, &self.query) && !self.ignore.matches_message(msg)
             },
         );
@@ -72,7 +72,7 @@ impl SearchView {
         event: &ChannelEvent,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.results.apply(event, &self.list, |plain, msg| {
+        let changed = self.results.apply(event, &self.list, |plain, _, msg| {
             plain && search::matches(msg, &self.query) && !self.ignore.matches_message(msg)
         });
         if matches!(event, ChannelEvent::RowsChanged(_)) {

@@ -36,16 +36,20 @@ impl FilteredMessages {
         rows: &VecDeque<Row>,
         generation: u64,
         list: &ListState,
-        matches: impl Fn(bool, &Message) -> bool,
+        matches: impl Fn(bool, bool, &Message) -> bool,
     ) {
         self.membership.clear();
         self.rows.clear();
         for row in rows {
             let msg = match row {
-                Row::Message { msg } if matches(true, msg) => Some(msg.clone()),
+                Row::Message { msg, historical } if matches(true, *historical, msg) => {
+                    Some(msg.clone())
+                }
                 Row::Event {
-                    message: Some(msg), ..
-                } if matches(false, msg) => Some(Arc::new((**msg).clone())),
+                    message: Some(msg),
+                    historical,
+                    ..
+                } if matches(false, *historical, msg) => Some(msg.clone()),
                 _ => None,
             };
             self.membership.push_back(msg.is_some());
@@ -65,7 +69,7 @@ impl FilteredMessages {
         &mut self,
         event: &ChannelEvent,
         list: &ListState,
-        matches: impl Fn(bool, &Message) -> bool,
+        matches: impl Fn(bool, bool, &Message) -> bool,
     ) -> bool {
         let (generation, insertion) = match event {
             ChannelEvent::Appended {
@@ -73,14 +77,14 @@ impl FilteredMessages {
                 index,
                 msg,
                 is_message,
-                ..
-            }
-            | ChannelEvent::Inserted {
+                historical,
+            } => (*generation, Some((*index, msg, *is_message, *historical))),
+            ChannelEvent::Inserted {
                 generation,
                 index,
                 msg,
                 is_message,
-            } => (*generation, Some((*index, msg, *is_message))),
+            } => (*generation, Some((*index, msg, *is_message, true))),
             ChannelEvent::RemovedFront { generation } => (*generation, None),
             _ => return false,
         };
@@ -95,12 +99,14 @@ impl FilteredMessages {
             return false;
         }
         self.generation = Some(generation);
-        if let Some((index, msg, is_message)) = insertion {
+        if let Some((index, msg, is_message, historical)) = insertion {
             if index > self.membership.len() {
                 self.invalidate();
                 return false;
             }
-            let matched = msg.as_ref().filter(|msg| matches(is_message, msg));
+            let matched = msg
+                .as_ref()
+                .filter(|msg| matches(is_message, historical, msg));
             let result_index = matched.map(|_| {
                 if index == self.membership.len() {
                     self.rows.len()
@@ -180,9 +186,9 @@ mod tests {
     fn appends_only_check_new_messages_and_front_trims_preserve_membership() {
         let mut filtered = FilteredMessages::default();
         let list = list();
-        filtered.rebuild(&VecDeque::new(), 0, &list, |_, _| false);
+        filtered.rebuild(&VecDeque::new(), 0, &list, |_, _, _| false);
         let checks = Cell::new(0);
-        let matches = |_: bool, msg: &Message| {
+        let matches = |_: bool, _: bool, msg: &Message| {
             checks.set(checks.get() + 1);
             msg.raw_text.contains("match")
         };
@@ -229,15 +235,22 @@ mod tests {
         filtered.rebuild(
             &VecDeque::from([
                 Row::System("notice".into()),
-                Row::Message { msg: a },
+                Row::Message {
+                    msg: a,
+                    historical: false,
+                },
                 Row::Message {
                     msg: message("excluded", "other"),
+                    historical: false,
                 },
-                Row::Message { msg: z },
+                Row::Message {
+                    msg: z,
+                    historical: false,
+                },
             ]),
             10,
             &list,
-            |_, msg| msg.raw_text == "match",
+            |_, _, msg| msg.raw_text == "match",
         );
         let mut historical = (*message("middle", "match")).clone();
         historical.historical = true;
@@ -249,7 +262,7 @@ mod tests {
                 is_message: true,
             },
             &list,
-            |_, msg| msg.raw_text == "match"
+            |_, _, msg| msg.raw_text == "match"
         ));
         assert!(!filtered.apply(
             &ChannelEvent::Inserted {
@@ -259,7 +272,7 @@ mod tests {
                 is_message: false,
             },
             &list,
-            |_, _| panic!("nonmessage row was filtered")
+            |_, _, _| panic!("nonmessage row was filtered")
         ));
         assert_eq!(ids(&filtered), ["a", "middle", "z"]);
         assert_eq!(list.item_count(), 3);
@@ -274,7 +287,7 @@ mod tests {
             kind: bks_platform::EventKind::Sub,
             text: "subscription".into(),
             timestamp: msg.timestamp,
-            message: Some(Box::new((*msg).clone())),
+            message: Some(msg.clone()),
             accent: None,
             actor: None,
             historical: false,
@@ -282,7 +295,7 @@ mod tests {
         for include_events in [false, true] {
             let mut filtered = FilteredMessages::default();
             let list = list();
-            let matches = |is_message: bool, _: &Message| is_message || include_events;
+            let matches = |is_message: bool, _: bool, _: &Message| is_message || include_events;
             filtered.rebuild(&source, 1, &list, matches);
             let extra = message("extra", "match");
             assert_eq!(
@@ -311,10 +324,11 @@ mod tests {
         filtered.rebuild(
             &VecDeque::from([Row::Message {
                 msg: message("seed", "match"),
+                historical: false,
             }]),
             8,
             &list,
-            |_, _| true,
+            |_, _, _| true,
         );
         for event in [
             appended(20, 8, Some(message("replayed", "match"))),
@@ -326,7 +340,7 @@ mod tests {
                 is_message: true,
             },
         ] {
-            assert!(!filtered.apply(&event, &list, |_, _| panic!(
+            assert!(!filtered.apply(&event, &list, |_, _, _| panic!(
                 "seeded event was filtered again"
             )));
         }
@@ -336,7 +350,7 @@ mod tests {
         assert!(filtered.apply(
             &appended(1, 9, Some(message("new", "match"))),
             &list,
-            |_, _| true
+            |_, _, _| true
         ));
         assert_eq!(ids(&filtered), ["seed", "new"]);
     }
@@ -345,38 +359,39 @@ mod tests {
     fn generation_gaps_and_invalid_indices_require_one_fresh_seed() {
         let mut filtered = FilteredMessages::default();
         let list = list();
-        filtered.rebuild(&VecDeque::new(), 0, &list, |_, _| true);
+        filtered.rebuild(&VecDeque::new(), 0, &list, |_, _, _| true);
         assert!(!filtered.apply(
             &appended(0, 2, Some(message("gap", "match"))),
             &list,
-            |_, _| panic!("gap must invalidate before filtering")
+            |_, _, _| panic!("gap must invalidate before filtering")
         ));
         assert!(!filtered.is_current(2));
         assert!(!filtered.apply(
             &appended(0, 3, Some(message("later", "match"))),
             &list,
-            |_, _| true
+            |_, _, _| true
         ));
         assert_eq!(list.item_count(), 0);
         filtered.rebuild(
             &VecDeque::from([Row::Message {
                 msg: message("seed", "match"),
+                historical: false,
             }]),
             3,
             &list,
-            |_, _| true,
+            |_, _, _| true,
         );
         assert!(filtered.apply(
             &appended(1, 4, Some(message("next", "match"))),
             &list,
-            |_, _| true
+            |_, _, _| true
         ));
         assert_eq!(ids(&filtered), ["seed", "next"]);
         assert_eq!(filtered.rebuilds, 2);
         assert!(!filtered.apply(
             &appended(99, 5, Some(message("bad index", "match"))),
             &list,
-            |_, _| true
+            |_, _, _| true
         ));
         assert!(!filtered.is_current(5));
         assert_eq!(list.item_count(), 2);

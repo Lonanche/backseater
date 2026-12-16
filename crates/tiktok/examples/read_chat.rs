@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<ExitCode> {
                     );
                 }
             }
-            Some(ChatEvent::Live { live, title, .. }) => println!("live={live} title={title}"),
+            Some(ChatEvent::Live(ev)) => println!("live={} title={}", ev.live, ev.title),
             Some(ChatEvent::Viewers { count, .. }) => println!("viewers={count:?}"),
             Some(ChatEvent::Error(error)) => {
                 errors += 1;

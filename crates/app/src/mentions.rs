@@ -30,7 +30,7 @@ pub struct MentionEntry {
     pub tab_id: u64,
     pub source: SharedString,
     pub view: WeakEntity<ChatView>,
-    pub msg: Box<Message>,
+    pub msg: std::sync::Arc<Message>,
     /// Whether the matched term(s) want the alert ping (per-term mute already
     /// applied by the matcher); the master/streamer-mode gates apply at play.
     pub sound: bool,

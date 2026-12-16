@@ -40,7 +40,7 @@ use bks_core::Message;
 /// timestamp; system/error/live notices don't and inherit their neighbors').
 pub(super) fn row_date(row: &Row) -> Option<chrono::NaiveDate> {
     let ts = match row {
-        Row::Message { msg } => msg.timestamp,
+        Row::Message { msg, .. } => msg.timestamp,
         Row::Event { timestamp, .. } => *timestamp,
         _ => return None,
     };
@@ -421,7 +421,7 @@ impl Render for LogView {
             // Message rows open the message menu on right-click.
             let mut row_menu_click = None;
             let inner = match row {
-                Row::Message { msg } => {
+                Row::Message { msg, historical } => {
                     // This view's own filters (shared buffer, per-view display):
                     // an ignored message renders as an empty (height-0) row so the
                     // list stays index-aligned with the shared model; mention tint
@@ -515,6 +515,7 @@ impl Render for LogView {
                             hide_timestamp: !crate::settings::show_timestamps_chat(),
                             suppressed: cached_filters.suppressed,
                             suspicious,
+                            historical: *historical,
                             palette: Some(pal),
                         },
                         font_size,
@@ -558,6 +559,9 @@ impl Render for LogView {
                 } => {
                     highlight = Some(pal.highlight_event(*kind, *accent));
                     let mention_click = mention_click_for_platform(&render_entity, *platform);
+                    let ev_cosmetics = message
+                        .as_deref()
+                        .and_then(|m| model.cosmetics_for(m.platform, &m.author.user_id));
                     render::render_event(
                         *platform,
                         *kind,
@@ -565,6 +569,7 @@ impl Render for LogView {
                         // Event rows share the chat log's timestamp toggle.
                         crate::settings::show_timestamps_chat().then_some(*timestamp),
                         message.as_deref(),
+                        ev_cosmetics,
                         *accent,
                         actor.as_deref(),
                         Some(&mention_click),

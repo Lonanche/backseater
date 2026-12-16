@@ -127,13 +127,10 @@ fn parse_history_line(channel: &str, line: &str, historical: bool) -> Option<Cha
         tmi::Message::UserNotice(un) => {
             let mut event = usernotice_event(&un, &irc)?;
             if historical {
-                if let ChatEvent::Event {
-                    details, message, ..
-                } = &mut event
-                {
-                    details.historical = true;
-                    if let Some(msg) = message {
-                        msg.historical = true;
+                if let ChatEvent::Event(ev) = &mut event {
+                    ev.details.historical = true;
+                    if let Some(msg) = &mut ev.message {
+                        std::sync::Arc::make_mut(msg).historical = true;
                     }
                 }
             }
@@ -153,15 +150,14 @@ mod tests {
         let raw = "@badge-info=;badges=;bits=500;color=;display-name=Viewer;emotes=;id=cheer-id;room-id=123;tmi-sent-ts=1507246572675;user-id=42 :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #test :Cheer500 thanks";
         for historical in [false, true] {
             let event = parse_history_line("#test", raw, historical).unwrap();
-            let ChatEvent::Event {
-                kind,
-                details,
-                message: Some(message),
-                ..
-            } = event
-            else {
+            let ChatEvent::Event(ev) = event else {
                 panic!("expected cheer event with attached message");
             };
+            let Some(message) = ev.message else {
+                panic!("expected cheer event with attached message");
+            };
+            let kind = ev.kind;
+            let details = ev.details;
             assert_eq!(kind, bks_platform::EventKind::Bits);
             assert_eq!(details.bits, Some(500));
             assert_eq!(details.compact.as_deref(), Some("cheered 500 Bits"));
@@ -194,8 +190,8 @@ mod tests {
             assert_eq!(message.historical, historical);
             assert_eq!(message.raw_text, caption);
             assert!(
-                matches!(&message.elements[..], [bks_core::MessageElement::Gif { id, url: actual, text }]
-                if id == "joSNxeswxuc74Juo8X" && actual == url && text == caption)
+                matches!(&message.elements[..], [bks_core::MessageElement::Gif(gif)]
+                if gif.id == "joSNxeswxuc74Juo8X" && gif.url == url && gif.text == caption)
             );
         }
     }
@@ -259,17 +255,12 @@ mod tests {
     #[test]
     fn usernotice_history_line_becomes_historical_event() {
         match parse_history_line("#trausi", RESUB_RAW, true) {
-            Some(ChatEvent::Event {
-                details,
-                message,
-                timestamp,
-                ..
-            }) => {
-                assert!(details.historical);
+            Some(ChatEvent::Event(ev)) => {
+                assert!(ev.details.historical);
                 // The attached resub message is flagged too, so the mentions
                 // panel / unread flash skip it like any backlog line.
-                assert!(message.expect("resub carries its chat line").historical);
-                assert_eq!(timestamp.timestamp_millis(), 1_581_713_640_019);
+                assert!(ev.message.expect("resub carries its chat line").historical);
+                assert_eq!(ev.timestamp.timestamp_millis(), 1_581_713_640_019);
             }
             other => panic!("expected a historical event, got {other:?}"),
         }
@@ -278,11 +269,9 @@ mod tests {
     #[test]
     fn gap_fill_usernotice_parses_as_live() {
         match parse_history_line("#trausi", RESUB_RAW, false) {
-            Some(ChatEvent::Event {
-                details, message, ..
-            }) => {
-                assert!(!details.historical);
-                assert!(!message.expect("resub carries its chat line").historical);
+            Some(ChatEvent::Event(ev)) => {
+                assert!(!ev.details.historical);
+                assert!(!ev.message.expect("resub carries its chat line").historical);
             }
             other => panic!("expected a live event, got {other:?}"),
         }
@@ -301,13 +290,12 @@ mod tests {
                    tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
                    :tmi.twitch.tv USERNOTICE #trausi :postySmash";
         for historical in [true, false] {
-            let Some(ChatEvent::Event {
-                text,
-                details,
-                message: Some(msg),
-                ..
-            }) = parse_history_line("#trausi", raw, historical)
-            else {
+            let Some(ChatEvent::Event(ev)) = parse_history_line("#trausi", raw, historical) else {
+                panic!("expected multimonth resub event");
+            };
+            let text = ev.text;
+            let details = ev.details;
+            let Some(msg) = ev.message else {
                 panic!("expected multimonth resub event");
             };
             assert_eq!(

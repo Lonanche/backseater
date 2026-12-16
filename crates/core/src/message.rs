@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -210,12 +212,7 @@ pub struct Author {
     pub login: String,
     pub display_name: String,
     pub color: Option<Color>,
-    pub badges: Vec<Badge>,
-    /// A 7TV paint coloring this author's name, when they have one and the
-    /// feature is enabled. Filled by the bridge after an async cosmetics lookup;
-    /// `None` otherwise (the name uses its plain color).
-    #[serde(default)]
-    pub paint: Option<NamePaint>,
+    pub badges: Vec<Arc<Badge>>,
     /// Platform numeric user id, when the connector provides it. Used to resolve
     /// moderation targets on platforms (e.g. Kick) whose API can't look up a
     /// user by name — we remember ids from chatters we've seen. Empty if unknown.
@@ -284,6 +281,12 @@ mod author_tests {
         assert_eq!(Color::from_hex("#😀ab"), None);
         assert_eq!(Color::from_hex("😀ab"), None);
     }
+
+    #[test]
+    fn hot_struct_sizes_stay_compact() {
+        assert!(std::mem::size_of::<super::MessageElement>() <= 32);
+        assert!(std::mem::size_of::<super::Message>() <= 304);
+    }
 }
 
 /// Normalizes a raw platform username into a bare identity name: strips a
@@ -306,26 +309,38 @@ pub fn normalize_username(raw: &str) -> &str {
 /// matters because the virtualized log re-renders visible rows every frame and
 /// each on-screen emote clones itself into a click closure per frame.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GifData {
+    pub id: String,
+    pub url: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkData {
+    pub url: String,
+    #[serde(default)]
+    pub display_text: Option<String>,
+}
+
+impl LinkData {
+    pub fn display(&self) -> &str {
+        self.display_text.as_deref().unwrap_or(&self.url)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum MessageElement {
     Text {
         text: String,
         color: Option<Color>,
     },
-    Emote(std::sync::Arc<Emote>),
+    Emote(Arc<Emote>),
     /// An inline GIF, with its original caption for selection and search.
-    Gif {
-        id: String,
-        url: String,
-        text: String,
-    },
-    Badge(Badge),
+    Gif(Box<GifData>),
     Mention {
         login: String,
     },
-    Link {
-        url: String,
-        text: String,
-    },
+    Link(Box<LinkData>),
 }
 
 pub type ChannelId = String;
@@ -370,7 +385,7 @@ pub struct Message {
     /// Set when this message is a reply: the parent's author + body for the
     /// "replying to" context line. `None` for normal messages.
     #[serde(default)]
-    pub reply: Option<ReplyParent>,
+    pub reply: Option<Box<ReplyParent>>,
     /// The author's first-ever message in this channel (Twitch `first-msg`
     /// tag). The UI tints its background like Twitch's "first time
     /// chatting" highlight. Only Twitch sets this; false everywhere else.

@@ -121,11 +121,13 @@ mod tests {
 
     fn msg_on(platform: Platform, id: &str, reply_to: Option<(&str, &str)>) -> Arc<Message> {
         // `reply_to` = (parent_id, thread_root_id).
-        let reply = reply_to.map(|(pid, root)| ReplyParent {
-            author: "someone".into(),
-            text: "parent".into(),
-            parent_id: Some(pid.into()),
-            thread_root_id: Some(root.into()),
+        let reply = reply_to.map(|(pid, root)| {
+            Box::new(ReplyParent {
+                author: "someone".into(),
+                text: "parent".into(),
+                parent_id: Some(pid.into()),
+                thread_root_id: Some(root.into()),
+            })
         });
         Arc::new(Message {
             id: id.into(),
@@ -138,7 +140,6 @@ mod tests {
                 color: Color::from_hex("#ffffff"),
                 badges: vec![],
                 user_id: "1".into(),
-                paint: None,
             },
             elements: vec![MessageElement::Text {
                 text: id.into(),

@@ -45,16 +45,10 @@ pub struct SharedSource {
 impl SharedSource {
     /// Resolves a relayed message's `source-badges` against this channel's set,
     /// dropping any without a known image.
-    pub fn resolve_badges(&self, badges: &[Badge]) -> Vec<Badge> {
+    pub fn resolve_badges(&self, badges: &[Arc<Badge>]) -> Vec<Arc<Badge>> {
         badges
             .iter()
-            .filter_map(|badge| {
-                Some(Badge {
-                    id: badge.id.clone(),
-                    url: self.badges.url(&badge.id)?.to_string(),
-                    title: self.badges.title(&badge.id),
-                })
-            })
+            .filter_map(|badge| self.badges.resolve(&badge.id))
             .collect()
     }
 }
@@ -80,13 +74,15 @@ pub(crate) fn source_from_tags(
 
 /// Parses a `source-badges` tag (`subscriber/12,moderator/1`, same shape as
 /// `badges`) into unresolved `set/version` badges.
-pub(crate) fn badges_from_tag(raw: &str) -> Vec<Badge> {
+pub(crate) fn badges_from_tag(raw: &str) -> Vec<Arc<Badge>> {
     raw.split(',')
         .filter(|b| b.contains('/'))
-        .map(|id| Badge {
-            id: id.to_string(),
-            url: String::new(),
-            title: None,
+        .map(|id| {
+            Arc::new(Badge {
+                id: id.to_string(),
+                url: String::new(),
+                title: None,
+            })
         })
         .collect()
 }
@@ -222,7 +218,7 @@ mod tests {
     fn source_badges_tag_parses_like_badges() {
         let ids: Vec<String> = badges_from_tag("subscriber/12,moderator/1,")
             .into_iter()
-            .map(|b| b.id)
+            .map(|b| b.id.clone())
             .collect();
         assert_eq!(ids, ["subscriber/12", "moderator/1"]);
     }

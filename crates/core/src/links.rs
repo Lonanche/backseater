@@ -15,7 +15,7 @@
 //! [`Link`]: MessageElement::Link
 //! [`Mention`]: MessageElement::Mention
 
-use crate::message::MessageElement;
+use crate::message::{LinkData, MessageElement};
 
 /// Punctuation commonly trailing a URL in prose; trimmed off the link (a
 /// closing paren is only trimmed when the URL has no matching open paren, so
@@ -138,10 +138,10 @@ fn split_text_run(text: &str, color: Option<crate::message::Color>, out: &mut Ve
             if len > 0 && has_host(url) {
                 pending.push_str(&word[..lead]); // leading punctuation as prose
                 flush(&mut pending, out);
-                out.push(MessageElement::Link {
+                out.push(MessageElement::Link(Box::new(LinkData {
                     url: url.to_string(),
-                    text: url.to_string(),
-                });
+                    display_text: None,
+                })));
                 pending.push_str(&candidate[len..]); // trailing punctuation as prose
                 continue;
             }
@@ -251,7 +251,7 @@ mod tests {
         els.iter()
             .map(|e| match e {
                 MessageElement::Text { text, .. } => format!("T:{text}"),
-                MessageElement::Link { url, .. } => format!("L:{url}"),
+                MessageElement::Link(link) => format!("L:{}", link.url),
                 MessageElement::Emote(em) => format!("E:{}", em.name),
                 MessageElement::Mention { login } => format!("M:{login}"),
                 _ => "?".into(),
@@ -376,10 +376,10 @@ mod tests {
                 text: "hi @bob".into(),
                 color: red,
             },
-            MessageElement::Link {
+            MessageElement::Link(Box::new(LinkData {
                 url: "https://x.com".into(),
-                text: "https://x.com".into(),
-            },
+                display_text: None,
+            })),
         ]);
         match &out[0] {
             MessageElement::Text { color, .. } => assert_eq!(*color, red),

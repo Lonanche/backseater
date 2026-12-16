@@ -69,8 +69,14 @@ impl MentionMatcher {
     /// term.
     fn match_terms<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a Term> + 'a {
         self.terms.iter().filter(move |term| {
-            text.split(|c: char| !is_word_char(c))
-                .any(|word| word.eq_ignore_ascii_case(&term.text))
+            let term_ascii = term.text.is_ascii();
+            text.split(|c: char| !is_word_char(c)).any(|word| {
+                if term_ascii && word.is_ascii() {
+                    word.eq_ignore_ascii_case(&term.text)
+                } else {
+                    word.to_lowercase() == term.text
+                }
+            })
         })
     }
 }
@@ -160,5 +166,12 @@ mod tests {
         assert!(matcher.matches("hey mods"));
         assert!(matcher.matches("yo alice"));
         assert!(!matcher.matches("nothing here"));
+    }
+
+    #[test]
+    fn matches_non_ascii_terms_case_insensitively() {
+        assert!(m(&["über"]).matches("ÜBER alles"));
+        assert!(m(&["café"]).matches("meet at @CAFÉ"));
+        assert!(m(&["привет"]).matches("ПРИВЕТ всем"));
     }
 }

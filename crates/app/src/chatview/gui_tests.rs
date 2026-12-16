@@ -1,6 +1,8 @@
 //! Headless interaction tests for the production chat view, using GPUI's test
 //! platform. No saved accounts, settings, live connections, or disk image cache.
 
+use std::sync::Arc;
+
 use super::*;
 use bks_core::{Emote, EmoteTooltip, Platform};
 use bks_platform::ChatEvent;
@@ -49,10 +51,13 @@ impl Harness {
             });
             channel.update(cx, |channel, cx| {
                 channel.push(
-                    ChatEvent::Emotes {
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
                         platform: Platform::Twitch,
-                        emotes: vec![emote("Kappa"), emote("KappaPride")],
-                    },
+                        emotes: Arc::from([
+                            Arc::new(emote("Kappa")),
+                            Arc::new(emote("KappaPride")),
+                        ]),
+                    }),
                     cx,
                 );
             });
@@ -153,11 +158,17 @@ fn gui_tiktok_rows_cannot_be_replied_to_in_a_merged_tab(cx: &mut TestAppContext)
         app.view.update(cx, |view, cx| {
             view.config.tiktok_channel = "creator".into();
             assert!(!view.config.read_only());
-            let mut tiktok = chat_message(1);
+            let mut tiktok = (*chat_message(1)).clone();
             tiktok.platform = Platform::TikTok;
             view.channel.update(cx, |channel, cx| {
-                channel.push(ChatEvent::Message(tiktok), cx);
-                channel.push(ChatEvent::Message(chat_message(2)), cx);
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(Arc::new(tiktok))),
+                    cx,
+                );
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(2))),
+                    cx,
+                );
             });
             view.start_reply(Platform::TikTok, "1", window, cx);
             assert!(view.replying_to.is_none());
@@ -179,10 +190,10 @@ fn gui_tiktok_only_tab_is_read_only_and_keeps_platform_emotes_separate(cx: &mut 
         view.picker_tab = Platform::TikTok;
         view.channel.update(cx, |channel, cx| {
             channel.push(
-                ChatEvent::Emotes {
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
                     platform: Platform::TikTok,
-                    emotes: vec![emote("TikTokWave")],
-                },
+                    emotes: Arc::from([Arc::new(emote("TikTokWave"))]),
+                }),
                 cx,
             )
         });
@@ -243,7 +254,10 @@ fn gui_send_error_preserves_draft_and_failed_message_for_retry(cx: &mut TestAppC
     app.cx.update(|_, cx| {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
-            channel.push(ChatEvent::Error(reason.into()), cx);
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Error(reason.into())),
+                cx,
+            );
         });
     });
     app.draw();
@@ -335,8 +349,8 @@ fn gui_picker_filters_inserts_and_closes_with_mouse_input(cx: &mut TestAppContex
     assert!(app.cx.debug_bounds("emote-picker").is_none());
 }
 
-fn chat_message(ix: usize) -> Box<Message> {
-    Box::new(Message {
+fn chat_message(ix: usize) -> Arc<Message> {
+    Arc::new(Message {
         id: ix.to_string(),
         platform: Platform::Twitch,
         channel: "fixture".into(),
@@ -372,7 +386,10 @@ fn gui_chat_traffic_does_not_rebuild_open_picker(cx: &mut TestAppContext) {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             for ix in 0..1100 {
-                channel.push(ChatEvent::Message(chat_message(ix)), cx);
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(ix))),
+                    cx,
+                );
             }
         });
     });
@@ -382,10 +399,10 @@ fn gui_chat_traffic_does_not_rebuild_open_picker(cx: &mut TestAppContext) {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             channel.push(
-                ChatEvent::Emotes {
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
                     platform: Platform::Twitch,
-                    emotes: vec![emote("NewEmote")],
-                },
+                    emotes: Arc::from([Arc::new(emote("NewEmote"))]),
+                }),
                 cx,
             )
         });
@@ -402,7 +419,10 @@ fn gui_metadata_updates_preserve_chat_scroll(cx: &mut TestAppContext) {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             for ix in 0..200 {
-                channel.push(ChatEvent::Message(chat_message(ix)), cx);
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(ix))),
+                    cx,
+                );
             }
         });
     });
@@ -424,26 +444,28 @@ fn gui_metadata_updates_preserve_chat_scroll(cx: &mut TestAppContext) {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             channel.push(
-                ChatEvent::Emotes {
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
                     platform: Platform::Twitch,
-                    emotes: vec![],
-                },
+                    emotes: Arc::from([]),
+                }),
                 cx,
             );
             channel.push(
-                ChatEvent::Cosmetics {
-                    platform: Platform::Twitch,
-                    user_id: "user10".into(),
-                    paint: None,
-                    badge: None,
-                },
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Cosmetics(Box::new(
+                    bks_platform::CosmeticsEvent {
+                        platform: Platform::Twitch,
+                        user_id: "user10".into(),
+                        paint: None,
+                        badge: None,
+                    },
+                ))),
                 cx,
             );
             channel.push(
-                ChatEvent::DeleteMessage {
+                crate::source_hub::DeliveredEvent::live(ChatEvent::DeleteMessage {
                     platform: Platform::Twitch,
                     message_id: "10".into(),
-                },
+                }),
                 cx,
             );
         });
@@ -472,7 +494,10 @@ fn gui_mentions_build_only_the_visible_rows(cx: &mut TestAppContext) {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             for ix in 0..200 {
-                channel.push(ChatEvent::Message(chat_message(ix)), cx);
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(ix))),
+                    cx,
+                );
             }
         });
     });
@@ -503,7 +528,10 @@ fn gui_mentions_use_the_configured_chat_font_size(cx: &mut TestAppContext) {
         });
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
-            channel.push(ChatEvent::Message(chat_message(0)), cx)
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(0))),
+                cx,
+            )
         });
     });
     for all_tabs in [false, true] {
@@ -577,7 +605,10 @@ fn gui_viewer_list_virtualizes_and_chat_does_not_refilter_it(cx: &mut TestAppCon
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             for ix in 0..100 {
-                channel.push(ChatEvent::Message(chat_message(ix)), cx);
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(ix))),
+                    cx,
+                );
             }
         });
     });
@@ -605,7 +636,10 @@ fn gui_search_repaints_deleted_messages_without_new_chat(cx: &mut TestAppContext
     app.cx.update(|_, cx| {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
-            channel.push(ChatEvent::Message(chat_message(0)), cx);
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(0))),
+                cx,
+            );
         });
     });
     app.draw();
@@ -623,10 +657,10 @@ fn gui_search_repaints_deleted_messages_without_new_chat(cx: &mut TestAppContext
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             channel.push(
-                ChatEvent::DeleteMessage {
+                crate::source_hub::DeliveredEvent::live(ChatEvent::DeleteMessage {
                     platform: Platform::Twitch,
                     message_id: "0".into(),
-                },
+                }),
                 cx,
             );
         });
@@ -668,7 +702,12 @@ fn gui_mentions_and_search_do_not_rescan_history_on_live_arrivals(cx: &mut TestA
             let channel = app.view.read(cx).channel.clone();
             channel.update(cx, |channel, cx| {
                 for ix in batch * 500..(batch + 1) * 500 {
-                    channel.push(ChatEvent::Message(chat_message(ix)), cx);
+                    channel.push(
+                        crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(
+                            ix,
+                        ))),
+                        cx,
+                    );
                 }
             });
         });

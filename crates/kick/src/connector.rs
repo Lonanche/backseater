@@ -323,14 +323,14 @@ impl GiftChunks {
 async fn send_gift(tx: &ChatSink, ev: GiftedSubscriptionsEvent) {
     if let Some(text) = gift_event_text(&ev) {
         let _ = tx
-            .send(ChatEvent::Event {
+            .send(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                 platform: Platform::Kick,
                 kind: EventKind::Gift,
                 text,
                 timestamp: chrono::Utc::now(),
                 message: None,
                 details: gift_event_details(&ev),
-            })
+            })))
             .await;
     }
 }
@@ -596,7 +596,7 @@ async fn run_client(
                 game: ls.category.clone(),
             });
         let _ = tx
-            .send(ChatEvent::Live {
+            .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
                 platform: Platform::Kick,
                 historical: false,
                 live: info.is_live,
@@ -605,7 +605,7 @@ async fn run_client(
                 started_at: info.livestream_started_at,
                 last_stream,
                 link: None,
-            })
+            })))
             .await;
     }
 
@@ -767,7 +767,7 @@ async fn run_client(
                         months,
                         false,
                     ),
-                    None => ChatEvent::Message(Box::new(build_message(
+                    None => ChatEvent::Message(std::sync::Arc::new(build_message(
                         &channel,
                         &info.subscriber_badges,
                         chat,
@@ -832,17 +832,21 @@ async fn run_client(
                             })
                         })
                         .map(|pending| {
-                            Box::new(sub_message(&channel, &info.subscriber_badges, pending))
+                            std::sync::Arc::new(sub_message(
+                                &channel,
+                                &info.subscriber_badges,
+                                pending,
+                            ))
                         });
                     let _ = tx
-                        .send(ChatEvent::Event {
+                        .send(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                             platform: Platform::Kick,
                             kind: EventKind::Sub,
                             text: sub_event_text(&ev),
                             timestamp: chrono::Utc::now(),
                             message,
                             details: sub_event_details(&ev),
-                        })
+                        })))
                         .await;
                 }
             }
@@ -859,7 +863,7 @@ async fn run_client(
             "StreamHostEvent" => {
                 if let Some(ev) = parse_kick_event::<StreamHostEvent>(event, &envelope.data) {
                     let _ = tx
-                        .send(ChatEvent::Event {
+                        .send(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                             platform: Platform::Kick,
                             kind: EventKind::Raid,
                             text: host_event_text(&ev),
@@ -870,7 +874,7 @@ async fn run_client(
                                 compact: Some(format!("hosted · {} viewers", ev.number_viewers)),
                                 ..Default::default()
                             },
-                        })
+                        })))
                         .await;
                 }
             }
@@ -881,14 +885,14 @@ async fn run_client(
                     let details = kicks_event_details(&ev);
                     let message = kicks_message(&channel, &info.subscriber_badges, ev);
                     let _ = tx
-                        .send(ChatEvent::Event {
+                        .send(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                             platform: Platform::Kick,
                             kind: EventKind::Bits,
                             text,
                             timestamp: chrono::Utc::now(),
                             message,
                             details,
-                        })
+                        })))
                         .await;
                 }
             }
@@ -913,7 +917,7 @@ async fn run_client(
             "RewardRedeemedEvent" => {
                 if let Some(ev) = parse_kick_event::<RewardRedeemedEvent>(event, &envelope.data) {
                     let _ = tx
-                        .send(ChatEvent::Event {
+                        .send(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                             platform: Platform::Kick,
                             kind: EventKind::Reward,
                             text: reward_event_text(&ev),
@@ -931,7 +935,7 @@ async fn run_client(
                                 )),
                                 ..Default::default()
                             },
-                        })
+                        })))
                         .await;
                 }
             }
@@ -942,7 +946,7 @@ async fn run_client(
             "StreamerIsLive" => {
                 if let Some(ev) = parse_kick_event::<StreamerIsLiveEvent>(event, &envelope.data) {
                     let _ = tx
-                        .send(ChatEvent::Live {
+                        .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
                             platform: Platform::Kick,
                             historical: false,
                             live: true,
@@ -951,7 +955,7 @@ async fn run_client(
                             started_at: parse_kick_time(&ev.livestream.created_at),
                             last_stream: None,
                             link: None,
-                        })
+                        })))
                         .await;
                 }
             }
@@ -960,7 +964,7 @@ async fn run_client(
             // next join (the VOD isn't published the instant the stream ends anyway).
             "StopStreamBroadcast" => {
                 let _ = tx
-                    .send(ChatEvent::Live {
+                    .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
                         platform: Platform::Kick,
                         historical: false,
                         live: false,
@@ -969,7 +973,7 @@ async fn run_client(
                         started_at: None,
                         last_stream: None,
                         link: None,
-                    })
+                    })))
                     .await;
             }
             // The sibling frame that carries a resub's typed message. Buffer it by
@@ -1057,7 +1061,7 @@ pub(crate) fn pin_event(
     ChatEvent::PinMessage {
         platform: Platform::Kick,
         pinned_by: pin.pinned_by.map(|p| p.username).unwrap_or_default(),
-        message: Box::new(message),
+        message: std::sync::Arc::new(message),
         ends_at,
     }
 }
@@ -1248,8 +1252,8 @@ pub(crate) fn sub_celebration_event(
     let mut message = build_message(channel, sub_badges, chat);
     message.historical = historical;
     let timestamp = message.timestamp;
-    let message = (!message.raw_text.trim().is_empty()).then(|| Box::new(message));
-    ChatEvent::Event {
+    let message = (!message.raw_text.trim().is_empty()).then(|| std::sync::Arc::new(message));
+    ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::Kick,
         kind: EventKind::Sub,
         text: sub_event_text(&ev),
@@ -1259,7 +1263,7 @@ pub(crate) fn sub_celebration_event(
             historical,
             ..sub_event_details(&ev)
         },
-    }
+    }))
 }
 
 /// The chat line under a Kicks gift that carries a message, Twitch-cheer style.
@@ -1268,9 +1272,9 @@ fn kicks_message(
     channel: &str,
     sub_badges: &[SubscriberBadge],
     ev: KicksGiftedEvent,
-) -> Option<Box<Message>> {
+) -> Option<std::sync::Arc<Message>> {
     let content = ev.message.filter(|m| !m.trim().is_empty())?;
-    Some(Box::new(build_message(
+    Some(std::sync::Arc::new(build_message(
         channel,
         sub_badges,
         KickChatMessage {
@@ -1465,20 +1469,13 @@ mod tests {
         let chat: KickChatMessage = serde_json::from_str(data).unwrap();
         let months = renewal_months(chat.metadata.as_ref());
         assert_eq!(months, Some(32));
-        let ChatEvent::Event {
-            kind,
-            text,
-            message,
-            details,
-            ..
-        } = sub_celebration_event("drb7h", &[], chat, 32, false)
-        else {
+        let ChatEvent::Event(ev) = sub_celebration_event("drb7h", &[], chat, 32, false) else {
             panic!("expected an Event");
         };
-        assert_eq!(kind, EventKind::Sub);
-        assert_eq!(text, "lonewolf_x subscribed for 32 months.");
-        assert_eq!(details.compact.as_deref(), Some("resubbed · 32 mo"));
-        let message = message.expect("shared text attached");
+        assert_eq!(ev.kind, EventKind::Sub);
+        assert_eq!(ev.text, "lonewolf_x subscribed for 32 months.");
+        assert_eq!(ev.details.compact.as_deref(), Some("resubbed · 32 mo"));
+        let message = ev.message.expect("shared text attached");
         assert_eq!(message.raw_text, "[emote:3007307:drb7h9] hi");
         assert_eq!(message.author.badges.len(), 1);
         assert!(message.author.color.is_some());

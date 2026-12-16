@@ -3,8 +3,8 @@
 //! custom glyph-level element later touches only this file.
 
 use bks_core::{
-    Author, Badge, Color, Emote, Message, MessageElement, NamePaint, PaintKind, PaintStop,
-    Platform, ReplyParent,
+    Badge, Color, Emote, Message, MessageElement, NamePaint, PaintKind, PaintStop, Platform,
+    ReplyParent,
 };
 use bks_platform::{AutoModStatus, EventKind};
 use gpui::prelude::*;
@@ -1717,36 +1717,32 @@ pub struct RowFlags<'a> {
     /// gets the suspicious tint + a corner pill naming the status. Takes
     /// precedence over the first-message/highlighted pills.
     pub suspicious: Option<SuspiciousTag>,
+    /// Replayed join backlog row (from `Message::historical` or shared hub seed).
+    pub historical: bool,
     /// Active palette hoisted once per frame by callers in hot list loops.
     pub(crate) palette: Option<Palette>,
 }
 
-/// A resolved paint overrides the stored paint only when present, matching the
-/// author decoration used by usercards without copying the author into a row.
-fn resolved_paint<'a>(
-    author: &'a Author,
-    cosmetics: Option<&'a bks_emotes::Cosmetics>,
-) -> Option<&'a NamePaint> {
-    cosmetics
-        .and_then(|c| c.paint.as_ref())
-        .or(author.paint.as_ref())
+/// Returns resolved 7TV paint from cosmetics (author no longer stores paint inline).
+fn resolved_paint(cosmetics: Option<&bks_emotes::Cosmetics>) -> Option<&NamePaint> {
+    cosmetics.and_then(|c| c.paint.as_ref())
 }
 
 /// Prepend the resolved badge unless its ID is already in `badges`.
 fn resolved_badges_slice<'a>(
-    badges: &'a [Badge],
+    badges: &'a [std::sync::Arc<Badge>],
     cosmetics: Option<&'a bks_emotes::Cosmetics>,
 ) -> impl Iterator<Item = &'a Badge> {
     cosmetics
-        .and_then(|c| c.badge.as_ref())
+        .and_then(|c| c.badge.as_deref())
         .filter(|badge| !badges.iter().any(|existing| existing.id == badge.id))
         .into_iter()
-        .chain(badges.iter())
+        .chain(badges.iter().map(std::sync::Arc::as_ref))
 }
 
 #[cfg(test)]
 fn resolved_badges<'a>(
-    author: &'a Author,
+    author: &'a bks_core::Author,
     cosmetics: Option<&'a bks_emotes::Cosmetics>,
 ) -> impl Iterator<Item = &'a Badge> {
     resolved_badges_slice(&author.badges, cosmetics)
@@ -1791,8 +1787,10 @@ pub fn render_message(
         hide_timestamp,
         suppressed,
         suspicious,
+        historical,
         palette: flag_palette,
     } = flags;
+    let is_historical = historical || msg.historical;
     let p = flag_palette.unwrap_or_else(palette);
     let scale = Scale::new(font_size);
     let name_color = author_name_color_on(&msg.author, p.chat_bg);
@@ -1814,7 +1812,7 @@ pub fn render_message(
         ordinal,
         format!("{}:", msg.author.chat_name(msg.platform)),
         name_color,
-        resolved_paint(&msg.author, cosmetics),
+        resolved_paint(cosmetics),
         name_click,
         name_right_click,
     ));
@@ -1920,10 +1918,10 @@ pub fn render_message(
                     .into_any_element(),
                 );
             }
-            MessageElement::Gif { url, text, .. } => {
+            MessageElement::Gif(gif) => {
                 let ord = *ordinal;
                 *ordinal += 1;
-                let caption = SharedString::from(format!("{text}\nGIPHY GIF"));
+                let caption = SharedString::from(format!("{}\nGIPHY GIF", gif.text));
                 tokens.push(
                     div()
                         .id(ids.emote(ord))
@@ -1932,9 +1930,9 @@ pub fn render_message(
                         .child(SelectableImage::new(
                             ids.token(ord),
                             ord,
-                            text.clone(),
+                            gif.text.clone(),
                             selection.clone(),
-                            gif_image(ids.emote(emote_index), url),
+                            gif_image(ids.emote(emote_index), &gif.url),
                         ))
                         .into_any_element(),
                 );
@@ -1969,18 +1967,17 @@ pub fn render_message(
                     None => tokens.push(token),
                 }
             }
-            MessageElement::Link { url, text } => {
+            MessageElement::Link(link) => {
                 push_link(
                     &mut tokens,
                     &ctx,
                     ordinal,
-                    url,
-                    text,
+                    &link.url,
+                    link.display(),
                     link_hover.as_ref(),
                     link_preview_hover.as_ref(),
                 );
             }
-            MessageElement::Badge(_) => {} // Badge CDN lookup is deferred past M1.
         }
     }
 
@@ -1998,7 +1995,8 @@ pub fn render_message(
             .map(|source| source.resolve_badges(&msg.author.badges))
             .unwrap_or_default()
     });
-    let badge_slice: &[Badge] = relayed_badges.as_deref().unwrap_or(&msg.author.badges);
+    let badge_slice: &[std::sync::Arc<Badge>] =
+        relayed_badges.as_deref().unwrap_or(&msg.author.badges);
     let author_badges: Vec<gpui::AnyElement> = resolved_badges_slice(badge_slice, cosmetics)
         .enumerate()
         .map(|(i, badge)| {
@@ -2217,7 +2215,7 @@ pub fn render_message(
             }
         })
         // Backfilled history is dimmed to set it apart from live chat.
-        .when(msg.historical, |row| row.opacity(HISTORY_OPACITY))
+        .when(is_historical, |row| row.opacity(HISTORY_OPACITY))
         // A suppressed (term-matched) row is faded so the eye skips it, while
         // staying readable on a closer look. The opacity is user-configurable.
         .when(suppressed, |row| {
@@ -2978,12 +2976,12 @@ fn event_word_tokens(
     };
     for element in elements {
         let text = match element {
-            MessageElement::Link { url, text } => {
+            MessageElement::Link(link) => {
                 tokens.push(
                     inline_link(
                         ("event-link", row_id.wrapping_add(tokens.len() as u64)),
-                        &url,
-                        &text,
+                        &link.url,
+                        link.display(),
                         p,
                     )
                     .into_any_element(),
@@ -3042,6 +3040,7 @@ pub fn render_event(
     text: &str,
     timestamp: Option<chrono::DateTime<chrono::Utc>>,
     message: Option<&Message>,
+    cosmetics: Option<&bks_emotes::Cosmetics>,
     accent: Option<u32>,
     actor: Option<&str>,
     mention_click: Option<&MentionClick>,
@@ -3116,7 +3115,14 @@ pub fn render_event(
         .text_size(px(scale.font))
         .child(header)
         .when_some(message, |col, msg| {
-            col.child(event_message_line(msg, scale, row_id, mention_click, false))
+            col.child(event_message_line(
+                msg,
+                cosmetics,
+                scale,
+                row_id,
+                mention_click,
+                false,
+            ))
         })
 }
 
@@ -3145,6 +3151,8 @@ pub struct PanelEvent<'a> {
     pub details: &'a bks_platform::EventDetails,
     /// The attached sub message — pre-gated by the tab's "hide sub messages".
     pub message: Option<&'a Message>,
+    /// Resolved 7TV cosmetics for `message`'s author, when present.
+    pub cosmetics: Option<&'a bks_emotes::Cosmetics>,
     /// Whether the row hides an expandable recipient list (draws the chevron;
     /// the panel makes the row itself clickable).
     pub expandable: bool,
@@ -3283,7 +3291,14 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 .py_1()
                 .rounded_sm()
                 .bg(rgb(blend(accent, p.chat_bg, 0.94)))
-                .child(event_message_line(msg, scale, row_id, mention_click, true)),
+                .child(event_message_line(
+                    msg,
+                    ev.cosmetics,
+                    scale,
+                    row_id,
+                    mention_click,
+                    true,
+                )),
         );
     }
 
@@ -3325,6 +3340,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
 /// keeps the colored author so the message reads as something the user said.
 fn event_message_line(
     msg: &Message,
+    cosmetics: Option<&bks_emotes::Cosmetics>,
     scale: Scale,
     row_id: u64,
     mention_click: Option<&MentionClick>,
@@ -3333,7 +3349,7 @@ fn event_message_line(
     let p = palette();
     let time = format_local_hhmm(msg.timestamp);
     let base_color = author_name_color_on(&msg.author, p.chat_bg);
-    let name_color = match msg.author.paint.as_ref().map(|paint| &paint.kind) {
+    let name_color = match resolved_paint(cosmetics).map(|paint| &paint.kind) {
         Some(PaintKind::Solid(c)) => *c,
         Some(PaintKind::Linear { stops, .. }) | Some(PaintKind::Radial { stops }) => {
             sample_gradient(stops, 0.5).unwrap_or(base_color)
@@ -3344,9 +3360,7 @@ fn event_message_line(
     let badges: Vec<gpui::AnyElement> = if compact {
         Vec::new()
     } else {
-        msg.author
-            .badges
-            .iter()
+        resolved_badges_slice(&msg.author.badges, cosmetics)
             .enumerate()
             .map(|(i, badge)| {
                 image_line_box(scale, scale.badge)
@@ -3502,11 +3516,14 @@ fn inline_tokens(
                 );
                 emote_index += 1;
             }
-            MessageElement::Gif { url, .. } => {
+            MessageElement::Gif(gif) => {
                 tokens.push(
                     div()
                         .mx_px()
-                        .child(gif_image((seed.0, seed.1.wrapping_add(emote_index)), url))
+                        .child(gif_image(
+                            (seed.0, seed.1.wrapping_add(emote_index)),
+                            &gif.url,
+                        ))
                         .into_any_element(),
                 );
                 emote_index += 1;
@@ -3529,27 +3546,26 @@ fn inline_tokens(
                     None => token.into_any_element(),
                 });
             }
-            MessageElement::Link { url, text } if clickable_links => {
+            MessageElement::Link(link) if clickable_links => {
                 tokens.push(
                     inline_link(
                         (seed.0, seed.1.wrapping_add(0x2000_0000 + i as u64)),
-                        url,
-                        text,
+                        &link.url,
+                        link.display(),
                         palette(),
                     )
                     .mr_1()
                     .into_any_element(),
                 );
             }
-            MessageElement::Link { text, .. } => {
+            MessageElement::Link(link) => {
                 tokens.push(
                     div()
                         .mr_1()
-                        .child(SharedString::from(text.clone()))
+                        .child(SharedString::from(link.display().to_string()))
                         .into_any_element(),
                 );
             }
-            MessageElement::Badge(_) => {}
         }
     }
     tokens
@@ -3702,15 +3718,11 @@ mod tests {
     #[test]
     fn resolved_cosmetics_borrow_overrides_and_preserve_the_author() {
         let author = Author {
-            paint: Some(NamePaint {
-                name: "stored".into(),
-                kind: PaintKind::Solid(0xff0000),
-            }),
-            badges: vec![Badge {
+            badges: vec![std::sync::Arc::new(Badge {
                 id: "moderator".into(),
                 url: "platform-badge".into(),
                 title: None,
-            }],
+            })],
             ..Default::default()
         };
         let cosmetics = bks_emotes::Cosmetics {
@@ -3718,32 +3730,28 @@ mod tests {
                 name: "resolved".into(),
                 kind: PaintKind::Solid(0x00ff00),
             }),
-            badge: Some(Badge {
+            badge: Some(std::sync::Arc::new(Badge {
                 id: "7tv".into(),
                 url: "cosmetic-badge".into(),
                 title: None,
-            }),
+            })),
         };
 
         // The borrowed paint and badges point to their source allocations.
         assert!(std::ptr::eq(
-            resolved_paint(&author, Some(&cosmetics)).unwrap(),
+            resolved_paint(Some(&cosmetics)).unwrap(),
             cosmetics.paint.as_ref().unwrap()
         ));
         let badges: Vec<_> = resolved_badges(&author, Some(&cosmetics)).collect();
         assert_eq!(badges.len(), 2);
-        assert!(std::ptr::eq(badges[0], cosmetics.badge.as_ref().unwrap()));
-        assert!(std::ptr::eq(badges[1], &author.badges[0]));
-        assert_eq!(author.paint.as_ref().unwrap().name, "stored");
+        assert!(std::ptr::eq(badges[0], cosmetics.badge.as_deref().unwrap()));
+        assert!(std::ptr::eq(badges[1], author.badges[0].as_ref()));
         assert_eq!(author.badges.len(), 1);
 
-        // Missing cosmetics preserve a paint already attached to the author.
+        // Missing cosmetics yield no paint and keep platform badges.
         let empty = bks_emotes::Cosmetics::default();
         for cosmetics in [None, Some(&empty)] {
-            assert!(std::ptr::eq(
-                resolved_paint(&author, cosmetics).unwrap(),
-                author.paint.as_ref().unwrap()
-            ));
+            assert!(resolved_paint(cosmetics).is_none());
             assert_eq!(resolved_badges(&author, cosmetics).count(), 1);
         }
     }
@@ -3752,31 +3760,31 @@ mod tests {
     fn resolved_badge_keeps_existing_order_and_deduplicates_by_id() {
         let author = Author {
             badges: vec![
-                Badge {
+                std::sync::Arc::new(Badge {
                     id: "moderator".into(),
                     url: "platform-badge".into(),
                     title: None,
-                },
-                Badge {
+                }),
+                std::sync::Arc::new(Badge {
                     id: "7tv".into(),
                     url: "stored-badge".into(),
                     title: None,
-                },
+                }),
             ],
             ..Default::default()
         };
         let cosmetics = bks_emotes::Cosmetics {
-            badge: Some(Badge {
+            badge: Some(std::sync::Arc::new(Badge {
                 id: "7tv".into(),
                 url: "new-badge".into(),
                 title: None,
-            }),
+            })),
             ..Default::default()
         };
         let badges: Vec<_> = resolved_badges(&author, Some(&cosmetics)).collect();
         assert_eq!(badges.len(), 2);
-        assert!(std::ptr::eq(badges[0], &author.badges[0]));
-        assert!(std::ptr::eq(badges[1], &author.badges[1]));
+        assert!(std::ptr::eq(badges[0], author.badges[0].as_ref()));
+        assert!(std::ptr::eq(badges[1], author.badges[1].as_ref()));
     }
 
     fn emote(name: &str, tooltip: EmoteTooltip) -> Emote {

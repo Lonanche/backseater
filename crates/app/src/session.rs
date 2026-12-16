@@ -25,7 +25,7 @@ use bks_youtube::YoutubeActions;
 use tokio::runtime::Handle;
 use tokio::sync::{watch, Mutex};
 
-type Sink = smol::channel::Sender<ChatEvent>;
+use crate::source_hub::EventSink as Sink;
 
 /// The Twitch token's *granted* scopes, process-wide (`None` = not logged in) —
 /// the render-path gates ([`twitch_scope_missing`]) read this instead of
@@ -234,9 +234,13 @@ impl Session {
     pub fn youtube_login(&self, events: Sink) {
         let this = self.clone();
         let Some(client) = bks_auth::youtube::active_client() else {
-            let _ = events.try_send(ChatEvent::Error(
-                "YouTube login isn't available in this build".into(),
-            ));
+            if let Err(smol::channel::TrySendError::Full(delivered)) = events.try_send(
+                ChatEvent::Error("YouTube login isn't available in this build".into()),
+            ) {
+                self.rt.spawn(async move {
+                    let _ = events.send_delivered(delivered).await;
+                });
+            }
             return;
         };
         tracing::info!("opening browser for YouTube login");

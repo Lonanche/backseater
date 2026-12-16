@@ -127,7 +127,7 @@ fn parse_events(
             None => {
                 let mut msg = build_message(channel, sub_badges, m.into_chat());
                 msg.historical = historical;
-                ChatEvent::Message(Box::new(msg))
+                ChatEvent::Message(std::sync::Arc::new(msg))
             }
         })
         .collect()
@@ -244,18 +244,12 @@ mod tests {
         assert_eq!(events.len(), 2);
         // Oldest-first: the payload is newest-first, so the plain message leads.
         assert!(matches!(&events[0], ChatEvent::Message(m) if m.historical));
-        let ChatEvent::Event {
-            text,
-            message,
-            details,
-            ..
-        } = &events[1]
-        else {
+        let ChatEvent::Event(ev) = &events[1] else {
             panic!("expected the celebration as an Event");
         };
-        assert_eq!(text, "habeeb82 subscribed for 2 months.");
-        assert!(details.historical);
-        assert!(message.as_ref().is_some_and(|m| m.historical));
+        assert_eq!(ev.text, "habeeb82 subscribed for 2 months.");
+        assert!(ev.details.historical);
+        assert!(ev.message.as_ref().is_some_and(|m| m.historical));
     }
 
     #[test]

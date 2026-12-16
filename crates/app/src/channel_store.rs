@@ -23,6 +23,7 @@
 //! show different subsets of the one shared buffer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use bks_core::{Message, Platform};
 use bks_platform::{ChatEvent, SuspiciousStatus};
@@ -35,6 +36,7 @@ use bks_platform::EventKind;
 use crate::chatview::{history_insert_index, row_key, ActivePin, LiveInfo, Row};
 use crate::controller::Controller;
 use crate::session::Session;
+use crate::source_hub::DeliveredEvent;
 use crate::{MAX_EVENTS, MAX_ROWS};
 
 /// How long a channel-point reward message (Twitch IRC) waits for its pubsub
@@ -45,9 +47,9 @@ const REWARD_PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(3
 const MAX_EVENTS_PER_UPDATE: usize = 64;
 
 fn drain_batch(
-    first: ChatEvent,
-    rx: &smol::channel::Receiver<ChatEvent>,
-    mut push: impl FnMut(ChatEvent),
+    first: DeliveredEvent,
+    rx: &smol::channel::Receiver<DeliveredEvent>,
+    mut push: impl FnMut(DeliveredEvent),
 ) {
     let started = std::time::Instant::now();
     push(first);
@@ -72,7 +74,7 @@ pub struct RetainedEvent {
     pub kind: EventKind,
     pub text: String,
     pub timestamp: DateTime<Utc>,
-    pub message: Option<Box<Message>>,
+    pub message: Option<Arc<Message>>,
     /// Structured extras for the panel's compact rows (see [`EventDetails`]).
     pub details: bks_platform::EventDetails,
     /// For a mass gift's per-recipient event: the sequence number of the batch
@@ -244,7 +246,7 @@ impl RowChange {
 
 fn borrowed_message(row: &Row) -> Option<&Message> {
     match row {
-        Row::Message { msg } => Some(msg),
+        Row::Message { msg, .. } => Some(msg),
         Row::Event {
             message: Some(msg), ..
         } => Some(msg),
@@ -316,10 +318,10 @@ pub struct ChannelModel {
     /// composer); a platform with nothing restricted has no entry.
     pub chat_modes: HashMap<Platform, bks_platform::ChatModes>,
     /// Picker emote sets per platform (channel 7TV + native).
-    pub emotes_twitch: Vec<bks_core::Emote>,
-    pub emotes_kick: Vec<bks_core::Emote>,
-    pub emotes_youtube: Vec<bks_core::Emote>,
-    pub emotes_tiktok: Vec<bks_core::Emote>,
+    pub emotes_twitch: Arc<[Arc<bks_core::Emote>]>,
+    pub emotes_kick: Arc<[Arc<bks_core::Emote>]>,
+    pub emotes_youtube: Arc<[Arc<bks_core::Emote>]>,
+    pub emotes_tiktok: Arc<[Arc<bks_core::Emote>]>,
     /// Whether the logged-in user moderates the Twitch channel (gates usercard
     /// mod actions).
     pub twitch_mod: bool,
@@ -343,7 +345,7 @@ pub struct ChannelModel {
     /// → a FIFO queue, so one user redeeming twice in the window keeps both
     /// messages (a plain map would clobber the first). A held message with no
     /// event within the window is flushed as a normal chat row.
-    pending_reward_msgs: HashMap<String, VecDeque<Box<Message>>>,
+    pending_reward_msgs: HashMap<String, VecDeque<(Arc<Message>, bool)>>,
     /// Redeemers whose "X redeemed …" event was just rendered without its
     /// message (the rare case where pubsub beat IRC). Their reward message,
     /// arriving within the window, renders as a normal row *below* the already-
@@ -611,7 +613,7 @@ impl ChannelModel {
             }
             // A trimmed row's suspicious mark goes with it (the side-table
             // otherwise only grows).
-            if let Row::Message { msg } = &row {
+            if let Row::Message { msg, .. } = &row {
                 if let Some(ids) = self.suspicious_ids.get_mut(&msg.platform) {
                     ids.remove(msg.id.as_str());
                 }
@@ -645,7 +647,11 @@ impl ChannelModel {
     /// anywhere), skipping the front scan that made an 800-line backlog O(n²).
     fn historical_insert_ix(&self, ts: DateTime<Utc>) -> Option<usize> {
         match self.rows.back() {
-            Some(Row::Message { msg }) if msg.historical && msg.timestamp <= ts => None,
+            Some(Row::Message { msg, historical })
+                if (*historical || msg.historical) && msg.timestamp <= ts =>
+            {
+                None
+            }
             Some(Row::Event {
                 historical: true,
                 timestamp,
@@ -672,7 +678,12 @@ impl ChannelModel {
     /// within [`REWARD_PAIR_WINDOW`] merges the two, and a flush after that window
     /// renders any still-unpaired message as a plain row (a reward that emits no
     /// community-points event).
-    fn handle_reward_message(&mut self, msg: Box<Message>, cx: &mut Context<Self>) {
+    fn handle_reward_message(
+        &mut self,
+        msg: Arc<Message>,
+        historical: bool,
+        cx: &mut Context<Self>,
+    ) {
         let key = msg.author.display_name.to_lowercase();
         let recent = self
             .recent_reward_events
@@ -680,34 +691,39 @@ impl ChannelModel {
             .is_some_and(|at| at.elapsed() < REWARD_PAIR_WINDOW);
         if recent {
             self.recent_reward_events.remove(&key);
-            self.insert_message(msg.into(), cx);
+            self.insert_message(msg, historical, cx);
             return;
         }
         let msg_id = msg.id.clone();
         self.pending_reward_msgs
             .entry(key.clone())
             .or_default()
-            .push_back(msg);
+            .push_back((msg, historical));
         cx.spawn(async move |model, cx| {
             cx.background_executor().timer(REWARD_PAIR_WINDOW).await;
             let _ = model.update(cx, |model, cx| {
                 // Flush only *this* timer's specific held message (by id) so an
                 // already-paired redemption's timer cannot prematurely flush a
                 // second redemption from the same user.
-                if let Some(msg) = model.take_pending_reward_msg_by_id(&key, &msg_id) {
-                    model.insert_message(msg.into(), cx);
+                if let Some((msg, historical)) = model.take_pending_reward_msg_by_id(&key, &msg_id)
+                {
+                    model.insert_message(msg, historical, cx);
                 }
             });
         })
         .detach();
     }
 
-    fn take_pending_reward_msg_by_id(&mut self, key: &str, msg_id: &str) -> Option<Box<Message>> {
+    fn take_pending_reward_msg_by_id(
+        &mut self,
+        key: &str,
+        msg_id: &str,
+    ) -> Option<(Arc<Message>, bool)> {
         let queue = self.pending_reward_msgs.get_mut(key)?;
         let msg = if !msg_id.is_empty() {
             queue
                 .iter()
-                .position(|m| m.id == msg_id)
+                .position(|(m, _)| m.id == msg_id)
                 .and_then(|i| queue.remove(i))
         } else {
             queue.pop_front()
@@ -728,26 +744,28 @@ impl ChannelModel {
         &mut self,
         key: &str,
         want_text: Option<&str>,
-    ) -> Option<Box<Message>> {
+    ) -> Option<Arc<Message>> {
         let queue = self.pending_reward_msgs.get_mut(key)?;
         let msg = want_text
-            .and_then(|want| queue.iter().position(|m| m.raw_text == want))
+            .and_then(|want| queue.iter().position(|(m, _)| m.raw_text == want))
             .and_then(|i| queue.remove(i))
-            .or_else(|| queue.pop_front());
+            .or_else(|| queue.pop_front())
+            .map(|(m, _)| m);
         if queue.is_empty() {
             self.pending_reward_msgs.remove(key);
         }
         msg
     }
 
-    fn insert_message(&mut self, msg: std::sync::Arc<Message>, cx: &mut Context<Self>) {
-        if !msg.historical {
-            self.row_push_back(Row::Message { msg }, cx);
+    fn insert_message(&mut self, msg: Arc<Message>, historical: bool, cx: &mut Context<Self>) {
+        let historical = historical || msg.historical;
+        if !historical {
+            self.row_push_back(Row::Message { msg, historical }, cx);
             return;
         }
         match self.historical_insert_ix(msg.timestamp) {
-            Some(i) => self.row_insert(i, Row::Message { msg }, cx),
-            None => self.row_push_back(Row::Message { msg }, cx),
+            Some(i) => self.row_insert(i, Row::Message { msg, historical }, cx),
+            None => self.row_push_back(Row::Message { msg, historical }, cx),
         }
     }
 
@@ -762,7 +780,7 @@ impl ChannelModel {
         kind: EventKind,
         text: String,
         timestamp: DateTime<Utc>,
-        mut message: Option<Box<Message>>,
+        mut message: Option<Arc<Message>>,
         details: bks_platform::EventDetails,
         cx: &mut Context<Self>,
     ) {
@@ -935,7 +953,12 @@ impl ChannelModel {
     /// of the old `ChatView::push`: everything that is channel state (rows, strikes,
     /// cosmetics, pins, live, emotes, mod status). Per-view concerns (ignore,
     /// mention tint, event-kind filter, panel tailing) are NOT here — views do them.
-    pub fn push(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+    pub fn push(&mut self, delivered: DeliveredEvent, cx: &mut Context<Self>) {
+        let seed_historical = delivered.historical;
+        let event = match Arc::try_unwrap(delivered.event) {
+            Ok(ev) => ev,
+            Err(arc) => (*arc).clone(),
+        };
         match event {
             ChatEvent::Message(msg) => {
                 // Global ignore drops the message before it ever enters the shared
@@ -945,27 +968,29 @@ impl ChannelModel {
                 if crate::settings::global_ignored(&msg) {
                     return;
                 }
+                let historical = seed_historical || msg.historical;
                 // A channel-point reward message (Twitch `custom-reward-id`) is
                 // paired with its "X redeemed …" event so it renders under that
                 // header. Hold it here unless the event already showed for this
                 // redeemer (then it renders as a normal row *below* the event).
                 if msg.reward_id.is_some() {
-                    self.handle_reward_message(msg, cx);
+                    self.handle_reward_message(msg, historical, cx);
                     return;
                 }
-                self.insert_message(msg.into(), cx);
+                self.insert_message(msg, historical, cx);
             }
             ChatEvent::System(text) => tracing::info!("{text}"),
             ChatEvent::Notice(text) => self.row_push_back(Row::System(text), cx),
             ChatEvent::Error(text) => self.row_push_back(Row::Error(text), cx),
-            ChatEvent::Event {
-                platform,
-                kind,
-                text,
-                timestamp,
-                message,
-                details,
-            } => {
+            ChatEvent::Event(ev) => {
+                let bks_platform::EventPayload {
+                    platform,
+                    kind,
+                    text,
+                    timestamp,
+                    message,
+                    details,
+                } = *ev;
                 // An exact replay of a buffered event (a reconnect gap-fill
                 // overlapping rows still shown) is skipped up front: letting it
                 // reach the retained-events push and only then having
@@ -982,7 +1007,7 @@ impl ChannelModel {
                 // retained for the events panel — it predates the session, and
                 // the panel would misread it as live activity. Gift grouping
                 // and reward pairing are live/panel concerns, skipped with it.
-                if details.historical {
+                if seed_historical || details.historical {
                     let row = Row::Event {
                         platform,
                         kind,
@@ -1013,7 +1038,7 @@ impl ChannelModel {
                 // The generic "X was timed out / banned" notice is posted only when
                 // no richer source will (`rich_mod_feed`: Twitch's EventSub feed once
                 // live, Kick always — seeded at construction). A historical clear is silent.
-                if !historical && !self.rich_mod_feed.contains(&platform) {
+                if !(seed_historical || historical) && !self.rich_mod_feed.contains(&platform) {
                     let note = match &user {
                         Some(u) if platform == Platform::YouTube => {
                             format!("{u} was hidden or timed out")
@@ -1031,24 +1056,27 @@ impl ChannelModel {
                     self.rich_mod_feed.remove(&platform);
                 }
             }
-            ChatEvent::AutoModHeld {
-                historical,
-                message_id,
-                user,
-                text,
-                reason,
-                ..
-            } => self.row_push_back(
-                Row::AutoMod {
+            ChatEvent::AutoModHeld(ev) => {
+                let bks_platform::AutoModHeldEvent {
                     historical,
                     message_id,
                     user,
                     text,
                     reason,
-                    resolved: None,
-                },
-                cx,
-            ),
+                    ..
+                } = *ev;
+                self.row_push_back(
+                    Row::AutoMod {
+                        historical: seed_historical || historical,
+                        message_id,
+                        user,
+                        text,
+                        reason,
+                        resolved: None,
+                    },
+                    cx,
+                );
+            }
             ChatEvent::AutoModResolved {
                 message_id,
                 status,
@@ -1083,7 +1111,8 @@ impl ChannelModel {
                     // read connection — this carried copy is the only one.
                     // (`row_keys` dedupes if Twitch ever starts echoing it.)
                     if !crate::settings::global_ignored(&message) {
-                        self.insert_message(message.into(), cx);
+                        let historical = seed_historical || message.historical;
+                        self.insert_message(message, historical, cx);
                     }
                 }
                 // A monitored copy not yet buffered arrives via the read
@@ -1153,16 +1182,18 @@ impl ChannelModel {
                 self.pins.remove(&platform);
                 cx.emit(ChannelEvent::PinsChanged);
             }
-            ChatEvent::Live {
-                platform,
-                historical,
-                live,
-                title,
-                game,
-                started_at,
-                last_stream,
-                link,
-            } => {
+            ChatEvent::Live(ev) => {
+                let bks_platform::LiveEvent {
+                    platform,
+                    historical,
+                    live,
+                    title,
+                    game,
+                    started_at,
+                    last_stream,
+                    link,
+                } = *ev;
+                let historical = seed_historical || historical;
                 // Post a live/offline *notice row* only when the flag actually
                 // flips (an in-place update — a late start time, or Kick's offline
                 // seed on join — updates state silently).
@@ -1243,12 +1274,13 @@ impl ChannelModel {
                 }
                 cx.emit(ChannelEvent::EmotesChanged);
             }
-            ChatEvent::Cosmetics {
-                platform,
-                user_id,
-                paint,
-                badge,
-            } => {
+            ChatEvent::Cosmetics(ev) => {
+                let bks_platform::CosmeticsEvent {
+                    platform,
+                    user_id,
+                    paint,
+                    badge,
+                } = *ev;
                 self.cosmetics.entry(platform).or_default().insert(
                     user_id.clone(),
                     (
@@ -1318,10 +1350,10 @@ fn prune_records<T>(
 /// attached chatter message — it can mention someone like any chat line.
 fn row_message(row: &Row) -> Option<std::sync::Arc<Message>> {
     match row {
-        Row::Message { msg } => Some(msg.clone()),
+        Row::Message { msg, .. } => Some(Arc::clone(msg)),
         Row::Event {
             message: Some(msg), ..
-        } => Some(std::sync::Arc::new((**msg).clone())),
+        } => Some(Arc::clone(msg)),
         _ => None,
     }
 }
@@ -1330,7 +1362,7 @@ fn row_message(row: &Row) -> Option<std::sync::Arc<Message>> {
 /// `Appended`/`Inserted` event — see [`ChannelEvent::Appended`]).
 fn row_historical(row: &Row) -> bool {
     match row {
-        Row::Message { msg } => msg.historical,
+        Row::Message { msg, historical } => *historical || msg.historical,
         Row::Event { historical, .. } | Row::AutoMod { historical, .. } => *historical,
         _ => false,
     }
@@ -1457,7 +1489,7 @@ fn build_model(
 }
 
 fn model_from_connection(
-    rx: smol::channel::Receiver<ChatEvent>,
+    rx: smol::channel::Receiver<DeliveredEvent>,
     controller: Controller,
     cx: &mut App,
 ) -> Entity<ChannelModel> {
@@ -1493,10 +1525,10 @@ fn model_from_connection(
             live_status: HashMap::new(),
             viewer_counts: HashMap::new(),
             chat_modes: HashMap::new(),
-            emotes_twitch: Vec::new(),
-            emotes_kick: Vec::new(),
-            emotes_youtube: Vec::new(),
-            emotes_tiktok: Vec::new(),
+            emotes_twitch: Arc::from([]),
+            emotes_kick: Arc::from([]),
+            emotes_youtube: Arc::from([]),
+            emotes_tiktok: Arc::from([]),
             twitch_mod: false,
             twitch_broadcaster: false,
             kick_mod: false,
@@ -1614,35 +1646,37 @@ mod tests {
                 _ => {}
             })
         });
-        let live = |live| ChatEvent::Live {
-            platform: Platform::Twitch,
-            historical: false,
-            live,
-            title: "stream title".into(),
-            game: "category".into(),
-            started_at: None,
-            last_stream: None,
-            link: None,
+        let live = |live| {
+            ChatEvent::Live(Box::new(bks_platform::LiveEvent {
+                platform: Platform::Twitch,
+                historical: false,
+                live,
+                title: "stream title".into(),
+                game: "category".into(),
+                started_at: None,
+                last_stream: None,
+                link: None,
+            }))
         };
-        let event = ChatEvent::Event {
+        let event = ChatEvent::Event(Box::new(bks_platform::EventPayload {
             platform: Platform::Twitch,
             kind: EventKind::Sub,
             text: "a subscription".into(),
             timestamp: Utc::now(),
             message: None,
             details: EventDetails::default(),
-        };
+        }));
         cx.update(|cx| {
             model.update(cx, |model, cx| {
-                model.push(crate::source_hub::historical(&live(true)), cx);
+                model.push(DeliveredEvent::historical(live(true)), cx);
                 assert!(model.live_status[&Platform::Twitch].live);
                 assert_eq!(model.live_status[&Platform::Twitch].title, "stream title");
                 assert!(
                     model.rows.is_empty(),
                     "live-state seed added a transition row"
                 );
-                model.push(crate::source_hub::historical(&event), cx);
-                model.push(crate::source_hub::historical(&event), cx);
+                model.push(DeliveredEvent::historical(event.clone()), cx);
+                model.push(DeliveredEvent::historical(event), cx);
                 assert_eq!(model.rows.len(), 1, "replayed public event was duplicated");
                 assert!(
                     model.events.is_empty(),
@@ -1661,8 +1695,8 @@ mod tests {
         assert_eq!(live_events.get(), 0);
         cx.update(|cx| {
             model.update(cx, |model, cx| {
-                model.push(crate::source_hub::historical(&live(false)), cx);
-                model.push(live(true), cx);
+                model.push(DeliveredEvent::historical(live(false)), cx);
+                model.push(DeliveredEvent::live(live(true)), cx);
                 assert_eq!(model.rows.len(), 2);
             })
         });
@@ -1733,13 +1767,14 @@ mod tests {
     fn bursts_are_processed_in_bounded_ordered_batches() {
         let (tx, rx) = smol::channel::bounded(MAX_EVENTS_PER_UPDATE * 3);
         for i in 0..MAX_EVENTS_PER_UPDATE * 3 {
-            tx.try_send(ChatEvent::Notice(i.to_string())).unwrap();
+            tx.try_send(DeliveredEvent::live(ChatEvent::Notice(i.to_string())))
+                .unwrap();
         }
         let mut received = Vec::new();
         while let Ok(first) = rx.try_recv() {
             let before = received.len();
             drain_batch(first, &rx, |event| {
-                if let ChatEvent::Notice(text) = event {
+                if let ChatEvent::Notice(text) = event.event.as_ref() {
                     received.push(text.parse::<usize>().unwrap());
                 }
             });

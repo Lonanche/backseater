@@ -136,6 +136,7 @@ const SEARCH_MIN_SIZE: gpui::Size<Pixels> = gpui::Size {
 pub(crate) enum Row {
     Message {
         msg: std::sync::Arc<Message>,
+        historical: bool,
     },
     System(String),
     /// A user-facing error (login/send/moderation failure, a bad command, ...),
@@ -152,7 +153,7 @@ pub(crate) enum Row {
         kind: EventKind,
         text: String,
         timestamp: chrono::DateTime<chrono::Utc>,
-        message: Option<Box<Message>>,
+        message: Option<std::sync::Arc<Message>>,
         /// A platform-assigned highlight color (Twitch announcement colors)
         /// overriding the kind's default accent; see `EventDetails::accent`.
         accent: Option<u32>,
@@ -195,7 +196,7 @@ pub(crate) struct ActivePin {
     /// Display name of the pinning moderator (empty when unknown).
     pub(crate) pinned_by: String,
     /// The pinned chat message, rendered like a normal chat line in the banner.
-    pub(crate) message: Box<Message>,
+    pub(crate) message: std::sync::Arc<Message>,
     /// When the pin expires; `None` = until unpinned / stream end.
     pub(crate) ends_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -312,7 +313,9 @@ pub(crate) fn history_insert_index<'a>(
 ) -> Option<usize> {
     rows.enumerate()
         .find(|(_, row)| match row {
-            Row::Message { msg, .. } => !msg.historical || msg.timestamp > ts,
+            Row::Message { msg, historical } => {
+                !(*historical || msg.historical) || msg.timestamp > ts
+            }
             Row::Event {
                 historical,
                 timestamp,
@@ -370,7 +373,7 @@ enum PopupItem {
     /// A chatter name (no `@`); inserted as `@Name `.
     Mention(String),
     /// An emote, its row showing the image; inserted as its bare name.
-    Emote(bks_core::Emote),
+    Emote(std::sync::Arc<bks_core::Emote>),
     /// A slash command under one spelling (aliases are their own rows), its
     /// row showing usage + description; inserted as `/name `.
     Command(crate::commands::CommandMatch),
@@ -615,7 +618,7 @@ pub(crate) struct ChatView {
     /// store once the burst ends ([`push`](Self::push) has no `Context`).
     /// Live mentions matched this burst, with each message's per-term sound
     /// verdict (computed at match time, against the matcher that matched it).
-    pending_mentions: Vec<(Message, bool)>,
+    pending_mentions: Vec<(std::sync::Arc<Message>, bool)>,
     /// Tails + repaints the mentions panel when a mention arrives in *any* tab
     /// (the store notifies on every push; mentions are rare).
     _mention_sub: gpui::Subscription,
@@ -728,11 +731,11 @@ pub(crate) struct ChatView {
     /// The logged-in user's personal Twitch emotes (sub/follower/global) —
     /// everything they can actually use, fetched lazily on the first picker
     /// open or `:`/Tab completion. Feeds the picker AND autocomplete.
-    personal_emotes: Vec<bks_core::Emote>,
+    personal_emotes: Vec<std::sync::Arc<bks_core::Emote>>,
     /// The viewed Twitch channel's remaining native emotes (ones the user
     /// can't use — not subscribed), shown locked-style in the picker like
     /// Twitch web but deliberately NOT autocompleted (they'd send as text).
-    channel_native_emotes: Vec<bks_core::Emote>,
+    channel_native_emotes: Vec<std::sync::Arc<bks_core::Emote>>,
     /// Whether the emote picker panel is open (toggled by its input-bar button).
     picker_open: bool,
     #[cfg(test)]
@@ -1086,8 +1089,8 @@ impl ChatView {
             self.applied_rows_generation = *generation;
         }
         self.mentions_panel
-            .apply(event, &self.mentions_list_state, |_, msg| {
-                !msg.historical && self.mentions.matches(&msg.raw_text)
+            .apply(event, &self.mentions_list_state, |_, historical, msg| {
+                !historical && !msg.historical && self.mentions.matches(&msg.raw_text)
             });
         match event {
             ChannelEvent::Appended {
@@ -1140,7 +1143,7 @@ impl ChatView {
                 }
                 // A new row may be a mention (for our terms) — flag the mentions
                 // panel to tail + feed the all-tabs store.
-                self.note_new_row(msg.as_deref());
+                self.note_new_row(msg.as_ref(), *historical);
                 if let Some(m) = msg.as_deref() {
                     self.arm_inline_preview(m, cx);
                     if !*historical
@@ -1175,7 +1178,7 @@ impl ChatView {
                     // past undated notice rows — so re-measure through it.
                     self.remeasure_through_next_dated(ix + 1, cx);
                 }
-                self.note_new_row(msg.as_deref());
+                self.note_new_row(msg.as_ref(), true);
                 if let Some(m) = msg.as_deref() {
                     self.arm_inline_preview(m, cx);
                 }
@@ -1344,18 +1347,19 @@ impl ChatView {
     /// looked up by index): if it mentions us, tail the mentions panel + feed
     /// the all-tabs store. (The events panel follows the model's
     /// `EventAppended` instead — its list tails natively.)
-    fn note_new_row(&mut self, msg: Option<&Message>) {
+    fn note_new_row(&mut self, msg: Option<&std::sync::Arc<Message>>, historical: bool) {
         let Some(msg) = msg else {
             return;
         };
         // The join backlog stays out of the mentions panel and the all-tabs
         // feed, so it must not light the unread indicator either — it used to,
         // leaving a lit dot over an empty panel on every launch.
-        if msg.historical || !self.mentions.matches(&msg.raw_text) {
+        if historical || msg.historical || !self.mentions.matches(&msg.raw_text) {
             return;
         }
         let sound = self.mentions.sound_for(&msg.raw_text);
-        self.pending_mentions.push((msg.clone(), sound));
+        self.pending_mentions
+            .push((std::sync::Arc::clone(msg), sound));
     }
 
     /// Reconnects this tab to `config`'s channels — used when a platform is *added
@@ -1525,7 +1529,7 @@ impl ChatView {
                         tab_id,
                         source: SharedString::from(source),
                         view: view.clone(),
-                        msg: Box::new(msg),
+                        msg,
                         sound,
                     },
                     cx,
@@ -1960,7 +1964,7 @@ impl ChatView {
             .iter()
             .rev()
             .find_map(|row| match row {
-                Row::Message { msg }
+                Row::Message { msg, .. }
                     if msg.platform == platform
                         && (msg.author.login.eq_ignore_ascii_case(name)
                             || msg.author.display_name.eq_ignore_ascii_case(name)) =>
@@ -2665,7 +2669,7 @@ impl ChatView {
             self.unpause_log(cx);
         }
         let index = self.channel.read(cx).rows.iter().position(|row| {
-            matches!(row, Row::Message { msg } if msg.platform == platform && msg.id == msg_id)
+            matches!(row, Row::Message { msg, .. } if msg.platform == platform && msg.id == msg_id)
         });
         match index {
             Some(ix) => {
@@ -3407,7 +3411,7 @@ impl ChatView {
             .rows
             .iter()
             .filter_map(|row| match row {
-                Row::Message { msg } => Some(msg.clone()),
+                Row::Message { msg, .. } => Some(msg.clone()),
                 _ => None,
             })
             .collect();
@@ -3430,7 +3434,7 @@ impl ChatView {
             .iter()
             .rev()
             .find_map(|row| match row {
-                Row::Message { msg } if msg.platform == platform && msg.id == id => {
+                Row::Message { msg, .. } if msg.platform == platform && msg.id == id => {
                     Some(msg.clone())
                 }
                 _ => None,
@@ -3540,7 +3544,7 @@ impl ChatView {
         let mut names: Vec<String> = Vec::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         for row in model.rows.iter().rev() {
-            if let Row::Message { msg } = row {
+            if let Row::Message { msg, .. } = row {
                 let display = &msg.author.display_name;
                 if starts_with_ci(display, &stem_lc) && seen_names.insert(display.to_lowercase()) {
                     names.push(display.clone());
@@ -3732,7 +3736,7 @@ impl ChatView {
                 .iter()
                 .rev()
                 .find_map(|row| match row {
-                    Row::Message { msg }
+                    Row::Message { msg, .. }
                         if msg.platform == *p && msg.author.login.eq_ignore_ascii_case(channel) =>
                     {
                         Some(msg.author.display_name.clone())
@@ -3754,7 +3758,7 @@ impl ChatView {
             let mut seen: HashSet<String> = broadcasters.iter().map(|b| b.to_lowercase()).collect();
             let mut out = broadcasters;
             for row in model.rows.iter().rev() {
-                if let Row::Message { msg } = row {
+                if let Row::Message { msg, .. } = row {
                     let name = &msg.author.display_name;
                     if plats.contains(&msg.platform) && seen.insert(name.to_lowercase()) {
                         out.push(name.clone());
@@ -3771,7 +3775,7 @@ impl ChatView {
             .collect();
         let mut seen: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
         for row in model.rows.iter() {
-            if let Row::Message { msg } = row {
+            if let Row::Message { msg, .. } = row {
                 let name = &msg.author.display_name;
                 if plats.contains(&msg.platform)
                     && starts_with_ci(name, &stem_lc)
@@ -3794,10 +3798,10 @@ impl ChatView {
     /// out fallback) every emote of that platform completes, so channel-specific
     /// Twitch emotes aren't dropped just because the tab also has a Kick channel.
     /// Personal Twitch emotes count as Twitch.
-    fn emote_popup_candidates(&self, stem: &str, cx: &App) -> Vec<bks_core::Emote> {
+    fn emote_popup_candidates(&self, stem: &str, cx: &App) -> Vec<std::sync::Arc<bks_core::Emote>> {
         use bks_core::Platform;
         let model = self.channel.read(cx);
-        let set_for = |p: &Platform| -> Vec<&bks_core::Emote> {
+        let set_for = |p: &Platform| -> Vec<&std::sync::Arc<bks_core::Emote>> {
             match p {
                 Platform::Kick => model.emotes_kick.iter().collect(),
                 Platform::YouTube => model.emotes_youtube.iter().collect(),
@@ -3808,7 +3812,7 @@ impl ChatView {
                     .collect(),
             }
         };
-        let sets: Vec<Vec<&bks_core::Emote>> =
+        let sets: Vec<Vec<&std::sync::Arc<bks_core::Emote>>> =
             self.target_platforms().iter().map(set_for).collect();
         let Some((first, rest)) = sets.split_first() else {
             return Vec::new();
@@ -3828,7 +3832,7 @@ impl ChatView {
         };
         let stem_lc = stem.to_lowercase();
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut out: Vec<bks_core::Emote> = Vec::new();
+        let mut out: Vec<std::sync::Arc<bks_core::Emote>> = Vec::new();
         for e in first {
             if !starts_with_ci(&e.name, &stem_lc)
                 || !seen.insert(e.name.as_str())
@@ -3836,7 +3840,7 @@ impl ChatView {
             {
                 continue;
             }
-            out.push((*e).clone());
+            out.push(std::sync::Arc::clone(e));
         }
         out.sort_by_cached_key(|e| e.name.to_lowercase());
         out
@@ -4315,6 +4319,13 @@ impl ChatView {
                         } else {
                             ev.message.as_deref()
                         },
+                        cosmetics: if hide_msgs {
+                            None
+                        } else {
+                            ev.message
+                                .as_deref()
+                                .and_then(|m| model.cosmetics_for(m.platform, &m.author.user_id))
+                        },
                         expandable,
                         expanded_names: names,
                         mention_click: Some(mention_click_for_platform(&view, ev.platform)),
@@ -4509,7 +4520,9 @@ impl ChatView {
                     &model.rows,
                     generation,
                     &self.mentions_list_state,
-                    |_, msg| !msg.historical && self.mentions.matches(&msg.raw_text),
+                    |_, historical, msg| {
+                        !historical && !msg.historical && self.mentions.matches(&msg.raw_text)
+                    },
                 );
             }
             let empty = self.mentions_panel.rows.is_empty();
@@ -5210,7 +5223,7 @@ impl ChatView {
             }
         }
         let messages = model.rows.iter().filter_map(|row| match row {
-            Row::Message { msg } => Some(msg),
+            Row::Message { msg, .. } => Some(msg),
             _ => None,
         });
         let thread = crate::thread::reconstruct(messages, seed_id);
@@ -6064,7 +6077,6 @@ mod tests {
                     color: None,
                     badges: Vec::new(),
                     user_id: String::new(),
-                    paint: None,
                 },
                 elements: Vec::new(),
                 raw_text: String::new(),
@@ -6075,6 +6087,7 @@ mod tests {
                 reward_id: None,
                 source: None,
             }),
+            historical,
         }
     }
 
@@ -6172,7 +6185,7 @@ mod tests {
         rows.push_back(event_row(100, false));
         insert(&mut rows, 50, true);
         match rows.front() {
-            Some(Row::Message { msg }) => assert_eq!(msg.timestamp.timestamp(), 50),
+            Some(Row::Message { msg, .. }) => assert_eq!(msg.timestamp.timestamp(), 50),
             _ => panic!("history should sort ahead of a live event"),
         }
     }

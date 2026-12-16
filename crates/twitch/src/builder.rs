@@ -52,12 +52,12 @@ pub(crate) fn gif_element(id: &str, url: &str, text: &str) -> Option<MessageElem
     if id.is_empty() || parsed.scheme() != "https" || parsed.host_str().is_none() {
         return None;
     }
-    Some(MessageElement::Gif {
+    Some(MessageElement::Gif(Box::new(bks_core::GifData {
         id: id.to_string(),
         // Twitch requires the complete supplied URL, including query parameters.
         url: url.to_string(),
         text: text.to_string(),
-    })
+    })))
 }
 
 pub(crate) fn build_privmsg_elements_with_gifs(
@@ -127,7 +127,7 @@ pub(crate) fn build_privmsg_elements_with_gifs(
         let name: String = chars[start..=end].iter().collect();
         match &mut element {
             MessageElement::Emote(emote) => std::sync::Arc::make_mut(emote).name = name,
-            MessageElement::Gif { text, .. } => *text = name,
+            MessageElement::Gif(gif) => gif.text = name,
             _ => unreachable!(),
         }
         elements.push(element);
@@ -148,7 +148,7 @@ mod tests {
             .map(|e| match e {
                 MessageElement::Text { text, .. } => format!("T:{text}"),
                 MessageElement::Emote(em) => format!("E:{}", em.name),
-                MessageElement::Gif { text, .. } => format!("G:{text}"),
+                MessageElement::Gif(gif) => format!("G:{}", gif.text),
                 _ => "?".into(),
             })
             .collect()
@@ -217,10 +217,8 @@ mod tests {
         let url = "https://media4.giphy.com/media/abc/giphy.gif?cid=one%2Ftwo&ep=v1_gifs_trending&rid=giphy.gif&ct=g;extra=1";
         let tag = format!("0-3|abc|{}", url.replace(';', "\\:"));
         let elements = build_privmsg_elements_with_gifs("[Hi]", "", &tag, None);
-        assert!(
-            matches!(&elements[..], [MessageElement::Gif { id, url: actual, text }]
-            if id == "abc" && actual == url && text == "[Hi]")
-        );
+        assert!(matches!(&elements[..], [MessageElement::Gif(gif)]
+            if gif.id == "abc" && gif.url == url && gif.text == "[Hi]"));
     }
 
     #[test]

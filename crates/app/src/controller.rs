@@ -23,6 +23,47 @@ use tokio::sync::Mutex;
 
 use crate::emote_cache;
 use crate::session::{self, Session};
+use crate::source_hub::EventSink as Sink;
+
+const MAX_KICK_USER_IDS: usize = 10_000;
+
+#[derive(Default)]
+struct KickUserIds {
+    ids: HashMap<String, u64>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl KickUserIds {
+    fn note(&mut self, login: &str, user_id: u64) {
+        let mut owned = None;
+        let key: &str = if login.is_ascii() && !login.bytes().any(|b| b.is_ascii_uppercase()) {
+            login
+        } else {
+            owned.insert(login.to_lowercase()).as_str()
+        };
+        if let Some(existing) = self.ids.get_mut(key) {
+            *existing = user_id;
+            return;
+        }
+        while self.ids.len() >= MAX_KICK_USER_IDS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&oldest);
+        }
+        let owned = owned.unwrap_or_else(|| login.to_string());
+        self.order.push_back(owned.clone());
+        self.ids.insert(owned, user_id);
+    }
+
+    fn get(&self, login: &str) -> Option<u64> {
+        if login.is_ascii() && !login.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.ids.get(login).copied()
+        } else {
+            self.ids.get(&login.to_lowercase()).copied()
+        }
+    }
+}
 
 /// The message a pending reply points at: which platform + the parent's id, plus
 /// the parent author/body so a reply's local echo (Twitch) can show the same
@@ -166,7 +207,7 @@ pub struct Controller {
     state: Arc<Mutex<State>>,
     /// Shared by all feeds displaying the same Kick channel, independently of
     /// which Twitch channel (if any) accompanies it.
-    kick_user_ids: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    kick_user_ids: Arc<std::sync::Mutex<KickUserIds>>,
     /// Only the platform producer reconnects/refreshes source state on login.
     /// Feed controllers observe login solely to maintain their own send target.
     owns_sources: bool,
@@ -178,7 +219,7 @@ pub struct Controller {
     /// App-wide login (shared across tabs).
     session: Session,
     /// Posts results back into this tab's feed as system notices.
-    events: smol::channel::Sender<ChatEvent>,
+    events: Sink,
     rt: Handle,
     /// This tab's Twitch channel (login, no `#`), empty if none.
     twitch_channel: String,
@@ -190,13 +231,14 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(
+    pub(crate) fn new(
         session: Session,
-        events: smol::channel::Sender<ChatEvent>,
+        events: impl Into<Sink>,
         rt: Handle,
         twitch_channel: String,
         kick_channel: String,
     ) -> Self {
+        let events = events.into();
         // A Kick-only tab has nowhere else to send, so it starts (and stays)
         // targeted at Kick; anything else defaults to Twitch.
         let target = if twitch_channel.is_empty() && !kick_channel.is_empty() {
@@ -206,7 +248,7 @@ impl Controller {
         };
         Self {
             state: Arc::new(Mutex::new(State::default())),
-            kick_user_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            kick_user_ids: Arc::new(std::sync::Mutex::new(KickUserIds::default())),
             owns_sources: true,
             target: Arc::new(std::sync::Mutex::new(target)),
             session,
@@ -439,15 +481,10 @@ impl Controller {
     }
 
     /// Records a Kick chatter's id once at the producer so `/ban`/`/timeout`
-    /// from any subscribed feed can resolve the target. Bounded so a 24x7
-    /// channel can't grow unboundedly.
-    pub fn note_kick_user(&self, login: String, user_id: u64) {
-        const MAX_KICK_USER_IDS: usize = 10_000;
-        let mut ids = self.kick_user_ids.lock().unwrap();
-        if ids.len() >= MAX_KICK_USER_IDS && !ids.contains_key(&login.to_lowercase()) {
-            ids.clear();
-        }
-        ids.insert(login.to_lowercase(), user_id);
+    /// from any subscribed feed can resolve the target. Bounded with FIFO eviction
+    /// so a 24x7 channel can't grow unboundedly or drop recent chatters all at once.
+    pub fn note_kick_user(&self, login: &str, user_id: u64) {
+        self.kick_user_ids.lock().unwrap().note(login, user_id);
     }
 
     /// Account actions for the settings UI. Each only mutates the shared
@@ -591,13 +628,27 @@ impl Controller {
 
     /// Reports a user-facing error in this tab's feed (a copyable error row).
     pub(crate) fn notice(&self, msg: impl Into<String>) {
-        let _ = self.events.try_send(ChatEvent::Error(msg.into()));
+        if let Err(smol::channel::TrySendError::Full(delivered)) =
+            self.events.try_send(ChatEvent::Error(msg.into()))
+        {
+            let sink = self.events.clone();
+            self.rt.spawn(async move {
+                let _ = sink.send_delivered(delivered).await;
+            });
+        }
     }
 
     /// Posts a muted confirmation row (a successful command with no other
     /// visible effect — warn/shoutout/raid). Errors go through [`Self::notice`].
     fn confirm(&self, msg: impl Into<String>) {
-        let _ = self.events.try_send(ChatEvent::Notice(msg.into()));
+        if let Err(smol::channel::TrySendError::Full(delivered)) =
+            self.events.try_send(ChatEvent::Notice(msg.into()))
+        {
+            let sink = self.events.clone();
+            self.rt.spawn(async move {
+                let _ = sink.send_delivered(delivered).await;
+            });
+        }
     }
 
     /// The Twitch actions client, posting the "log in first" hint when logged
@@ -1551,10 +1602,13 @@ impl Controller {
                     // The official feed has no "message deleted" event, so strike
                     // the line ourselves.
                     Ok(()) => {
-                        let _ = self.events.try_send(ChatEvent::DeleteMessage {
-                            platform: bks_core::Platform::YouTube,
-                            message_id: message_id.clone(),
-                        });
+                        let _ = self
+                            .events
+                            .send(ChatEvent::DeleteMessage {
+                                platform: bks_core::Platform::YouTube,
+                                message_id: message_id.clone(),
+                            })
+                            .await;
                     }
                     Err(err) => self.report_youtube_error(&err),
                 }
@@ -1654,12 +1708,7 @@ impl Controller {
             | ModAction::Unban { user } => user.clone(),
             ModAction::Delete { .. } => unreachable!("handled above"),
         };
-        let target_id = self
-            .kick_user_ids
-            .lock()
-            .unwrap()
-            .get(&user.to_lowercase())
-            .copied();
+        let target_id = self.kick_user_ids.lock().unwrap().get(&user);
         let Some(target_id) = target_id else {
             self.notice(format!(
                 "haven't seen '{user}' in Kick chat yet — can't resolve id"
@@ -1805,17 +1854,37 @@ mod tests {
         .with_sources(None, Some(&producer));
         assert!(Arc::ptr_eq(&first.state, &producer.state));
         assert!(Arc::ptr_eq(&first.kick_user_ids, &second.kick_user_ids));
-        producer.note_kick_user("Viewer".into(), 123);
+        producer.note_kick_user("Viewer", 123);
         assert_eq!(
             second.kick_user_ids.lock().unwrap().get("viewer"),
-            Some(&123)
+            Some(123)
         );
         *first.target.lock().unwrap() = SendTarget::Both;
         assert!(second.send_target() == SendTarget::Kick);
         first.notice("local error");
-        assert!(matches!(first_rx.try_recv(), Ok(ChatEvent::Error(text)) if text == "local error"));
+        assert!(matches!(
+            first_rx.try_recv(),
+            Ok(d) if matches!(d.event.as_ref(), ChatEvent::Error(text) if text == "local error")
+        ));
         assert!(second_rx.try_recv().is_err());
         assert!(source_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn kick_user_ids_evicts_oldest_without_clearing_recent() {
+        let mut cache = KickUserIds::default();
+        for ix in 0..MAX_KICK_USER_IDS {
+            cache.note(&format!("user{ix}"), ix as u64);
+        }
+        cache.note("user0", 99_999);
+        assert_eq!(cache.ids.len(), MAX_KICK_USER_IDS);
+        assert_eq!(cache.get("USER0"), Some(99_999));
+
+        cache.note("newest", 123_456);
+        assert_eq!(cache.ids.len(), MAX_KICK_USER_IDS);
+        assert_eq!(cache.get("user0"), None);
+        assert_eq!(cache.get("user1"), Some(1));
+        assert_eq!(cache.get("Newest"), Some(123_456));
     }
 
     #[tokio::test]

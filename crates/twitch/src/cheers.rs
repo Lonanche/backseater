@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use bks_core::{Color, Emote, EmoteTooltip, Message, MessageElement};
-use bks_platform::{ChatEvent, EventDetails, EventKind};
+use bks_platform::{ChatEvent, EventDetails, EventKind, EventPayload};
 use serde::Deserialize;
 
 #[derive(Clone, Deserialize)]
@@ -53,11 +53,12 @@ pub async fn load_cheermotes(
 
 /// Only an authoritative, positive IRC Bits tag makes a message a cheer.
 pub(crate) fn privmsg_event(message: Message, bits: Option<&str>) -> ChatEvent {
+    let message = Arc::new(message);
     let Some(bits) = bits.and_then(|s| s.parse::<u64>().ok()).filter(|n| *n > 0) else {
-        return ChatEvent::Message(Box::new(message));
+        return ChatEvent::Message(message);
     };
     let compact = format!("cheered {} Bits", bks_core::format_count(bits));
-    ChatEvent::Event {
+    ChatEvent::Event(Box::new(EventPayload {
         platform: message.platform,
         kind: EventKind::Bits,
         text: format!("{} {compact}", message.author.display_name),
@@ -69,8 +70,8 @@ pub(crate) fn privmsg_event(message: Message, bits: Option<&str>) -> ChatEvent {
             historical: message.historical,
             ..Default::default()
         },
-        message: Some(Box::new(message)),
-    }
+        message: Some(message),
+    }))
 }
 
 /// Called only for confirmed cheer events, before third-party emote resolution.

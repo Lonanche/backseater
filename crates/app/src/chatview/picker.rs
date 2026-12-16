@@ -23,7 +23,7 @@ use crate::{PICKER_COLUMNS, PICKER_GRID_HEIGHT};
 #[derive(PartialEq)]
 pub(super) enum PickerRow {
     Header(SharedString),
-    Emotes(Vec<bks_core::Emote>),
+    Emotes(Vec<std::sync::Arc<bks_core::Emote>>),
 }
 
 /// Fixed render size of one emote in the picker grid (the `img` height). Held as a
@@ -149,8 +149,16 @@ impl ChatView {
             // fresh fetch replacing it (see `fetch_twitch_emotes`).
             while let Ok(emotes) = rx.recv().await {
                 let ok = weak.update(cx, |this, cx| {
-                    this.personal_emotes = emotes.personal;
-                    this.channel_native_emotes = emotes.channel;
+                    this.personal_emotes = emotes
+                        .personal
+                        .into_iter()
+                        .map(std::sync::Arc::new)
+                        .collect();
+                    this.channel_native_emotes = emotes
+                        .channel
+                        .into_iter()
+                        .map(std::sync::Arc::new)
+                        .collect();
                     if this.picker_open {
                         this.refresh_picker_filter(cx);
                     }
@@ -188,12 +196,12 @@ impl ChatView {
     /// emotes (from the shared model) followed (on the Twitch tab) by the user's
     /// personal Twitch emotes and the viewed channel's locked natives. Cloned
     /// out so no model borrow is held.
-    pub(super) fn picker_tab_emotes(&self, cx: &App) -> Vec<bks_core::Emote> {
+    pub(super) fn picker_tab_emotes(&self, cx: &App) -> Vec<std::sync::Arc<bks_core::Emote>> {
         let model = self.channel.read(cx);
         match self.picker_tab {
-            bks_core::Platform::Kick => model.emotes_kick.clone(),
-            bks_core::Platform::YouTube => model.emotes_youtube.clone(),
-            bks_core::Platform::TikTok => model.emotes_tiktok.clone(),
+            bks_core::Platform::Kick => model.emotes_kick.iter().cloned().collect(),
+            bks_core::Platform::YouTube => model.emotes_youtube.iter().cloned().collect(),
+            bks_core::Platform::TikTok => model.emotes_tiktok.iter().cloned().collect(),
             _ => model
                 .emotes_twitch
                 .iter()
@@ -245,7 +253,7 @@ impl ChatView {
         let query = self.picker_query(cx);
         // Filter, preserving order; group by provider with first-seen ordering.
         let mut order: Vec<String> = Vec::new();
-        let mut groups: HashMap<String, Vec<bks_core::Emote>> = HashMap::new();
+        let mut groups: HashMap<String, Vec<std::sync::Arc<bks_core::Emote>>> = HashMap::new();
         for emote in self.picker_tab_emotes(cx) {
             if !query.is_empty() && !emote.name.to_lowercase().contains(&query) {
                 continue;

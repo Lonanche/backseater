@@ -163,7 +163,7 @@ pub(crate) fn usernotice_event(
     // the chatter's message, decorated with `msg-param-color` — so it must be
     // handled before the system-msg bail below (which silently dropped them).
     if let tmi::msg::user_notice::Event::Announcement(a) = un.event() {
-        return Some(ChatEvent::Event {
+        return Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
             platform: Platform::Twitch,
             kind: EventKind::Announcement,
             text: "📢 Announcement".to_string(),
@@ -177,7 +177,7 @@ pub(crate) fn usernotice_event(
                 accent: announcement_accent(a.highlight_color()),
                 ..Default::default()
             },
-        });
+        })));
     }
     let milestone_sender = irc
         .tag("login")
@@ -208,14 +208,14 @@ pub(crate) fn usernotice_event(
             text = format!("{name} {}", text.trim());
         }
     }
-    Some(ChatEvent::Event {
+    Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::Twitch,
         kind: usernotice_kind(un),
         text,
         timestamp: un.timestamp(),
         message: usernotice_message(un, milestone_sender),
         details,
-    })
+    })))
 }
 
 /// The chat message attached to a USERNOTICE (a sub/resub's optional line, an
@@ -226,7 +226,7 @@ pub(crate) fn usernotice_event(
 fn usernotice_message(
     un: &tmi::msg::UserNotice<'_>,
     milestone_sender: Option<(&str, &str, &str)>,
-) -> Option<Box<Message>> {
+) -> Option<std::sync::Arc<Message>> {
     let user_msg = un.text().filter(|s| !s.trim().is_empty())?;
     // tmi treats unknown event types as anonymous, including viewermilestone.
     // Recover its identity from the raw tags without affecting anonymous gifts.
@@ -238,7 +238,7 @@ fn usernotice_message(
     } else {
         return None;
     };
-    Some(Box::new(Message {
+    Some(std::sync::Arc::new(Message {
         id: un.message_id().to_string(),
         platform: Platform::Twitch,
         channel: bks_core::strip_channel(un.channel()).to_string(),
@@ -249,7 +249,6 @@ fn usernotice_message(
             color: un.color().and_then(Color::from_hex),
             badges: un.badges().map(badge_from_irc).collect(),
             user_id: user_id.to_string(),
-            paint: None,
         },
         elements: build_privmsg_elements(user_msg, un.raw_emotes(), None),
         raw_text: user_msg.to_string(),
@@ -551,18 +550,19 @@ pub(crate) fn privmsg_to_message(
         color,
         badges,
         user_id: pm.sender().id().to_string(),
-        paint: None,
     };
 
     // On a reply, Twitch prepends `@ParentName ` to the body; carry the parent's
     // author + text as a `ReplyParent` so the UI can show a "replying to" line.
-    let reply = pm.reply_to().map(|r| ReplyParent {
-        author: r.sender().name().to_string(),
-        text: r.text().to_string(),
-        // `message_id` is the message replied to directly; `thread_parent_message_id`
-        // is the thread root — both let the UI reconstruct the whole chain.
-        parent_id: Some(r.message_id().to_string()),
-        thread_root_id: Some(r.thread_parent_message_id().to_string()),
+    let reply = pm.reply_to().map(|r| {
+        Box::new(ReplyParent {
+            author: r.sender().name().to_string(),
+            text: r.text().to_string(),
+            // `message_id` is the message replied to directly; `thread_parent_message_id`
+            // is the thread root — both let the UI reconstruct the whole chain.
+            parent_id: Some(r.message_id().to_string()),
+            thread_root_id: Some(r.thread_parent_message_id().to_string()),
+        })
     });
 
     // Twitch message bodies carry no per-run color; the whole run is uncolored.
@@ -610,7 +610,7 @@ pub(crate) fn privmsg_to_message(
 /// derive our moderator status (the read connection delivers our sent messages
 /// back with full identity, so no local echo needs our badges/name/color).
 pub(crate) struct SelfState {
-    badges: Vec<Badge>,
+    badges: Vec<std::sync::Arc<Badge>>,
 }
 
 impl SelfState {
@@ -641,13 +641,13 @@ impl SelfState {
 /// Converts one tmi badge into our `set-id/version` keyed [`Badge`] (url filled
 /// in later). Kept separate so the id format can be unit-tested against the
 /// badge map's keys.
-fn badge_from_irc(b: &tmi::Badge<'_>) -> Badge {
+fn badge_from_irc(b: &tmi::Badge<'_>) -> std::sync::Arc<Badge> {
     let data = b.as_badge_data();
-    Badge {
+    std::sync::Arc::new(Badge {
         id: format!("{}/{}", data.name(), data.version()),
         url: String::new(),
         title: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -658,7 +658,10 @@ mod tests {
     fn badge_ids(raw: &str) -> Vec<String> {
         let irc = IrcMessageRef::parse(raw).unwrap();
         let pm = tmi::msg::Privmsg::from_irc(irc).unwrap();
-        pm.badges().map(badge_from_irc).map(|b| b.id).collect()
+        pm.badges()
+            .map(badge_from_irc)
+            .map(|b| b.id.clone())
+            .collect()
     }
 
     fn parse_privmsg(raw: &str) -> tmi::msg::Privmsg<'_> {
@@ -678,8 +681,8 @@ mod tests {
             privmsg_to_message("test", &parse_privmsg(raw), false, gifs, Default::default());
         assert_eq!(message.raw_text, "[Hi] Kappa");
         assert!(matches!(&message.elements[..], [
-            MessageElement::Gif { text, url, .. }, MessageElement::Text { .. }, MessageElement::Emote(emote)
-        ] if text == "[Hi]" && url.ends_with("?cid=keep") && emote.name == "Kappa"));
+            MessageElement::Gif(gif), MessageElement::Text { .. }, MessageElement::Emote(emote)
+        ] if gif.text == "[Hi]" && gif.url.ends_with("?cid=keep") && emote.name == "Kappa"));
     }
 
     #[test]
@@ -831,10 +834,12 @@ mod tests {
         SelfState {
             badges: badge_ids
                 .iter()
-                .map(|id| Badge {
-                    id: id.to_string(),
-                    url: String::new(),
-                    title: None,
+                .map(|id| {
+                    std::sync::Arc::new(Badge {
+                        id: id.to_string(),
+                        url: String::new(),
+                        title: None,
+                    })
                 })
                 .collect(),
         }
@@ -889,11 +894,10 @@ mod tests {
                    :tmi.twitch.tv USERNOTICE #posty :hi";
         let un = parse_usernotice(raw);
         assert_eq!(usernotice_kind(&un), EventKind::WatchStreak);
-        let ChatEvent::Event {
-            message: Some(message),
-            ..
-        } = usernotice_event_raw(raw).unwrap()
-        else {
+        let ChatEvent::Event(ev) = usernotice_event_raw(raw).unwrap() else {
+            panic!("watch streak should retain its attached message");
+        };
+        let Some(message) = ev.message else {
             panic!("watch streak should retain its attached message");
         };
         assert_eq!(message.raw_text, "hi");
@@ -903,7 +907,7 @@ mod tests {
         assert_eq!(message.author.badges.len(), 1);
         assert!(matches!(
             usernotice_event_raw(&raw.replace(" :hi", "")),
-            Some(ChatEvent::Event { message: None, .. })
+            Some(ChatEvent::Event(ev)) if ev.message.is_none()
         ));
     }
 
@@ -915,40 +919,33 @@ mod tests {
                    system-msg=has\\sbeen\\sa\\smoderator\\sfor\\s78\\smonths!;\
                    tmi-sent-ts=1594555275886;user-id=40286300 \
                    :tmi.twitch.tv USERNOTICE #posty";
-        let Some(ChatEvent::Event {
-            text,
-            kind,
-            details,
-            message,
-            ..
-        }) = usernotice_event_raw(raw)
-        else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(raw) else {
             panic!("expected a modiversary event");
         };
-        assert_eq!(kind, EventKind::Other);
-        assert_eq!(text, "ModViewer has been a moderator for 78 months!");
-        assert_eq!(details.actor.as_deref(), Some("ModViewer"));
+        assert_eq!(ev.kind, EventKind::Other);
+        assert_eq!(ev.text, "ModViewer has been a moderator for 78 months!");
+        assert_eq!(ev.details.actor.as_deref(), Some("ModViewer"));
         assert_eq!(
-            details.compact.as_deref(),
+            ev.details.compact.as_deref(),
             Some("has been a moderator for 78 months!")
         );
-        assert!(message.is_none());
-        let Some(ChatEvent::Event {
-            message: Some(message),
-            ..
-        }) = usernotice_event_raw(&format!("{raw} :Thanks everyone!"))
+        assert!(ev.message.is_none());
+        let Some(ChatEvent::Event(ev2)) = usernotice_event_raw(&format!("{raw} :Thanks everyone!"))
         else {
+            panic!("expected the moderator's attached message");
+        };
+        let Some(message) = ev2.message else {
             panic!("expected the moderator's attached message");
         };
         assert_eq!(message.author.display_name, "ModViewer");
         assert_eq!(message.author.login, "modviewer");
         assert_eq!(message.raw_text, "Thanks everyone!");
-        let Some(ChatEvent::Event { text, .. }) =
+        let Some(ChatEvent::Event(ev3)) =
             usernotice_event_raw(&raw.replace("display-name=ModViewer", "display-name="))
         else {
             panic!("expected login fallback");
         };
-        assert_eq!(text, "modviewer has been a moderator for 78 months!");
+        assert_eq!(ev3.text, "modviewer has been a moderator for 78 months!");
     }
 
     #[test]
@@ -976,16 +973,13 @@ mod tests {
                    tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
                    :tmi.twitch.tv USERNOTICE #qaixx :peepoEvil";
         match usernotice_event_raw(raw) {
-            Some(ChatEvent::Event {
-                timestamp,
-                message: Some(msg),
-                ..
-            }) => {
+            Some(ChatEvent::Event(ev)) if ev.message.is_some() => {
+                let msg = ev.message.unwrap();
                 assert_eq!(msg.author.display_name, "Oilrats");
                 assert_eq!(msg.author.login, "oilrats");
                 assert_eq!(msg.raw_text, "peepoEvil");
                 assert_eq!(msg.channel, "qaixx");
-                assert_eq!(msg.timestamp, timestamp);
+                assert_eq!(msg.timestamp, ev.timestamp);
                 assert_eq!(msg.author.badges.len(), 1);
             }
             other => panic!("expected an event with an attached message, got {other:?}"),
@@ -1002,17 +996,13 @@ mod tests {
                    tmi-sent-ts=1738762344755;user-id=955666532;user-type=mod;vip=0 \
                    :tmi.twitch.tv USERNOTICE #trausi :big news everyone";
         match usernotice_event_raw(raw) {
-            Some(ChatEvent::Event {
-                kind,
-                message: Some(msg),
-                details,
-                ..
-            }) => {
-                assert_eq!(kind, EventKind::Announcement);
+            Some(ChatEvent::Event(ev)) if ev.message.is_some() => {
+                let msg = ev.message.unwrap();
+                assert_eq!(ev.kind, EventKind::Announcement);
                 assert_eq!(msg.raw_text, "big news everyone");
                 assert_eq!(msg.author.display_name, "qaixx");
-                assert_eq!(details.accent, Some(0x1E69FF));
-                assert_eq!(details.actor.as_deref(), Some("qaixx"));
+                assert_eq!(ev.details.accent, Some(0x1E69FF));
+                assert_eq!(ev.details.actor.as_deref(), Some("qaixx"));
             }
             other => panic!("expected an announcement event, got {other:?}"),
         }
@@ -1027,9 +1017,9 @@ mod tests {
                    system-msg=;tmi-sent-ts=1695554663565;user-id=82008718;user-type=mod \
                    :tmi.twitch.tv USERNOTICE #lonanche :$ping xd";
         match usernotice_event_raw(raw) {
-            Some(ChatEvent::Event { kind, details, .. }) => {
-                assert_eq!(kind, EventKind::Announcement);
-                assert_eq!(details.accent, None);
+            Some(ChatEvent::Event(ev)) => {
+                assert_eq!(ev.kind, EventKind::Announcement);
+                assert_eq!(ev.details.accent, None);
             }
             other => panic!("expected an announcement event, got {other:?}"),
         }
@@ -1047,12 +1037,8 @@ mod tests {
                    tmi-sent-ts=1582685713242;user-id=224005980;user-type= \
                    :tmi.twitch.tv USERNOTICE #oilrats";
         match usernotice_event_raw(raw) {
-            Some(ChatEvent::Event {
-                text,
-                message: None,
-                ..
-            }) => {
-                assert_eq!(text, "posty subscribed with Twitch Prime.");
+            Some(ChatEvent::Event(ev)) if ev.message.is_none() => {
+                assert_eq!(ev.text, "posty subscribed with Twitch Prime.");
             }
             other => panic!("expected a message-less event, got {other:?}"),
         }
@@ -1125,24 +1111,20 @@ mod tests {
                    system-msg=Oilrats\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s12\\smonths!;\
                    tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
                    :tmi.twitch.tv USERNOTICE #qaixx :peepoEvil";
-        let Some(ChatEvent::Event {
-            kind,
-            text,
-            details,
-            message: Some(msg),
-            ..
-        }) = usernotice_event_raw(raw)
-        else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(raw) else {
             panic!("expected multimonth resub event with message");
         };
-        assert_eq!(kind, EventKind::Sub);
+        let msg = ev
+            .message
+            .expect("expected multimonth resub event with message");
+        assert_eq!(ev.kind, EventKind::Sub);
         assert_eq!(
-            text,
+            ev.text,
             "Oilrats subscribed at Tier 1 for 6 months in advance! They've subscribed for 12 months!"
         );
-        assert_eq!(details.actor.as_deref(), Some("Oilrats"));
+        assert_eq!(ev.details.actor.as_deref(), Some("Oilrats"));
         assert_eq!(
-            details.compact.as_deref(),
+            ev.details.compact.as_deref(),
             Some("resubbed · 12 mo · 6 mo in advance · Tier 1")
         );
         assert_eq!(msg.raw_text, "peepoEvil");
@@ -1160,15 +1142,15 @@ mod tests {
                       system-msg=cohnrrrr\\ssubscribed\\sat\\sTier\\s2.\\sThey've\\ssubscribed\\sfor\\s18\\smonths,\\scurrently\\son\\sa\\s9\\smonth\\sstreak!;\
                       tmi-sent-ts=1797382535850;user-id=1035159010;user-type= \
                       :tmi.twitch.tv USERNOTICE #jynxzi";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(shared) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(shared) else {
             panic!("expected multimonth resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "cohnrrrr subscribed at Tier 2 for 3 months in advance! They've subscribed for 18 months, currently on a 9 month streak!"
         );
         assert_eq!(
-            details.compact.as_deref(),
+            ev.details.compact.as_deref(),
             Some("resubbed · 18 mo · 3 mo in advance · Tier 2")
         );
 
@@ -1176,11 +1158,11 @@ mod tests {
             "msg-param-should-share-streak=1",
             "msg-param-should-share-streak=0",
         );
-        let Some(ChatEvent::Event { text, .. }) = usernotice_event_raw(&hidden) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(&hidden) else {
             panic!("expected multimonth resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "cohnrrrr subscribed at Tier 2 for 3 months in advance! They've subscribed for 18 months!"
         );
     }
@@ -1197,12 +1179,15 @@ mod tests {
                    system-msg=dmabot\\ssubscribed\\sat\\sTier\\s1.;\
                    tmi-sent-ts=1601676954267;user-id=421031430;user-type= \
                    :tmi.twitch.tv USERNOTICE #dmatech";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(raw) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(raw) else {
             panic!("expected multimonth sub event");
         };
-        assert_eq!(text, "dmabot subscribed at Tier 1 for 3 months in advance!");
         assert_eq!(
-            details.compact.as_deref(),
+            ev.text,
+            "dmabot subscribed at Tier 1 for 3 months in advance!"
+        );
+        assert_eq!(
+            ev.details.compact.as_deref(),
             Some("subscribed · 3 mo in advance · Tier 1")
         );
     }
@@ -1221,15 +1206,15 @@ mod tests {
                    system-msg=K0rK3n1\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s151\\smonths!;\
                    tmi-sent-ts=1797411474316;user-id=58218376;user-type= \
                    :tmi.twitch.tv USERNOTICE #summit1g";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(raw) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(raw) else {
             panic!("expected resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "K0rK3n1 subscribed at Tier 1. They've subscribed for 151 months!"
         );
         assert_eq!(
-            details.compact.as_deref(),
+            ev.details.compact.as_deref(),
             Some("resubbed · 151 mo · Tier 1")
         );
     }
@@ -1246,11 +1231,11 @@ mod tests {
                          system-msg=swailogic2\\ssubscribed\\sat\\sTier\\s1.;\
                          tmi-sent-ts=1797412049137;user-id=1150771273;user-type= \
                          :tmi.twitch.tv USERNOTICE #xqc";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(one_month) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(one_month) else {
             panic!("expected sub event");
         };
-        assert_eq!(text, "swailogic2 subscribed at Tier 1.");
-        assert_eq!(details.compact.as_deref(), Some("subscribed · Tier 1"));
+        assert_eq!(ev.text, "swailogic2 subscribed at Tier 1.");
+        assert_eq!(ev.details.compact.as_deref(), Some("subscribed · Tier 1"));
 
         let gifted = "@badge-info=subscriber/3;badges=subscriber/3;color=;\
                       display-name=Lucky;emotes=;flags=;id=abc;login=lucky;mod=0;\
@@ -1262,14 +1247,17 @@ mod tests {
                       system-msg=Lucky\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s3\\smonths!;\
                       tmi-sent-ts=1797412049137;user-id=1150771273;user-type= \
                       :tmi.twitch.tv USERNOTICE #xqc";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(gifted) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(gifted) else {
             panic!("expected gifted resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "Lucky subscribed at Tier 1. They've subscribed for 3 months!"
         );
-        assert_eq!(details.compact.as_deref(), Some("resubbed · 3 mo · Tier 1"));
+        assert_eq!(
+            ev.details.compact.as_deref(),
+            Some("resubbed · 3 mo · Tier 1")
+        );
     }
 
     #[test]
@@ -1285,16 +1273,16 @@ mod tests {
                        system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1\\sfor\\s3\\smonths\\sin\\sadvance!;\
                        tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
                        :tmi.twitch.tv USERNOTICE #qaixx";
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(already) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(already) else {
             panic!("expected resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "oilrats subscribed at Tier 1 for 3 months in advance!"
         );
-        assert_eq!(details.actor.as_deref(), Some("oilrats"));
+        assert_eq!(ev.details.actor.as_deref(), Some("oilrats"));
         assert_eq!(
-            details.compact.as_deref(),
+            ev.details.compact.as_deref(),
             Some("resubbed · 6 mo · 3 mo in advance · Tier 1")
         );
 
@@ -1302,14 +1290,14 @@ mod tests {
             "system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1\\sfor\\s3\\smonths\\sin\\sadvance!;",
             "system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1.;",
         );
-        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(&fallback) else {
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(&fallback) else {
             panic!("expected resub event");
         };
         assert_eq!(
-            text,
+            ev.text,
             "oilrats subscribed at Tier 1 for 3 months in advance! They've subscribed for 6 months!"
         );
-        assert_eq!(details.actor.as_deref(), Some("oilrats"));
+        assert_eq!(ev.details.actor.as_deref(), Some("oilrats"));
     }
 
     #[test]

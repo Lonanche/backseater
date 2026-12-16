@@ -605,7 +605,7 @@ fn parse_pubsub_event(channel_id: &str, raw_pubsub: &str) -> Option<ChatEvent> {
     match payload.kind.as_str() {
         "reward-redeemed" => {
             let data: RedeemData = serde_json::from_value(payload.data).ok()?;
-            Some(ChatEvent::Event {
+            Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
                 platform: Platform::Twitch,
                 kind: EventKind::Reward,
                 text: redeem_text(&data.redemption),
@@ -616,7 +616,7 @@ fn parse_pubsub_event(channel_id: &str, raw_pubsub: &str) -> Option<ChatEvent> {
                 // message is attached here.
                 message: None,
                 details: redeem_details(&data.redemption),
-            })
+            })))
         }
         // A new pin, or an existing pin's duration updated — both carry the
         // full message, and one mod pin is active at a time, so both just
@@ -717,7 +717,6 @@ fn pin_event(data: PinData) -> Option<ChatEvent> {
             display_name: msg.sender.display_name,
             color: Color::from_hex(&msg.sender.chat_color),
             badges: Vec::new(),
-            paint: None,
             user_id: msg.sender.id,
         },
         raw_text: msg.content.text,
@@ -732,7 +731,7 @@ fn pin_event(data: PinData) -> Option<ChatEvent> {
     Some(ChatEvent::PinMessage {
         platform: Platform::Twitch,
         pinned_by: data.pinned_by.display_name,
-        message: Box::new(message),
+        message: std::sync::Arc::new(message),
         ends_at,
     })
 }
@@ -896,10 +895,8 @@ mod tests {
         let ChatEvent::PinMessage { message, .. } = pin_event(data).unwrap() else {
             panic!("expected pin message");
         };
-        assert!(
-            matches!(&message.elements[..], [MessageElement::Gif { id, url, text }]
-            if id == "hi" && url.ends_with("?cid=keep") && text == "[Hi]")
-        );
+        assert!(matches!(&message.elements[..], [MessageElement::Gif(gif)]
+            if gif.id == "hi" && gif.url.ends_with("?cid=keep") && gif.text == "[Hi]"));
     }
 
     #[test]

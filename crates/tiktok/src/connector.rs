@@ -94,7 +94,7 @@ struct State {
 
 impl State {
     fn live_event(&self, channel: &str, live: bool) -> ChatEvent {
-        ChatEvent::Live {
+        ChatEvent::Live(Box::new(bks_platform::LiveEvent {
             platform: Platform::TikTok,
             historical: false,
             live,
@@ -107,7 +107,7 @@ impl State {
             started_at: if live { self.started_at } else { None },
             last_stream: None,
             link: live.then(|| Platform::TikTok.channel_url(channel)),
-        }
+        }))
     }
 
     async fn set_live(&mut self, channel: &str, live: bool, tx: &ChatSink) {
@@ -134,16 +134,16 @@ impl State {
     fn ingest(&mut self, channel: &str, event: TikTokLiveEvent) -> Vec<ChatEvent> {
         let event = match event {
             TikTokLiveEvent::Chat(msg) => builder::chat(channel, &msg, false)
-                .map(Box::new)
+                .map(std::sync::Arc::new)
                 .map(ChatEvent::Message),
             TikTokLiveEvent::ChatHistory(msg) => builder::chat(channel, &msg, true)
-                .map(Box::new)
+                .map(std::sync::Arc::new)
                 .map(ChatEvent::Message),
             TikTokLiveEvent::EmoteChat(msg) => builder::emote_chat(channel, &msg, false)
-                .map(Box::new)
+                .map(std::sync::Arc::new)
                 .map(ChatEvent::Message),
             TikTokLiveEvent::EmoteChatHistory(msg) => builder::emote_chat(channel, &msg, true)
-                .map(Box::new)
+                .map(std::sync::Arc::new)
                 .map(ChatEvent::Message),
             TikTokLiveEvent::RoomUserSeq(msg) => {
                 let count = u64::try_from(msg.viewer_count).ok();
@@ -377,7 +377,7 @@ mod tests {
         let mut state = State::default();
         let event = decoded.into_iter().next().unwrap();
         assert!(matches!(state.ingest("creator", event.clone()).as_slice(),
-            [ChatEvent::Event { kind: EventKind::Sub, text, .. }] if text == "Bob subscription update (3 months)"));
+            [ChatEvent::Event(ev)] if ev.kind == EventKind::Sub && ev.text == "Bob subscription update (3 months)"));
         assert!(state.ingest("creator", event).is_empty());
     }
 
@@ -480,7 +480,7 @@ mod tests {
         state.set_live("creator", false, &tx).await;
         assert!(matches!(
             rx.recv().await,
-            Some(ChatEvent::Live { live: false, .. })
+            Some(ChatEvent::Live(ev)) if !ev.live
         ));
         assert!(matches!(
             rx.recv().await,

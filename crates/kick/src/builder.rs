@@ -266,7 +266,10 @@ fn title_case(s: &str) -> String {
 /// `badges_v2` entries (each carries its own CDN image) come first in
 /// `sort_order` — that matches Kick's own display order (level 1, kicks gifter 4
 /// precede the inline subscriber/vip/... badges) — followed by the inline `badges`.
-pub fn build_badges(identity: &Identity, sub_badges: &[SubscriberBadge]) -> Vec<Badge> {
+pub fn build_badges(
+    identity: &Identity,
+    sub_badges: &[SubscriberBadge],
+) -> Vec<std::sync::Arc<Badge>> {
     let mut v2: Vec<&KickBadgeV2> = identity.badges_v2.iter().collect();
     v2.sort_by_key(|b| b.sort_order);
     let v2 = v2.into_iter().filter_map(v2_badge);
@@ -281,19 +284,19 @@ pub fn build_badges(identity: &Identity, sub_badges: &[SubscriberBadge]) -> Vec<
                 b.count,
                 bks_core::plural(b.count, "month", "months")
             );
-            Badge {
+            std::sync::Arc::new(Badge {
                 id: format!("subscriber/{}", b.count),
                 url: subscriber_badge_url(sub_badges, b.count)
                     .unwrap_or_default()
                     .to_string(),
                 title: Some(title),
-            }
+            })
         } else {
-            Badge {
+            std::sync::Arc::new(Badge {
                 id: b.badge_type.clone(),
                 url: String::new(),
                 title: Some(kick_badge_title(&b.badge_type)),
-            }
+            })
         }
     });
     v2.chain(inline).collect()
@@ -302,7 +305,7 @@ pub fn build_badges(identity: &Identity, sub_badges: &[SubscriberBadge]) -> Vec<
 /// Converts a displayed `badges_v2` entry into a [`Badge`] with its CDN image.
 /// The level badge reads "Level N"; others title-case their name
 /// (`kicks_gifter` → "Kicks Gifter"). `None` for an unselected or imageless one.
-fn v2_badge(b: &KickBadgeV2) -> Option<Badge> {
+fn v2_badge(b: &KickBadgeV2) -> Option<std::sync::Arc<Badge>> {
     if b.image_url.is_empty() || b.selected == Some(false) {
         return None;
     }
@@ -316,11 +319,11 @@ fn v2_badge(b: &KickBadgeV2) -> Option<Badge> {
         let tier = b.image_url.rsplit('/').next().unwrap_or_default();
         (format!("{}/{tier}", b.name), title_case(&b.name))
     };
-    Some(Badge {
+    Some(std::sync::Arc::new(Badge {
         id,
         url: b.image_url.clone(),
         title: Some(title),
-    })
+    }))
 }
 
 /// Builds a platform-agnostic [`Message`] from a Kick chat payload. `sub_badges`
@@ -356,7 +359,6 @@ pub fn build_message(
         color,
         badges,
         user_id: msg.sender.id.to_string(),
-        paint: None,
     };
 
     let elements = parse_content(&msg.content, None);
@@ -375,13 +377,13 @@ pub fn build_message(
             .original_message
             .map(|o| (o.content, o.id))
             .unwrap_or_default();
-        Some(ReplyParent {
+        Some(Box::new(ReplyParent {
             author,
             text,
             // Best-effort hint only (see above); falls back to the direct parent.
             thread_root_id: thread_parent_id.or_else(|| parent_id.clone()),
             parent_id,
-        })
+        }))
     });
 
     Message {

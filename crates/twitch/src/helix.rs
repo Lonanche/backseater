@@ -1010,7 +1010,6 @@ impl PinnedChat {
                 },
                 color: None,
                 badges: Vec::new(),
-                paint: None,
                 user_id: self.sender_user_id.clone(),
             },
             raw_text: self.message.text.clone(),

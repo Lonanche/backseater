@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use bks_emotes::{BttvProvider, EmoteProvider, EmoteRegistry, FfzProvider, SeventvProvider};
 use bks_kick::KickSource;
-use bks_platform::{ChannelMeta, ChatEvent, ChatSource, LastStream};
+use bks_platform::{ChannelMeta, ChatEvent, ChatSource, CosmeticsEvent, LastStream, LiveEvent};
 use bks_tiktok::TikTokSource;
 use bks_twitch::{BadgeMap, EventsubAuth, TwitchSource};
 use bks_youtube::YouTubeSource;
@@ -28,10 +28,7 @@ use tokio::runtime::Runtime;
 
 use crate::controller::Controller;
 use crate::session::Session;
-use crate::source_hub::{self, SourceHub};
-
-/// A clonable sender into the merged UI event stream.
-type Sink = smol::channel::Sender<ChatEvent>;
+use crate::source_hub::{CloseSignal, DeliveredEvent, EventSink as Sink, SourceHub};
 
 /// The shared multi-threaded tokio runtime (one for the whole app).
 pub fn runtime() -> &'static Runtime {
@@ -57,8 +54,9 @@ pub fn connect(
     kick_channel: &str,
     youtube_channel: &str,
     tiktok_channel: &str,
-) -> (smol::channel::Receiver<ChatEvent>, Controller) {
-    let (tx, rx) = smol::channel::bounded::<ChatEvent>(1024);
+) -> (smol::channel::Receiver<DeliveredEvent>, Controller) {
+    let (tx, rx) = smol::channel::bounded::<DeliveredEvent>(1024);
+    let sink = Sink::Channel(tx.clone());
     let twitch = SourceKey::new(bks_core::Platform::Twitch, twitch_channel);
     let kick = SourceKey::new(bks_core::Platform::Kick, kick_channel);
     let youtube = SourceKey::new(bks_core::Platform::YouTube, youtube_channel);
@@ -76,7 +74,7 @@ pub fn connect(
     };
     let controller = Controller::new(
         session,
-        tx.clone(),
+        sink.clone(),
         runtime().handle().clone(),
         twitch.channel,
         kick.channel,
@@ -88,7 +86,7 @@ pub fn connect(
     );
     controller.start();
     for source in sources {
-        spawn_connection(&tx, forward_source(source, tx.clone()));
+        spawn_connection(&sink, forward_source(source, tx.clone()));
     }
     (rx, controller)
 }
@@ -167,15 +165,22 @@ struct SharedSource {
     key: SourceKey,
     login: tokio::sync::watch::Receiver<crate::session::LoginState>,
     controller: Controller,
-    ingress: Sink,
     hub: Arc<SourceHub>,
-    drain: tokio::task::JoinHandle<()>,
+    signal: Arc<CloseSignal>,
+}
+
+impl SharedSource {
+    fn sink(&self) -> Sink {
+        Sink::Hub {
+            hub: Arc::clone(&self.hub),
+            signal: Arc::clone(&self.signal),
+        }
+    }
 }
 
 impl Drop for SharedSource {
     fn drop(&mut self) {
-        self.ingress.close();
-        self.drain.abort();
+        self.signal.close();
     }
 }
 
@@ -217,17 +222,15 @@ fn get_source(
 
 fn source_pipe(session: Session, key: SourceKey) -> Arc<SharedSource> {
     use bks_core::Platform;
-    let (tx, rx) = smol::channel::bounded(1024);
     let hub = Arc::new(SourceHub::new());
-    let drain_hub = hub.clone();
-    let drain = runtime().spawn(async move {
-        while let Ok(event) = rx.recv().await {
-            drain_hub.publish(event);
-        }
-    });
+    let signal = Arc::new(CloseSignal::default());
+    let sink = Sink::Hub {
+        hub: Arc::clone(&hub),
+        signal: Arc::clone(&signal),
+    };
     let controller = Controller::new(
         session.clone(),
-        tx.clone(),
+        sink,
         runtime().handle().clone(),
         if key.platform == Platform::Twitch {
             key.channel.clone()
@@ -244,9 +247,8 @@ fn source_pipe(session: Session, key: SourceKey) -> Arc<SharedSource> {
         key,
         login: session.subscribe(),
         controller,
-        ingress: tx,
         hub,
-        drain,
+        signal,
     })
 }
 
@@ -254,21 +256,21 @@ fn start_source(session: Session, key: SourceKey) -> Arc<SharedSource> {
     use bks_core::Platform;
     let source = source_pipe(session.clone(), key);
     let key = &source.key;
-    let tx = &source.ingress;
+    let tx = source.sink();
     let controller = &source.controller;
     match key.platform {
         Platform::Twitch => {
             controller.start();
             spawn_connection(
-                tx,
+                &tx,
                 poll_twitch_live(key.channel.clone(), tx.clone(), session.clone()),
             );
         }
         Platform::Kick => {
             controller.start();
-            spawn_connection(tx, poll_kick_viewers(key.channel.clone(), tx.clone()));
+            spawn_connection(&tx, poll_kick_viewers(key.channel.clone(), tx.clone()));
             spawn_connection(
-                tx,
+                &tx,
                 run_kick(
                     Arc::new(KickSource::new()),
                     key.channel.clone(),
@@ -278,7 +280,7 @@ fn start_source(session: Session, key: SourceKey) -> Arc<SharedSource> {
             );
         }
         Platform::YouTube => spawn_connection(
-            tx,
+            &tx,
             run_youtube(
                 Arc::new(YouTubeSource::new()),
                 key.channel.clone(),
@@ -286,24 +288,23 @@ fn start_source(session: Session, key: SourceKey) -> Arc<SharedSource> {
                 session.clone(),
             ),
         ),
-        Platform::TikTok => spawn_connection(tx, run_tiktok(key.channel.clone(), tx.clone())),
+        Platform::TikTok => spawn_connection(&tx, run_tiktok(key.channel.clone(), tx.clone())),
     }
     source
 }
 
-async fn forward_source(source: Arc<SharedSource>, tx: Sink) {
+async fn forward_source(source: Arc<SharedSource>, tx: smol::channel::Sender<DeliveredEvent>) {
     let mut subscription = source.hub.subscribe(0);
     let mut joining = true;
     loop {
         for event in subscription.seed.drain(..) {
             // Only the initial seed predates this feed. Recovery fills a live
             // gap and must retain ordering, alerts, and the events-panel entry.
-            let event = if joining {
-                source_hub::historical(&event.event)
-            } else {
-                (*event.event).clone()
+            let delivered_ev = DeliveredEvent {
+                event: Arc::clone(&event.event),
+                historical: joining,
             };
-            if tx.send(event).await.is_err() {
+            if tx.send(delivered_ev).await.is_err() {
                 return;
             }
         }
@@ -312,14 +313,22 @@ async fn forward_source(source: Arc<SharedSource>, tx: Sink) {
         loop {
             match subscription.events.recv().await {
                 Ok(event) => {
-                    if tx.send((*event.event).clone()).await.is_err() {
+                    let delivered_ev = DeliveredEvent {
+                        event: Arc::clone(&event.event),
+                        historical: false,
+                    };
+                    if tx.send(delivered_ev).await.is_err() {
                         return;
                     }
                     delivered = event.sequence;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                     let notice = format!("{}: this feed fell behind by {count} updates; restoring recent chat and channel state", source.key.channel);
-                    if tx.send(ChatEvent::Error(notice)).await.is_err() {
+                    if tx
+                        .send(DeliveredEvent::live(ChatEvent::Error(notice)))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     subscription = source.hub.subscribe(delivered);
@@ -445,7 +454,7 @@ async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
                 let (live, title, game, started_at, last_stream) = snapshot.clone();
                 previous = Some(snapshot);
                 if tx
-                    .send(ChatEvent::Live {
+                    .send(ChatEvent::Live(Box::new(LiveEvent {
                         platform: bks_core::Platform::Twitch,
                         historical: false,
                         live,
@@ -454,7 +463,7 @@ async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
                         started_at,
                         last_stream,
                         link: None,
-                    })
+                    })))
                     .await
                     .is_err()
                 {
@@ -634,7 +643,7 @@ pub async fn run_twitch(
                                 let _ = tx
                                     .send(ChatEvent::Emotes {
                                         platform: bks_core::Platform::Twitch,
-                                        emotes: owned_emotes(registry.emotes(ch_name)),
+                                        emotes: Arc::from(registry.emotes(ch_name)),
                                     })
                                     .await;
                             }
@@ -671,7 +680,7 @@ pub async fn run_twitch(
                                         .send(ChatEvent::PinMessage {
                                             platform: bks_core::Platform::Twitch,
                                             pinned_by,
-                                            message: Box::new(message),
+                                            message: Arc::new(message),
                                             ends_at,
                                         })
                                         .await;
@@ -754,7 +763,7 @@ pub async fn run_twitch(
                 let _ = tx
                     .send(ChatEvent::Emotes {
                         platform: bks_core::Platform::Twitch,
-                        emotes: owned_emotes(registry.emotes(&meta.name)),
+                        emotes: Arc::from(registry.emotes(&meta.name)),
                     })
                     .await;
                 // Resolve + emit the backlog (or the reconnect gap-fill) now
@@ -775,7 +784,7 @@ pub async fn run_twitch(
                 continue;
             }
             ChatEvent::Message(mut msg) => {
-                resolve_message(&mut msg, &registry, &badges);
+                resolve_message(Arc::make_mut(&mut msg), &registry, &badges);
                 sources.enqueue(&msg);
                 cosmetics.enqueue(&msg.author.user_id, msg.platform);
                 ChatEvent::Message(msg)
@@ -810,33 +819,22 @@ fn jitter_ms() -> u64 {
 fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEvent) -> ChatEvent {
     match event {
         ChatEvent::Message(mut msg) => {
-            resolve_message(&mut msg, registry, badges);
+            resolve_message(Arc::make_mut(&mut msg), registry, badges);
             ChatEvent::Message(msg)
         }
-        ChatEvent::Event {
-            platform,
-            kind,
-            text,
-            timestamp,
-            message,
-            details,
-        } => ChatEvent::Event {
-            platform,
-            kind,
-            text,
-            timestamp,
-            message: message.map(|mut msg| {
-                if platform == bks_core::Platform::Twitch
-                    && kind == bks_platform::EventKind::Bits
-                    && details.bits.is_some()
+        ChatEvent::Event(mut ev) => {
+            if let Some(msg) = &mut ev.message {
+                let resolved = Arc::make_mut(msg);
+                if ev.platform == bks_core::Platform::Twitch
+                    && ev.kind == bks_platform::EventKind::Bits
+                    && ev.details.bits.is_some()
                 {
-                    bks_twitch::resolve_cheermotes(&mut msg);
+                    bks_twitch::resolve_cheermotes(resolved);
                 }
-                resolve_message(&mut msg, registry, badges);
-                msg
-            }),
-            details,
-        },
+                resolve_message(resolved, registry, badges);
+            }
+            ChatEvent::Event(ev)
+        }
         // A pinned message renders like a chat line in the banner, so it gets
         // the same emote/badge resolution.
         ChatEvent::PinMessage {
@@ -845,7 +843,7 @@ fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEv
             mut message,
             ends_at,
         } => {
-            resolve_message(&mut message, registry, badges);
+            resolve_message(Arc::make_mut(&mut message), registry, badges);
             ChatEvent::PinMessage {
                 platform,
                 pinned_by,
@@ -884,8 +882,14 @@ impl CosmeticsQueue {
                         jobs.spawn(async move {
                             let cosmetics = bks_emotes::resolve_cosmetics(&user_id).await;
                             if !cosmetics.is_empty() {
-                                let _ = sink.send(ChatEvent::Cosmetics { platform, user_id,
-                                    paint: cosmetics.paint, badge: cosmetics.badge }).await;
+                                let _ = sink
+                                    .send(ChatEvent::Cosmetics(Box::new(CosmeticsEvent {
+                                        platform,
+                                        user_id,
+                                        paint: cosmetics.paint,
+                                        badge: cosmetics.badge,
+                                    })))
+                                    .await;
                             }
                         });
                     }
@@ -1126,16 +1130,12 @@ fn resolve_badges(msg: &mut bks_core::Message, badges: &BadgeMap) {
         msg.author.badges.clear();
         return;
     }
-    msg.author
+    msg.author.badges = msg
+        .author
         .badges
-        .retain_mut(|badge| match badges.url(&badge.id) {
-            Some(url) => {
-                badge.url = url.to_string();
-                badge.title = badges.title(&badge.id);
-                true
-            }
-            None => false,
-        });
+        .iter()
+        .filter_map(|badge| badges.resolve(&badge.id))
+        .collect();
 }
 
 /// Adds any emotes in `msg` not already in `seen` to `set` (deduped by name).
@@ -1143,14 +1143,14 @@ fn resolve_badges(msg: &mut bks_core::Message, badges: &BadgeMap) {
 /// to discover Kick native emotes from chat, which have no channel-emote endpoint.
 fn harvest_emotes(
     msg: &bks_core::Message,
-    set: &mut Vec<bks_core::Emote>,
+    set: &mut Vec<Arc<bks_core::Emote>>,
     seen: &mut std::collections::HashSet<String>,
 ) -> bool {
     let mut added = false;
     for element in &msg.elements {
         if let bks_core::MessageElement::Emote(emote) = element {
             if seen.insert(emote.name.clone()) {
-                set.push((**emote).clone());
+                set.push(Arc::clone(emote));
                 added = true;
             }
         }
@@ -1159,13 +1159,8 @@ fn harvest_emotes(
 }
 
 /// Sends a platform's current emote set to the UI for its picker tab.
-async fn emit_emotes(platform: bks_core::Platform, emotes: &[bks_core::Emote], tx: &Sink) {
-    let _ = tx
-        .send(ChatEvent::Emotes {
-            platform,
-            emotes: emotes.to_vec(),
-        })
-        .await;
+async fn emit_emotes(platform: bks_core::Platform, emotes: Arc<[Arc<bks_core::Emote>]>, tx: &Sink) {
+    let _ = tx.send(ChatEvent::Emotes { platform, emotes }).await;
 }
 
 /// Drives the Kick connection: resolves 7TV emotes (Kick's own emotes arrive
@@ -1179,7 +1174,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
     let mut registry = EmoteRegistry::with_globals(kick_globals().await);
     // Native Kick emotes (`[emote:id:name]` + Kick channel endpoint) kept
     // separate from 7TV so live EventAPI deltas can rebuild cleanly.
-    let mut native_emotes: Vec<bks_core::Emote> = Vec::new();
+    let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
     let mut seen_native_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<bks_emotes::EmoteSetDelta>(64);
     let mut seventv_live: Option<(bks_emotes::SeventvRegistration, String, String)> = None;
@@ -1205,7 +1200,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                     if let Some((_, ch_name, cache_url)) = seventv_live.as_ref() {
                         if apply_seventv_delta(&mut registry, ch_name, cache_url, delta) {
                             let merged = merge_picker_emotes(&registry, ch_name, &native_emotes);
-                            emit_emotes(bks_core::Platform::Kick, &merged, &tx).await;
+                            emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
                         }
                     }
                 }
@@ -1217,14 +1212,16 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
             // for moderation, and fill in their standard badge images.
             ChatEvent::Message(mut msg) => {
                 if let Ok(id) = msg.author.user_id.parse::<u64>() {
-                    controller.note_kick_user(msg.author.login.clone(), id);
+                    controller.note_kick_user(&msg.author.login, id);
                 }
                 // Our own messages carry our badges — the freshest mod signal.
                 controller.sync_kick_mod_from_message(&msg).await;
+                let resolved = Arc::make_mut(&mut msg);
                 if !registry.is_empty() {
-                    msg.elements = registry.resolve_elements(&msg.channel, msg.elements);
+                    let els = std::mem::take(&mut resolved.elements);
+                    resolved.elements = registry.resolve_elements(&resolved.channel, els);
                 }
-                resolve_kick_badges(&mut msg);
+                resolve_kick_badges(resolved);
                 // Harvest any native Kick emotes in this message into the picker
                 // set; re-emit when something new shows up so the picker/completion
                 // pick them up live.
@@ -1236,7 +1233,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                         .map(|(_, c, _)| c.as_str())
                         .unwrap_or(&msg.channel);
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
-                    emit_emotes(bks_core::Platform::Kick, &merged, &tx).await;
+                    emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
                 }
                 ChatEvent::Message(msg)
             }
@@ -1262,7 +1259,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                     Ok(natives) => {
                         for emote in natives {
                             if seen_native_names.insert(emote.name.clone()) {
-                                native_emotes.push(emote);
+                                native_emotes.push(Arc::new(emote));
                             }
                         }
                     }
@@ -1274,7 +1271,7 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                     }
                 }
                 let merged = merge_picker_emotes(&registry, &meta.name, &native_emotes);
-                emit_emotes(bks_core::Platform::Kick, &merged, &tx).await;
+                emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
                 continue;
             }
             // A pinned message renders like a chat line in the banner: resolve
@@ -1286,11 +1283,12 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 mut message,
                 ends_at,
             } => {
+                let resolved = Arc::make_mut(&mut message);
                 if !registry.is_empty() {
-                    message.elements =
-                        registry.resolve_elements(&message.channel, message.elements);
+                    let els = std::mem::take(&mut resolved.elements);
+                    resolved.elements = registry.resolve_elements(&resolved.channel, els);
                 }
-                resolve_kick_badges(&mut message);
+                resolve_kick_badges(resolved);
                 ChatEvent::PinMessage {
                     platform,
                     pinned_by,
@@ -1300,28 +1298,17 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
             }
             // A shared resub or a Kicks gift carries the chatter's line, which
             // renders under the event like chat and needs the same resolution.
-            ChatEvent::Event {
-                platform,
-                kind,
-                text,
-                timestamp,
-                message,
-                details,
-            } => ChatEvent::Event {
-                platform,
-                kind,
-                text,
-                timestamp,
-                message: message.map(|mut message| {
+            ChatEvent::Event(mut ev) => {
+                if let Some(msg) = &mut ev.message {
+                    let resolved = Arc::make_mut(msg);
                     if !registry.is_empty() {
-                        message.elements =
-                            registry.resolve_elements(&message.channel, message.elements);
+                        let els = std::mem::take(&mut resolved.elements);
+                        resolved.elements = registry.resolve_elements(&resolved.channel, els);
                     }
-                    resolve_kick_badges(&mut message);
-                    message
-                }),
-                details,
-            },
+                    resolve_kick_badges(resolved);
+                }
+                ChatEvent::Event(ev)
+            }
             other => other,
         };
         if tx.send(forward).await.is_err() {
@@ -1346,7 +1333,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
         }
     }
     let mut registry = EmoteRegistry::with_globals(youtube_globals().await);
-    let mut native_emotes: Vec<bks_core::Emote> = Vec::new();
+    let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
     let mut seen_native_names: std::collections::HashSet<String> = std::collections::HashSet::new();
     let (delta_tx, mut delta_rx) = tokio::sync::mpsc::channel::<bks_emotes::EmoteSetDelta>(64);
     let mut seventv_live: Option<(bks_emotes::SeventvRegistration, String, String)> = None;
@@ -1374,7 +1361,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                     if let Some((_, ch_name, cache_url)) = seventv_live.as_ref() {
                         if apply_seventv_delta(&mut registry, ch_name, cache_url, delta) {
                             let merged = merge_picker_emotes(&registry, ch_name, &native_emotes);
-                            emit_emotes(bks_core::Platform::YouTube, &merged, &tx).await;
+                            emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
                         }
                     }
                 }
@@ -1412,12 +1399,17 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
         };
         let forward = match event {
             ChatEvent::Message(mut msg) => {
-                if !registry.is_empty() {
-                    msg.elements = registry.resolve_elements(&msg.channel, msg.elements);
+                {
+                    let resolved = Arc::make_mut(&mut msg);
+                    if !registry.is_empty() {
+                        let els = std::mem::take(&mut resolved.elements);
+                        resolved.elements = registry.resolve_elements(&resolved.channel, els);
+                    }
+                    // The official feed spells custom channel emojis as their
+                    // `:shortcut:` text; show the images InnerTube already taught us.
+                    let els = std::mem::take(&mut resolved.elements);
+                    resolved.elements = resolve_youtube_emojis(els, &native_emotes);
                 }
-                // The official feed spells custom channel emojis as their
-                // `:shortcut:` text; show the images InnerTube already taught us.
-                msg.elements = resolve_youtube_emojis(msg.elements, &native_emotes);
                 if native_emotes.len() < 1024
                     && harvest_emotes(&msg, &mut native_emotes, &mut seen_native_names)
                 {
@@ -1426,7 +1418,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                         .map(|(_, c, _)| c.as_str())
                         .unwrap_or(&msg.channel);
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
-                    emit_emotes(bks_core::Platform::YouTube, &merged, &tx).await;
+                    emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
                 }
                 let me = session.login_state().youtube_channel_id;
                 if let Some(status) = mod_status.own_message(me.as_deref(), &msg) {
@@ -1452,7 +1444,7 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                     }
                 }
                 let merged = merge_picker_emotes(&registry, &meta.name, &native_emotes);
-                emit_emotes(bks_core::Platform::YouTube, &merged, &tx).await;
+                emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
                 official
                     .reconcile(&channel, &session, &mod_status, &tx)
                     .await;
@@ -1609,7 +1601,7 @@ impl OfficialChat {
 /// words never turn into images.
 fn resolve_youtube_emojis(
     elements: Vec<bks_core::MessageElement>,
-    emotes: &[bks_core::Emote],
+    emotes: &[Arc<bks_core::Emote>],
 ) -> Vec<bks_core::MessageElement> {
     use bks_core::MessageElement;
     let is_shortcut = |word: &str| word.len() > 2 && word.starts_with(':') && word.ends_with(':');
@@ -1641,7 +1633,7 @@ fn resolve_youtube_emojis(
                             color,
                         });
                     }
-                    out.push(MessageElement::Emote(Arc::new(emote.clone())));
+                    out.push(MessageElement::Emote(Arc::clone(emote)));
                 }
                 None => buf.push_str(word),
             }
@@ -1725,7 +1717,12 @@ async fn run_tiktok(channel: String, tx: Sink) {
     while let Some(event) = stream.recv().await {
         if let ChatEvent::Message(msg) = &event {
             if emotes.len() < 1024 && harvest_emotes(msg, &mut emotes, &mut seen) {
-                emit_emotes(bks_core::Platform::TikTok, &emotes, &tx).await;
+                emit_emotes(
+                    bks_core::Platform::TikTok,
+                    Arc::from(emotes.as_slice()),
+                    &tx,
+                )
+                .await;
             }
         }
         if tx.send(event).await.is_err() {
@@ -1736,20 +1733,38 @@ async fn run_tiktok(channel: String, tx: Sink) {
 
 /// Fills Kick standard badges with their bundled asset path and drops any with no
 /// known image. Subscriber badges already carry a CDN url (filled by the connector
-/// from channel resolution), so they're kept as-is.
+/// from channel resolution), so they're kept as-is. Standard badges share one
+/// interned `Arc<Badge>` process-wide per badge id.
 fn resolve_kick_badges(msg: &mut bks_core::Message) {
-    msg.author.badges.retain_mut(|badge| {
+    static INTERNED: OnceLock<Mutex<HashMap<String, Arc<bks_core::Badge>>>> = OnceLock::new();
+    let mut resolved = Vec::with_capacity(msg.author.badges.len());
+    for badge in msg.author.badges.drain(..) {
         if !badge.url.is_empty() {
-            return true; // Already resolved (subscriber tier image).
+            resolved.push(badge); // Already resolved (subscriber tier image or v2).
+            continue;
         }
-        match crate::assets::kick_badge_path(&badge.id) {
-            Some(path) => {
-                badge.url = path.to_string();
-                true
-            }
-            None => false,
+        let Some(path) = crate::assets::kick_badge_path(&badge.id) else {
+            continue;
+        };
+        let mut cache = INTERNED.get_or_init(Mutex::default).lock().unwrap();
+        let entry = cache.entry(badge.id.clone()).or_insert_with(|| {
+            Arc::new(bks_core::Badge {
+                id: badge.id.clone(),
+                url: path.to_string(),
+                title: badge.title.clone(),
+            })
+        });
+        if entry.title == badge.title {
+            resolved.push(Arc::clone(entry));
+        } else {
+            resolved.push(Arc::new(bks_core::Badge {
+                id: badge.id.clone(),
+                url: path.to_string(),
+                title: badge.title.clone(),
+            }));
         }
-    });
+    }
+    msg.author.badges = resolved;
 }
 
 /// The 3rd-party emote providers for Twitch, in priority order (earlier wins
@@ -1822,15 +1837,6 @@ async fn load_globals(providers: Vec<Box<dyn EmoteProvider>>) -> GlobalMap {
     registry.globals()
 }
 
-/// Unwraps interned (`Arc`) emotes into owned ones for the picker payload
-/// (`ChatEvent::Emotes`), the UI's one-per-channel snapshot — the `Arc` interning
-/// is for the per-frame message path, not this.
-fn owned_emotes(emotes: Vec<std::sync::Arc<bks_core::Emote>>) -> Vec<bks_core::Emote> {
-    emotes.into_iter().map(|e| (*e).clone()).collect()
-}
-
-/// Loads the channel's per-channel emotes into `registry` (globals already come
-/// shared) and logs how many providers resolved (status, not shown in chat).
 fn apply_seventv_delta(
     registry: &mut EmoteRegistry,
     channel: &str,
@@ -1858,16 +1864,16 @@ fn apply_seventv_delta(
 fn merge_picker_emotes(
     registry: &EmoteRegistry,
     channel: &str,
-    native: &[bks_core::Emote],
-) -> Vec<bks_core::Emote> {
-    let mut out = owned_emotes(registry.emotes(channel));
+    native: &[Arc<bks_core::Emote>],
+) -> Arc<[Arc<bks_core::Emote>]> {
+    let mut out = registry.emotes(channel);
     let mut seen: std::collections::HashSet<String> = out.iter().map(|e| e.name.clone()).collect();
     for emote in native {
         if seen.insert(emote.name.clone()) {
-            out.push(emote.clone());
+            out.push(Arc::clone(emote));
         }
     }
-    out
+    Arc::from(out)
 }
 
 async fn load_emotes(
@@ -1889,9 +1895,10 @@ async fn load_emotes(
 mod shared_source_tests {
     use super::*;
     use bks_core::{Author, Message, Platform};
+    use bks_platform::{AutoModHeldEvent, EventPayload};
 
     fn message(index: usize) -> ChatEvent {
-        ChatEvent::Message(Box::new(Message {
+        ChatEvent::Message(Arc::new(Message {
             id: index.to_string(),
             platform: Platform::Twitch,
             channel: "fixture".into(),
@@ -1912,8 +1919,8 @@ mod shared_source_tests {
     // receiver never depends on executor timing or a sleeping UI thread.
     fn drain_relay<F: std::future::Future<Output = ()>>(
         relay: &mut std::pin::Pin<Box<F>>,
-        rx: &smol::channel::Receiver<ChatEvent>,
-    ) -> Vec<ChatEvent> {
+        rx: &smol::channel::Receiver<DeliveredEvent>,
+    ) -> Vec<DeliveredEvent> {
         let mut events = Vec::new();
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         loop {
@@ -1945,7 +1952,7 @@ mod shared_source_tests {
         source.hub.publish(message(0));
         let mut relay = Box::pin(forward_source(source.clone(), tx));
         let seed = drain_relay(&mut relay, &rx);
-        assert!(matches!(&seed[0], ChatEvent::Message(msg) if msg.historical));
+        assert!(seed[0].historical);
         cx.update(|cx| {
             model.update(cx, |model, cx| {
                 for event in seed {
@@ -1965,10 +1972,13 @@ mod shared_source_tests {
                     model.push(event, cx);
                 }
                 assert_eq!(model.rows.len(), crate::MAX_ROWS);
-                assert!(model
-                    .rows
-                    .iter()
-                    .all(|row| matches!(row, Row::Message { msg } if !msg.historical)));
+                assert!(model.rows.iter().all(|row| matches!(
+                    row,
+                    Row::Message {
+                        historical: false,
+                        ..
+                    }
+                )));
             })
         });
 
@@ -1977,16 +1987,18 @@ mod shared_source_tests {
         for index in crate::MAX_ROWS + 1..=last_message {
             source.hub.publish(message(index));
         }
-        source.hub.publish(ChatEvent::Event {
+        source.hub.publish(ChatEvent::Event(Box::new(EventPayload {
             platform: Platform::Twitch,
             kind: bks_platform::EventKind::Sub,
             text: "recovered subscription".into(),
             timestamp: chrono::DateTime::from_timestamp(last_message as i64 + 1, 0).unwrap(),
             message: None,
             details: bks_platform::EventDetails::default(),
-        });
+        })));
         let recovered = drain_relay(&mut relay, &rx);
-        assert!(matches!(&recovered[0], ChatEvent::Error(text) if text.contains("fell behind")));
+        assert!(
+            matches!(recovered[0].event.as_ref(), ChatEvent::Error(text) if text.contains("fell behind"))
+        );
         assert_eq!(recovered.len(), 1001);
         cx.update(|cx| {
             model.update(cx, |model, cx| {
@@ -1998,8 +2010,8 @@ mod shared_source_tests {
                     .rows
                     .iter()
                     .filter_map(|row| match row {
-                        Row::Message { msg } => {
-                            assert!(!msg.historical);
+                        Row::Message { msg, historical } => {
+                            assert!(!historical);
                             Some(msg.id.parse::<usize>().unwrap())
                         }
                         _ => None,
@@ -2052,14 +2064,16 @@ mod shared_source_tests {
             })
         });
         let source = source_pipe(session, SourceKey::new(Platform::Twitch, "fixture"));
-        let held = |id: &str| ChatEvent::AutoModHeld {
-            platform: Platform::Twitch,
-            historical: false,
-            message_id: id.into(),
-            user: "viewer".into(),
-            text: "held message".into(),
-            reason: "blocked term".into(),
-            timestamp: chrono::Utc::now(),
+        let held = |id: &str| {
+            ChatEvent::AutoModHeld(Box::new(AutoModHeldEvent {
+                platform: Platform::Twitch,
+                historical: false,
+                message_id: id.into(),
+                user: "viewer".into(),
+                text: "held message".into(),
+                reason: "blocked term".into(),
+                timestamp: chrono::Utc::now(),
+            }))
         };
         source.hub.publish(held("old"));
         source.hub.publish(ChatEvent::AutoModResolved {
@@ -2171,26 +2185,18 @@ mod shared_source_tests {
         );
         assert!(Arc::ptr_eq(&kick, &merged_kick));
         assert!(!Arc::ptr_eq(&kick, &twitch));
-        let ingress = kick.ingress.clone();
-        let drain = kick.drain.abort_handle();
+        let signal = Arc::clone(&kick.signal);
         drop(kick);
-        assert!(!ingress.is_closed());
+        assert!(!signal.is_closed());
         drop(merged_kick);
-        assert!(ingress.is_closed());
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            while !drain.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert!(signal.is_closed());
         let reopened = get_source(
             &mut sources,
             session,
             SourceKey::new(Platform::Kick, "example"),
             source_pipe,
         );
-        assert!(!reopened.ingress.is_closed());
+        assert!(!reopened.signal.is_closed());
         assert_eq!(sources.len(), 2);
     }
 

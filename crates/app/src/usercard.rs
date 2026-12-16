@@ -127,7 +127,7 @@ impl UserCard {
         }
     }
 
-    pub fn set_roles_from_badges(&mut self, badges: &[bks_core::Badge]) {
+    pub fn set_roles_from_badges(&mut self, badges: &[std::sync::Arc<bks_core::Badge>]) {
         for b in badges {
             match b.id.split('/').next().unwrap_or("") {
                 "broadcaster" => self.is_broadcaster = true,
@@ -389,12 +389,12 @@ mod tests {
     use bks_core::{Badge, Platform};
     use bks_twitch::SubAge;
 
-    fn badge(id: &str) -> Badge {
-        Badge {
+    fn badge(id: &str) -> std::sync::Arc<Badge> {
+        std::sync::Arc::new(Badge {
             id: id.into(),
             url: String::new(),
             title: None,
-        }
+        })
     }
 
     fn card() -> UserCard {

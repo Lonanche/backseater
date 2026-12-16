@@ -3,6 +3,8 @@
 //! Moderation actions are concrete per-platform types (`TwitchActions`,
 //! `KickActions`) — their REST shapes differ too much to share one trait.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bks_core::{Badge, Emote, Message, NamePaint, Platform};
 use tokio::sync::mpsc;
@@ -155,11 +157,50 @@ impl ChatModes {
 /// Something that happened in a channel. The connector pushes these onto a
 /// [`ChatStream`]; the UI drains them.
 #[derive(Clone, Debug)]
+pub struct EventPayload {
+    pub platform: Platform,
+    pub kind: EventKind,
+    pub text: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub message: Option<Arc<Message>>,
+    pub details: EventDetails,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveEvent {
+    pub platform: Platform,
+    pub historical: bool,
+    pub live: bool,
+    pub title: String,
+    pub game: String,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_stream: Option<LastStream>,
+    pub link: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CosmeticsEvent {
+    pub platform: Platform,
+    pub user_id: String,
+    pub paint: Option<NamePaint>,
+    pub badge: Option<Arc<Badge>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoModHeldEvent {
+    pub platform: Platform,
+    pub historical: bool,
+    pub message_id: String,
+    pub user: String,
+    pub text: String,
+    pub reason: String,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug)]
 pub enum ChatEvent {
-    /// A chat message. Boxed because a `Message` is much larger than the other
-    /// variants (author, badges, token stream, optional reply parent), so storing
-    /// it inline would bloat every `ChatEvent` to that size.
-    Message(Box<Message>),
+    /// A chat message (`Arc` so multi-tab fan-out shares one allocation).
+    Message(Arc<Message>),
     /// A connector-generated status notice (connected, joined, ...). Informational
     /// only — the UI logs these rather than showing them in chat. Use [`ChatEvent::Error`]
     /// for problems the user should see and be able to copy.
@@ -173,38 +214,9 @@ pub enum ChatEvent {
     /// ...). Shown as a muted system row, unlike [`ChatEvent::System`] (status
     /// chatter, log-only) and [`ChatEvent::Error`] (problems, highlighted).
     Notice(String),
-    /// A public channel event (sub, resub, gift sub, raid, ...), with a
-    /// ready-made human-readable string and a [`EventKind`] so the UI can filter
-    /// them (e.g. an events panel that shows only chosen kinds). Shown as a
-    /// highlighted row, not chat. These are visible without auth, so connectors
-    /// emit them anonymously.
-    ///
-    /// On a sub/resub the chatter can attach a chat message; when present it's
-    /// carried in `message` as a full [`Message`] (author, badges, timestamp,
-    /// token stream) so the UI renders it under the system text like a normal
-    /// chat line, instead of flattening it into `text`. `None` for events with
-    /// no attached message (gifts, raids, ...). `timestamp` is when the event
-    /// happened (the events panel shows it).
-    Event {
-        platform: Platform,
-        kind: EventKind,
-        text: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-        message: Option<Box<Message>>,
-        /// Structured extras for compact rendering + mass-gift grouping.
-        details: EventDetails,
-    },
-    /// Chat was cleared, optionally scoped to a single user (timeout/ban). The
-    /// `platform` scopes the fade to that platform's messages (the same login can
-    /// exist on Twitch and Kick). `historical` marks a clear replayed from the
-    /// join backlog: it still fades the target's backfilled messages, but the UI
-    /// posts no notice for it — the timeout happened before this session, and a
-    /// fresh "X was timed out" row on every launch misreads as a live action.
-    /// `timestamp` is when the clear executed on the platform's servers (Twitch
-    /// `tmi-sent-ts`); it bounds the fade so only messages at or before it are
-    /// struck — critical for a replayed clear, whose target may have been
-    /// unbanned since. `None` (Kick, which doesn't timestamp its ban event)
-    /// means "now".
+    /// A public channel event (sub, resub, gift sub, raid, ...). Boxed to keep
+    /// `ChatEvent` compact on hot queues.
+    Event(Box<EventPayload>),
     ClearChat {
         platform: Platform,
         user: Option<String>,
@@ -219,44 +231,22 @@ pub enum ChatEvent {
         message_id: String,
     },
     /// A moderator pinned a chat message (or an existing pin was updated /
-    /// re-observed on join). Both Twitch and Kick allow one active mod pin per
-    /// channel, so this *replaces* the platform's current pin. `message` is the
-    /// pinned chat message in full (author, tokens, timestamp) so the UI renders
-    /// it like a chat line inside the pinned banner; `pinned_by` is the display
-    /// name of the pinning moderator (empty if unknown); `ends_at` is when the
-    /// pin expires (`None` = until unpinned / stream end).
+    /// re-observed on join).
     PinMessage {
         platform: Platform,
         pinned_by: String,
-        message: Box<Message>,
+        message: Arc<Message>,
         ends_at: Option<chrono::DateTime<chrono::Utc>>,
     },
     /// The platform's active pinned message was removed (unpinned by a mod or
     /// expired server-side). Clears the pinned banner for `platform`.
     UnpinMessage { platform: Platform },
     /// Whether a rich moderator event feed (Twitch EventSub `channel.moderate`)
-    /// is live for `platform`. While active, moderation notices arrive as
-    /// [`ChatEvent::Notice`] with moderator + duration + reason, so the UI
-    /// suppresses its own generic "X was timed out / banned" fallback (the fade
-    /// itself still comes from [`ChatEvent::ClearChat`]).
+    /// is live for `platform`.
     ModFeed { platform: Platform, active: bool },
-    /// AutoMod (or a blocked term) held a chatter's message for review — only
-    /// delivered when the logged-in user moderates the channel. Shown as a
-    /// highlighted row with the held text and Allow/Deny actions; `message_id`
-    /// is what the approve/deny API call takes and what a later
-    /// [`ChatEvent::AutoModResolved`] refers back to. `reason` is a ready-made
-    /// human string ("automod: swearing, level 4" / "blocked term").
-    AutoModHeld {
-        platform: Platform,
-        /// A retained hold replayed on join; it must not mark the feed unread.
-        historical: bool,
-        message_id: String,
-        /// The chatter whose message was held (display name).
-        user: String,
-        text: String,
-        reason: String,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    },
+    /// AutoMod (or a blocked term) held a chatter's message for review. Boxed to
+    /// keep `ChatEvent` compact.
+    AutoModHeld(Box<AutoModHeldEvent>),
     /// A held AutoMod message was resolved (a moderator allowed/denied it, or it
     /// expired untouched). The UI updates the matching held row in place.
     AutoModResolved {
@@ -266,101 +256,44 @@ pub enum ChatEvent {
         /// Who resolved it (display name); empty when it expired.
         moderator: String,
     },
-    /// A message from a user under the platform's suspicious-user treatment
-    /// (Twitch's "Low Trust" monitored/restricted flags) — only delivered while
-    /// the logged-in user moderates the channel. A *monitored* user's message
-    /// also arrives on the normal read connection, so the UI marks that copy in
-    /// place by `message.id`; a *restricted* user's message is withheld from
-    /// normal chat and this carried copy is the only one — the UI inserts it as
-    /// a (marked) chat row. `detail` is a ready-made human string with the
-    /// platform's extra context ("likely ban evader · banned in 2 shared
-    /// channels"), empty when there is none.
+    /// A message from a user under the platform's suspicious-user treatment.
     Suspicious {
         platform: Platform,
         status: SuspiciousStatus,
         detail: String,
-        message: Box<Message>,
+        message: Arc<Message>,
     },
     /// Channel identity, emitted once the connection is live (before or with the
-    /// first message). Lets consumers fetch per-channel resources keyed on the
-    /// platform id without that id leaking into the UI.
+    /// first message).
     Channel(ChannelMeta),
     /// Whether the logged-in user is a moderator (or broadcaster) in this
-    /// channel, so the UI can offer moderation controls. `is_broadcaster` is set
-    /// only when the user is the channel owner — role grants (mod/VIP) need a
-    /// broadcaster token, so the UI gates those on it separately from `is_mod`.
-    /// Emitted when the connector learns the user's own role (Twitch: from
-    /// USERSTATE on join).
+    /// channel, so the UI can offer moderation controls.
     ModStatus {
         platform: Platform,
         is_mod: bool,
         is_broadcaster: bool,
     },
-    /// The emotes usable in this channel (3rd-party + native) on `platform`,
-    /// emitted once the bridge has loaded them. The UI keeps them per-platform for
-    /// the emote picker's Twitch/Kick tabs; they're not shown in chat. Re-emitted
-    /// on a reconnect with the fresh set.
+    /// The emotes usable in this channel (3rd-party + native) on `platform`.
     Emotes {
         platform: Platform,
-        emotes: Vec<Emote>,
+        emotes: Arc<[Arc<Emote>]>,
     },
-    /// A chatter's resolved 7TV cosmetics (name paint and/or a 7TV badge),
-    /// emitted by the bridge after an async lookup keyed on their numeric id. The
-    /// UI applies them to that user's existing and future messages on `platform`
-    /// (like a retroactive ban fade, but additive). Skipped entirely when the 7TV
-    /// cosmetics setting is off.
-    Cosmetics {
-        platform: Platform,
-        user_id: String,
-        paint: Option<NamePaint>,
-        badge: Option<Badge>,
-    },
+    /// A chatter's resolved 7TV cosmetics (name paint and/or a 7TV badge). Boxed
+    /// to keep `ChatEvent` compact.
+    Cosmetics(Box<CosmeticsEvent>),
     /// A shared-chat source channel's info (avatar, badge set) finished loading.
-    /// Relayed messages are shown before it's ready; this tells the UI to
-    /// re-render the rows whose `Message::source` is `source_id`.
     SourceResolved {
         platform: Platform,
         source_id: String,
     },
-    /// A stream went live or offline. Twitch emits this on a transition from the
-    /// bridge's live-status poll; Kick emits it from its Pusher
-    /// `StreamerIsLive`/`StopStreamBroadcast` events (and an initial seed on join).
-    /// Rendered as a highlighted system row (green on live, muted on offline).
-    /// `title` is the stream title when going live (empty when offline or unknown).
-    /// `game` is the stream's category/game (empty when offline or unknown).
-    /// `started_at` is when the stream began (for an uptime readout), `None` when
-    /// offline or unavailable. `last_stream` describes the most recent *past*
-    /// broadcast, set only on an offline event when known (Kick's VODs, Twitch's
-    /// IVR `lastBroadcast`), for the tooltip's "last live …" line; `None` otherwise.
-    /// `link` is the stream's own watch URL when that differs from the channel
-    /// page (YouTube's per-stream `watch?v=` link); `None` where the channel page
-    /// *is* the stream (Twitch/Kick) or when offline.
-    Live {
-        platform: Platform,
-        /// A retained source snapshot for a newly subscribed/lagging feed.
-        /// Updates current status without a transition notice or live alert.
-        historical: bool,
-        live: bool,
-        title: String,
-        game: String,
-        started_at: Option<chrono::DateTime<chrono::Utc>>,
-        last_stream: Option<LastStream>,
-        link: Option<String>,
-    },
-    /// The channel's chat-restriction modes changed on `platform` (follower-only,
-    /// emote-only, slow, sub-only, unique). Always a full snapshot (see
-    /// [`ChatModes`]); connectors emit one only when something actually changed
-    /// from what they last emitted. Shown in the mode bar above the composer —
-    /// not a chat row.
+    /// A stream went live or offline. Boxed to keep `ChatEvent` compact.
+    Live(Box<LiveEvent>),
+    /// The channel's chat-restriction modes changed on `platform`.
     ChatModes {
         platform: Platform,
         modes: ChatModes,
     },
-    /// A periodic concurrent-viewer-count update for the platform's stream,
-    /// separate from [`ChatEvent::Live`] so a count refresh can't clobber the
-    /// live-status metadata (title/game/last stream). `None` = unknown or
-    /// offline. Emitted only when the count changes; the UI's status bar shows
-    /// it next to each live platform.
+    /// A periodic concurrent-viewer-count update for the platform's stream.
     Viewers {
         platform: Platform,
         count: Option<u64>,
@@ -463,5 +396,10 @@ mod queue_tests {
         assert!(
             matches!(rx.recv().await, Some(ChatEvent::DeleteMessage { message_id, .. }) if message_id == "deleted")
         );
+    }
+
+    #[test]
+    fn chat_event_enum_stays_compact() {
+        assert!(std::mem::size_of::<ChatEvent>() <= 72);
     }
 }

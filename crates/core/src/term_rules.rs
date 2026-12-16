@@ -84,9 +84,16 @@ impl TermRules {
         if self.phrases.is_empty() && self.regexes.is_empty() {
             return false;
         }
-        let lower = text.to_lowercase();
-        self.phrases.iter().any(|p| lower.contains(p))
-            || self.regexes.iter().any(|re| re.is_match(text))
+        let mut lower: Option<String> = None;
+        let phrase_hit = self.phrases.iter().any(|p| {
+            if p.is_ascii() {
+                crate::contains_ci(text, p)
+            } else {
+                let lower = lower.get_or_insert_with(|| text.to_lowercase());
+                lower.contains(p)
+            }
+        });
+        phrase_hit || self.regexes.iter().any(|re| re.is_match(text))
     }
 
     /// Whether the author matches any user rule applicable on `platform`.
@@ -96,11 +103,25 @@ impl TermRules {
         }
         // Some platforms (Kick) carry the name with a leading `@`; strip it so it
         // matches a rule name stored without one (rule names already drop `@`).
-        let login = author.login.trim_start_matches('@').to_lowercase();
-        let display = author.display_name.trim_start_matches('@').to_lowercase();
+        let login_raw = author.login.trim_start_matches('@');
+        let display_raw = author.display_name.trim_start_matches('@');
+        let mut login_lower: Option<String> = None;
+        let mut display_lower: Option<String> = None;
         self.users.iter().any(|rule| {
-            rule.platform.is_none_or(|p| p == platform)
-                && (rule.name == login || rule.name == display)
+            if !rule.platform.is_none_or(|p| p == platform) {
+                return false;
+            }
+            if rule.name.is_ascii() {
+                (login_raw.is_ascii() && login_raw.eq_ignore_ascii_case(&rule.name))
+                    || (display_raw.is_ascii() && display_raw.eq_ignore_ascii_case(&rule.name))
+            } else {
+                let l = login_lower.get_or_insert_with(|| login_raw.to_lowercase());
+                if l == &rule.name {
+                    return true;
+                }
+                let d = display_lower.get_or_insert_with(|| display_raw.to_lowercase());
+                d == &rule.name
+            }
         })
     }
 
@@ -145,11 +166,18 @@ pub fn user_entry(platform: Option<Platform>, name: &str) -> String {
 /// removed.
 pub fn absorb_scoped_user_entries(entries: &mut Vec<String>, name: &str) -> bool {
     let name = name.trim().trim_start_matches('@');
+    let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
     let before = entries.len();
     entries.retain(|entry| {
         !matches!(
             parse_user_entry(entry),
-            Some((Some(_), n)) if n.eq_ignore_ascii_case(name)
+            Some((Some(_), n)) if if let Some(ref lower) = name_lower {
+                n.to_lowercase() == *lower
+            } else if n.is_ascii() {
+                n.eq_ignore_ascii_case(name)
+            } else {
+                n.to_lowercase() == name.to_lowercase()
+            }
         )
     });
     entries.len() != before
@@ -344,5 +372,13 @@ mod tests {
         );
         // Nothing to absorb the second time.
         assert!(!absorb_scoped_user_entries(&mut entries, "StreamElements"));
+    }
+
+    #[test]
+    fn non_ascii_phrases_and_users_match_case_insensitively() {
+        let r = rules(&["über", "user:twitch/ÜberBot"]);
+        assert!(r.matches_text("Das ist ÜBER gut"));
+        assert!(r.matches_author(Platform::Twitch, &author("überbot", "ÜberBot")));
+        assert!(r.matches_author(Platform::Twitch, &author("ÜBERBOT", "überbot")));
     }
 }

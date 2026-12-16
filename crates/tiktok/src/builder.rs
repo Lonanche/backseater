@@ -54,20 +54,20 @@ fn author(user: &UserIdentity) -> Author {
             _ => ("tiktok", "TikTok badge"),
         };
         if let Some(url) = image.and_then(image_url) {
-            badges.push(Badge {
+            badges.push(Arc::new(Badge {
                 id: id.into(),
                 url: url.into(),
                 title: Some(title.into()),
-            });
+            }));
         }
     }
     for image in &user.badge_image_list {
         if let Some(url) = image_url(image).filter(|url| !badges.iter().any(|b| b.url == *url)) {
-            badges.push(Badge {
+            badges.push(Arc::new(Badge {
                 id: "tiktok".into(),
                 url: url.into(),
                 title: image.content.as_ref().map(|c| c.name.clone()),
-            });
+            }));
         }
     }
     Author {
@@ -200,7 +200,7 @@ pub(crate) fn event(
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "A viewer".into());
-    ChatEvent::Event {
+    ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::TikTok,
         kind,
         text: format!("{actor} {action}"),
@@ -211,7 +211,7 @@ pub(crate) fn event(
             compact: Some(action),
             ..EventDetails::default()
         },
-    }
+    }))
 }
 
 pub(crate) fn gift(msg: &WebcastGiftMessage) -> Option<ChatEvent> {
@@ -279,7 +279,7 @@ mod tests {
         assert!(msg
             .elements
             .iter()
-            .any(|e| matches!(e, MessageElement::Link { .. })));
+            .any(|e| matches!(e, MessageElement::Link(_))));
         assert!(msg
             .elements
             .iter()
@@ -331,8 +331,6 @@ mod tests {
         };
         assert!(gift(&msg).is_none());
         msg.repeat_end = 1;
-        assert!(
-            matches!(gift(&msg), Some(ChatEvent::Event { text, .. }) if text.contains("5 × Rose"))
-        );
+        assert!(matches!(gift(&msg), Some(ChatEvent::Event(ev)) if ev.text.contains("5 × Rose")));
     }
 }

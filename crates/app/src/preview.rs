@@ -42,7 +42,7 @@ pub fn is_supported(url: &str) -> bool {
 /// only, no fetch.
 pub fn first_previewable_url(msg: &bks_core::Message) -> Option<String> {
     msg.elements.iter().find_map(|el| match el {
-        bks_core::MessageElement::Link { url, .. } if is_supported(url) => Some(url.clone()),
+        bks_core::MessageElement::Link(link) if is_supported(&link.url) => Some(link.url.clone()),
         _ => None,
     })
 }

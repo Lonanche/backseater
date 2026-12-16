@@ -38,7 +38,7 @@ pub fn matches(msg: &Message, query: &str) -> bool {
 #[cfg(test)]
 pub fn filter<'a>(rows: impl Iterator<Item = &'a Row>, query: &str) -> Vec<&'a Arc<Message>> {
     rows.filter_map(|row| match row {
-        Row::Message { msg } => matches(msg, query).then_some(msg),
+        Row::Message { msg, .. } => matches(msg, query).then_some(msg),
         _ => None,
     })
     .collect()
@@ -66,7 +66,6 @@ mod tests {
                     color: None,
                     badges: vec![],
                     user_id: "1".into(),
-                    paint: None,
                 },
                 elements: vec![],
                 raw_text: text.into(),
@@ -77,6 +76,7 @@ mod tests {
                 reward_id: None,
                 source: None,
             }),
+            historical: false,
         }
     }
 
