@@ -102,8 +102,8 @@ pub struct ReplyMessage {
 
 #[derive(Deserialize)]
 pub struct Sender {
-    /// Kick numeric user id; remembered so moderation can target this chatter
-    /// (Kick's API can't resolve a username → id).
+    /// Kick numeric user id; remembered so moderation can target seen chatters
+    /// without an extra channel-slug lookup.
     #[serde(default)]
     pub id: u64,
     pub username: String,

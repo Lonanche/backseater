@@ -1101,9 +1101,11 @@ works out of the box. Tokens (access + refresh + the broker URL) saved to the **
 Twitch's (same file fallback, `kick_credentials.json`).
 The Kick app id/secret live ONLY as Worker secrets — see `worker/README.md`.
 Send = `POST /public/v1/chat`; ban/timeout = `POST /public/v1/moderation/bans` (duration in
-**minutes**; `/timeout` seconds are converted). Kick's API can't resolve a username → id, so
-`/ban`/`/timeout` only work on chatters we've **already seen** send a message (the controller
-remembers `login → id`). Delete-message = the public `DELETE /public/v1/chat/{message_id}`
+**minutes**; `/timeout` seconds are converted). `/ban`/`/timeout`/`/unban` check the controller's
+bounded `login → id` cache of seen chatters first, and fall back on a miss to
+`GET /public/v1/channels?slug=…` via `KickActions::resolve_user_id` (`channel:read` scope, with a
+`_`→`-` retry for Kick's slug quirk, caching resolved ids in `Controller::kick_user_ids`).
+Delete-message = the public `DELETE /public/v1/chat/{message_id}`
 (`KickActions::delete_message`, keyed on the message id alone; **verified live**), behind the
 `moderation:chat_message:manage` scope in `SCOPES` — a login from before that scope keeps
 chatting/banning, delete 401/403s with a re-login hint. ⚠️ Kick's **site API**

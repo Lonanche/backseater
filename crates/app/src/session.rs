@@ -291,6 +291,8 @@ pub struct Session {
     twitch_gen: Arc<AtomicU64>,
     kick_gen: Arc<AtomicU64>,
     youtube_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    persist: bool,
 }
 
 impl Session {
@@ -305,7 +307,19 @@ impl Session {
             twitch_gen: Arc::new(AtomicU64::new(0)),
             kick_gen: Arc::new(AtomicU64::new(0)),
             youtube_gen: Arc::new(AtomicU64::new(0)),
+            persist: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_kick_actions_for_test(&self, login: &str, actions: KickActions) {
+        let mut s = self.state.lock().await;
+        s.kick_generation += 1;
+        let generation = s.kick_generation;
+        self.kick_gen.store(generation, Ordering::Release);
+        s.kick_actions = Some(Arc::new(actions));
+        s.kick_login = Some(login.to_string());
+        self.publish_locked(&s, &format!("logged in to Kick as {login} (test)"));
     }
     /// Builds the session, synchronously loading any saved logins so tabs connect
     /// authenticated from their very first join (no anonymous→authed reconnect
@@ -375,6 +389,8 @@ impl Session {
             twitch_gen,
             kick_gen,
             youtube_gen,
+            #[cfg(test)]
+            persist: true,
         }
     }
 
@@ -635,6 +651,10 @@ impl Session {
                 this.publish_locked(&s, "logged out of Kick");
                 s.kick_generation
             };
+            #[cfg(test)]
+            if !this.persist {
+                return;
+            }
             let kick_gen = Arc::clone(&this.kick_gen);
             let _ = tokio::task::spawn_blocking(move || {
                 let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

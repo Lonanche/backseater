@@ -499,9 +499,10 @@ impl Controller {
         }
     }
 
-    /// Records a Kick chatter's id once at the producer so `/ban`/`/timeout`
-    /// from any subscribed feed can resolve the target. Bounded with FIFO eviction
-    /// so a 24x7 channel can't grow unboundedly or drop recent chatters all at once.
+    /// Records a Kick chatter's id once at the producer so `/ban`/`/timeout`/
+    /// `/unban` from any subscribed feed can resolve seen chatters without an
+    /// API lookup. Bounded with FIFO eviction so a 24x7 channel can't grow
+    /// unboundedly or drop recent chatters all at once.
     pub fn note_kick_user(&self, login: &str, user_id: u64) {
         self.kick_user_ids.lock().unwrap().note(login, user_id);
     }
@@ -2121,20 +2122,25 @@ impl Controller {
             }
             return;
         }
-        // Ban/timeout/unban all need numeric ids resolved from chatters we've
-        // seen (Kick's API can't look up a user by name).
+        // Ban/timeout/unban all need numeric ids: check seen chatters first, then
+        // fall back to `GET /public/v1/channels?slug=…` and cache the result.
         let user = match &action {
             ModAction::Ban { user, .. }
             | ModAction::Timeout { user, .. }
             | ModAction::Unban { user } => user.clone(),
             ModAction::Delete { .. } => unreachable!("handled above"),
         };
-        let target_id = self.kick_user_ids.lock().unwrap().get(&user);
-        let Some(target_id) = target_id else {
-            self.notice(format!(
-                "haven't seen '{user}' in Kick chat yet — can't resolve id"
-            ));
-            return;
+        let cache_key = user.trim().trim_start_matches(['@', '#']).trim();
+        let cached = self.kick_user_ids.lock().unwrap().get(cache_key);
+        let target_id = match cached {
+            Some(id) => id,
+            None => match actions.resolve_user_id(&user).await {
+                Ok(id) => {
+                    self.note_kick_user(cache_key, id);
+                    id
+                }
+                Err(err) => return self.report_kick_error(&err),
+            },
         };
         let broadcaster_id = match actions.broadcaster_id(&self.kick_channel).await {
             Ok(id) => id,
@@ -2446,5 +2452,188 @@ mod tests {
             format_role_list("VIPs", "streamer", &members),
             "VIPs (3): Alice, bob, zack"
         );
+    }
+
+    async fn mock_http(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(responses.len());
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&request[..end]);
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                requests.push(String::from_utf8(request).unwrap());
+            }
+            requests
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn moderate_kick_resolves_unseen_user_caches_and_reuses_cache() {
+        let (url, server) = mock_http(vec![
+            (200, r#"{"data":[{"broadcaster_user_id":555}]}"#),
+            (200, r#"{"data":[{"broadcaster_user_id":1001}]}"#),
+            (200, "{}"),
+            (200, "{}"),
+        ])
+        .await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(url);
+        let (tx, rx) = smol::channel::bounded(10);
+        let controller = Controller::new(
+            Session::for_test(),
+            tx,
+            Handle::current(),
+            String::new(),
+            "mychannel".into(),
+        );
+
+        controller
+            .moderate_kick(
+                &actions,
+                ModAction::Ban {
+                    user: "Unseen_Guy".into(),
+                    reason: None,
+                },
+            )
+            .await;
+
+        assert_eq!(
+            controller.kick_user_ids.lock().unwrap().get("unseen_guy"),
+            Some(555)
+        );
+        assert!(rx.try_recv().is_err());
+
+        controller
+            .moderate_kick(
+                &actions,
+                ModAction::Unban {
+                    user: "Unseen_Guy".into(),
+                },
+            )
+            .await;
+        assert!(rx.try_recv().is_err());
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("GET /channels?slug=unseen_guy "));
+        assert!(requests[1].starts_with("GET /channels?slug=mychannel "));
+        assert!(requests[2].starts_with("POST /moderation/bans "));
+        assert!(requests[2].contains(r#""broadcaster_user_id":1001"#));
+        assert!(requests[2].contains(r#""user_id":555"#));
+        assert!(requests[3].starts_with("DELETE /moderation/bans "));
+        assert!(requests[3].contains(r#""broadcaster_user_id":1001"#));
+        assert!(requests[3].contains(r#""user_id":555"#));
+    }
+
+    #[tokio::test]
+    async fn moderate_kick_reports_missing_user_without_caching() {
+        let (url, server) = mock_http(vec![(200, r#"{"data":[]}"#)]).await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(url);
+        let (tx, rx) = smol::channel::bounded(10);
+        let controller = Controller::new(
+            Session::for_test(),
+            tx,
+            Handle::current(),
+            String::new(),
+            "mychannel".into(),
+        );
+
+        controller
+            .moderate_kick(
+                &actions,
+                ModAction::Timeout {
+                    user: "nobody".into(),
+                    secs: 60,
+                    reason: None,
+                },
+            )
+            .await;
+
+        assert_eq!(controller.kick_user_ids.lock().unwrap().get("nobody"), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(d) if matches!(d.event.as_ref(), ChatEvent::Error(text) if text.contains("no Kick user 'nobody' found"))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn moderate_kick_auth_expired_during_resolve_logs_out_kick() {
+        let (broker_url, broker_server) =
+            mock_http(vec![(400, r#"{"error":"invalid_grant"}"#)]).await;
+        let (api_url, api_server) = mock_http(vec![(401, r#"{"error":"unauthorized"}"#)]).await;
+        let actions =
+            KickActions::new("old-tok".into(), "bad-ref".into(), broker_url).with_api_base(api_url);
+        let session = Session::for_test();
+        session.set_kick_actions_for_test("moduser", actions).await;
+        let mut changes = session.subscribe();
+        assert!(session.kick_logged_in());
+
+        let (tx, rx) = smol::channel::bounded(10);
+        let controller = Controller::new(
+            session.clone(),
+            tx,
+            Handle::current(),
+            String::new(),
+            "mychannel".into(),
+        );
+        let actions_arc = session.kick_actions().await.unwrap();
+
+        controller
+            .moderate_kick(
+                &actions_arc,
+                ModAction::Ban {
+                    user: "unseen".into(),
+                    reason: None,
+                },
+            )
+            .await;
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(d) if matches!(d.event.as_ref(), ChatEvent::Error(text) if text.contains("Kick login expired"))
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while session.kick_logged_in() {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("Kick session should log out on AuthExpired");
+        assert!(!session.kick_logged_in());
+
+        api_server.await.unwrap();
+        broker_server.await.unwrap();
     }
 }

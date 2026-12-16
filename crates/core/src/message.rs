@@ -195,8 +195,8 @@ pub struct Author {
     pub color: Option<Color>,
     pub badges: Vec<Arc<Badge>>,
     /// Platform numeric user id, when the connector provides it. Used to resolve
-    /// moderation targets on platforms (e.g. Kick) whose API can't look up a
-    /// user by name — we remember ids from chatters we've seen. Empty if unknown.
+    /// moderation targets without an extra lookup (or at all on platforms without
+    /// a name-lookup endpoint). Empty if unknown.
     #[serde(default)]
     pub user_id: String,
 }

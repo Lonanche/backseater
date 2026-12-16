@@ -3,10 +3,11 @@
 //! Kick sends are stateless HTTPS POSTs, independent of the Pusher read stream.
 //!
 //! Endpoints (all need a scoped user token):
-//! - send:   `POST /public/v1/chat`               `{broadcaster_user_id, content, type}` (`chat:write`)
-//! - ban:    `POST /public/v1/moderation/bans`    `{broadcaster_user_id, user_id, duration?, reason?}` (`moderation:ban`)
-//! - unban:  `DELETE /public/v1/moderation/bans`
-//! - delete: `DELETE /public/v1/chat/{message_id}` (`moderation:chat_message:manage`)
+//! - channels: `GET /public/v1/channels?slug=…`     (`channel:read`)
+//! - send:     `POST /public/v1/chat`               `{broadcaster_user_id, content, type}` (`chat:write`)
+//! - ban:      `POST /public/v1/moderation/bans`    `{broadcaster_user_id, user_id, duration?, reason?}` (`moderation:ban`)
+//! - unban:    `DELETE /public/v1/moderation/bans`
+//! - delete:   `DELETE /public/v1/chat/{message_id}` (`moderation:chat_message:manage`)
 //!
 //! Pin/unpin are intentionally **absent**: Kick's public API has no endpoints
 //! for them, and the site API (`kick.com/api/v2/...`) only authenticates
@@ -30,9 +31,7 @@ use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-const CHAT_URL: &str = "https://api.kick.com/public/v1/chat";
-const BANS_URL: &str = "https://api.kick.com/public/v1/moderation/bans";
-const CHANNELS_URL: &str = "https://api.kick.com/public/v1/channels";
+const API_BASE: &str = "https://api.kick.com/public/v1";
 
 /// The current access + refresh tokens, replaced atomically on each refresh.
 #[derive(Clone)]
@@ -63,6 +62,8 @@ impl std::error::Error for AuthExpired {}
 pub struct KickActions {
     client: reqwest::Client,
     tokens: Mutex<Tokens>,
+    /// Public API base URL (no trailing slash). Overridden only in tests.
+    api_base: String,
     /// Broker base URL (no trailing slash) used to refresh the token.
     broker_url: String,
     /// Notified with the rotated tokens after a successful refresh.
@@ -100,6 +101,7 @@ impl KickActions {
                 access_token,
                 refresh_token,
             }),
+            api_base: API_BASE.to_string(),
             broker_url,
             on_refreshed: Mutex::new(None),
             broadcaster_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -149,6 +151,13 @@ impl KickActions {
         self
     }
 
+    /// Overrides the Kick public API base URL (no trailing slash) for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into().trim_end_matches('/').to_string();
+        self
+    }
+
     /// Exchanges the refresh token for a new access token via the broker, updates
     /// the in-memory tokens, and notifies the persist callback. The refresh token
     /// rotates, so the new one must be saved too.
@@ -190,6 +199,27 @@ impl KickActions {
         Ok(())
     }
 
+    async fn lookup_channel_user_id(
+        &self,
+        slug: &str,
+        action: &str,
+    ) -> anyhow::Result<Option<u64>> {
+        let url = format!(
+            "{}/channels?slug={}",
+            self.api_base,
+            bks_core::encode_url_component(slug)
+        );
+        let resp = self
+            .send_authed(action, |client, token| client.get(&url).bearer_auth(token))
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let resp = resp.error_for_status()?;
+        let body: ChannelsResponse = resp.json().await?;
+        Ok(body.data.into_iter().next().map(|c| c.broadcaster_user_id))
+    }
+
     /// Resolves a channel slug to its broadcaster user id (needed as
     /// `broadcaster_user_id` for send + moderation). Cached after the first
     /// lookup — the id never changes, and this runs before every send.
@@ -198,25 +228,40 @@ impl KickActions {
         if let Some(id) = self.broadcaster_ids.lock().unwrap().get(&slug) {
             return Ok(*id);
         }
-        let url = format!(
-            "{CHANNELS_URL}?slug={}",
-            bks_core::encode_url_component(&slug)
-        );
-        let resp = self
-            .send_authed("channel lookup", |client, token| {
-                client.get(&url).bearer_auth(token)
-            })
+        let id = self
+            .lookup_channel_user_id(&slug, "channel lookup")
             .await?
-            .error_for_status()?;
-        let resp: ChannelsResponse = resp.json().await?;
-        let id = resp
-            .data
-            .into_iter()
-            .next()
-            .map(|c| c.broadcaster_user_id)
             .ok_or_else(|| anyhow!("no such Kick channel '{slug}'"))?;
         self.broadcaster_ids.lock().unwrap().insert(slug, id);
         Ok(id)
+    }
+
+    /// Resolves an arbitrary Kick username to its numeric user id via
+    /// `GET /public/v1/channels?slug=…`. Retries once with `_` replaced by `-`
+    /// when the initial lookup returns no match (Kick's slug quirk). Does not
+    /// store into `broadcaster_ids` so arbitrary lookups never bloat that map.
+    pub async fn resolve_user_id(&self, username: &str) -> anyhow::Result<u64> {
+        let slug = username
+            .trim()
+            .trim_start_matches(['@', '#'])
+            .trim()
+            .to_lowercase();
+        if slug.is_empty() {
+            anyhow::bail!("no Kick user '{}' found", username.trim());
+        }
+        if let Some(id) = self.lookup_channel_user_id(&slug, "user lookup").await? {
+            return Ok(id);
+        }
+        if slug.contains('_') {
+            let hyphenated = slug.replace('_', "-");
+            if let Some(id) = self
+                .lookup_channel_user_id(&hyphenated, "user lookup")
+                .await?
+            {
+                return Ok(id);
+            }
+        }
+        Err(anyhow!("no Kick user '{slug}' found"))
     }
 
     /// Sends a chat message to `broadcaster_id` as the logged-in user. When
@@ -236,9 +281,10 @@ impl KickActions {
         if let Some(id) = reply_to_message_id {
             body["reply_to_message_id"] = serde_json::Value::String(id.to_string());
         }
+        let url = format!("{}/chat", self.api_base);
         let resp = self
             .send_authed("send", |client, token| {
-                client.post(CHAT_URL).bearer_auth(token).json(&body)
+                client.post(&url).bearer_auth(token).json(&body)
             })
             .await?;
         ensure_ok(resp, "send").await
@@ -262,9 +308,10 @@ impl KickActions {
             body.insert("reason".into(), reason.into());
         }
         let body = serde_json::Value::Object(body);
+        let url = format!("{}/moderation/bans", self.api_base);
         let resp = self
             .send_authed("ban", |client, token| {
-                client.post(BANS_URL).bearer_auth(token).json(&body)
+                client.post(&url).bearer_auth(token).json(&body)
             })
             .await?;
         ensure_ok(resp, "ban").await
@@ -275,7 +322,11 @@ impl KickActions {
     /// `moderation:chat_message:manage`). Keys on the message id alone — no
     /// broadcaster/chatroom id needed.
     pub async fn delete_message(&self, message_id: &str) -> anyhow::Result<()> {
-        let url = format!("{CHAT_URL}/{}", bks_core::encode_url_component(message_id));
+        let url = format!(
+            "{}/chat/{}",
+            self.api_base,
+            bks_core::encode_url_component(message_id)
+        );
         let resp = self
             .send_authed("delete", |client, token| {
                 client.delete(&url).bearer_auth(token)
@@ -300,9 +351,10 @@ impl KickActions {
             "broadcaster_user_id": broadcaster_id,
             "user_id": target_id,
         });
+        let url = format!("{}/moderation/bans", self.api_base);
         let resp = self
             .send_authed("unban", |client, token| {
-                client.delete(BANS_URL).bearer_auth(token).json(&body)
+                client.delete(&url).bearer_auth(token).json(&body)
             })
             .await?;
         ensure_ok(resp, "unban").await
@@ -313,12 +365,12 @@ impl KickActions {
 fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(trimmed).context("invalid Kick broker URL")?;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     anyhow::ensure!(
         parsed.scheme() == "https",
         "Kick broker URL must use https://"
     );
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     anyhow::ensure!(
         matches!(parsed.scheme(), "http" | "https"),
         "Kick broker URL must use http:// or https://"
@@ -351,40 +403,56 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    async fn broker(status: u16, body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buf[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header = String::from_utf8_lossy(&request[..end]);
+                let length = header
+                    .lines()
+                    .find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    async fn mock_server(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            drop(listener);
-            let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = socket.read(&mut buf).await.unwrap();
-                assert!(n > 0);
-                request.extend_from_slice(&buf[..n]);
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let header = String::from_utf8_lossy(&request[..end]);
-                    let length = header
-                        .lines()
-                        .find_map(|line| {
-                            let (key, value) = line.split_once(':')?;
-                            key.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().unwrap())
-                        })
-                        .unwrap_or(0);
-                    if request.len() >= end + 4 + length {
-                        break;
-                    }
-                }
+            let mut requests = Vec::with_capacity(responses.len());
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                requests.push(req);
             }
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            String::from_utf8(request).unwrap()
+            requests
         });
+        (url, server)
+    }
+
+    async fn broker(status: u16, body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let (url, server) = mock_server(vec![(status, body)]).await;
+        let server = tokio::spawn(async move { server.await.unwrap().into_iter().next().unwrap() });
         (url, server)
     }
 
@@ -438,5 +506,114 @@ mod tests {
                 .is_some()
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_user_id_returns_id_normalizes_input_and_leaves_broadcaster_ids_empty() {
+        let (url, server) = mock_server(vec![
+            (200, r#"{"data":[{"broadcaster_user_id":42}]}"#),
+            (200, r#"{"data":[{"broadcaster_user_id":99}]}"#),
+        ])
+        .await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(url);
+
+        assert_eq!(actions.resolve_user_id("  @SomeUser  ").await.unwrap(), 42);
+        assert_eq!(actions.resolve_user_id("#OtherUser").await.unwrap(), 99);
+        assert!(actions.broadcaster_ids.lock().unwrap().is_empty());
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /channels?slug=someuser "));
+        assert!(
+            requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer tok")
+        );
+        assert!(requests[1].starts_with("GET /channels?slug=otheruser "));
+    }
+
+    #[tokio::test]
+    async fn resolve_user_id_errors_on_empty_result_or_blank_input() {
+        let (url, server) = mock_server(vec![(200, r#"{"data":[]}"#)]).await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(url);
+
+        let err = actions.resolve_user_id("GhostUser").await.unwrap_err();
+        assert!(
+            err.to_string().contains("no Kick user 'ghostuser' found"),
+            "unexpected error: {err}"
+        );
+        assert!(actions.resolve_user_id("   ").await.is_err());
+        assert!(actions.resolve_user_id("@").await.is_err());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_user_id_retries_underscores_as_hyphens() {
+        let (url, server) = mock_server(vec![
+            (200, r#"{"data":[]}"#),
+            (200, r#"{"data":[{"broadcaster_user_id":9001}]}"#),
+        ])
+        .await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(url);
+
+        assert_eq!(
+            actions.resolve_user_id("Some_User_Name").await.unwrap(),
+            9001
+        );
+        assert!(actions.broadcaster_ids.lock().unwrap().is_empty());
+
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /channels?slug=some_user_name "));
+        assert!(requests[1].starts_with("GET /channels?slug=some-user-name "));
+
+        let (miss_url, miss_server) =
+            mock_server(vec![(200, r#"{"data":[]}"#), (200, r#"{"data":[]}"#)]).await;
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into())
+            .with_api_base(miss_url);
+        let err = actions.resolve_user_id("Missing_User").await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no Kick user 'missing_user' found"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(miss_server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_user_id_refreshes_token_on_401() {
+        let (broker_url, broker_server) = broker(
+            200,
+            r#"{"access_token":"new-tok","refresh_token":"rotated-ref"}"#,
+        )
+        .await;
+        let (api_url, api_server) = mock_server(vec![
+            (401, r#"{"error":"unauthorized"}"#),
+            (200, r#"{"data":[{"broadcaster_user_id":777}]}"#),
+        ])
+        .await;
+        let actions =
+            KickActions::new("old-tok".into(), "old-ref".into(), broker_url).with_api_base(api_url);
+
+        assert_eq!(actions.resolve_user_id("target").await.unwrap(), 777);
+
+        let api_requests = api_server.await.unwrap();
+        assert!(
+            api_requests[0]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer old-tok")
+        );
+        assert!(
+            api_requests[1]
+                .to_ascii_lowercase()
+                .contains("authorization: bearer new-tok")
+        );
+        assert!(
+            broker_server
+                .await
+                .unwrap()
+                .contains(r#""refresh_token":"old-ref""#)
+        );
     }
 }

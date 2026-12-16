@@ -1315,7 +1315,7 @@ async fn emit_emotes(platform: bks_core::Platform, emotes: Arc<[Arc<bks_core::Em
 /// Drives the Kick connection: resolves 7TV emotes (Kick's own emotes arrive
 /// already inline-parsed, so resolution only fills in remaining text runs) and
 /// records each chatter's numeric id with the controller so moderation can
-/// target them (Kick's API can't resolve a username → id).
+/// target seen chatters without an extra channel-slug lookup.
 async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller: Controller) {
     let emote_providers = kick_providers();
     // Globals are shared app-wide (loaded once); this registry only adds the
@@ -1382,8 +1382,8 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
             }
         };
         let forward = match event {
-            // Kick can't resolve a username → id, so remember each chatter's id
-            // for moderation, and fill in their standard badge images.
+            // Cache each chatter's numeric id for fast moderation (unseen users
+            // fall back to a channel-slug lookup), and fill in standard badges.
             ChatEvent::Message(mut msg) => {
                 if let Ok(id) = msg.author.user_id.parse::<u64>() {
                     controller.note_kick_user(&msg.author.login, id);

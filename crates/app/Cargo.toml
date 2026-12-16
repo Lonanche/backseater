@@ -62,5 +62,6 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diag
 winresource = "0.1"
 
 [dev-dependencies]
+bks-kick = { workspace = true, features = ["test-support"] }
 serde_json.workspace = true
 gpui = { version = "=0.3.0", features = ["test-support"] }
