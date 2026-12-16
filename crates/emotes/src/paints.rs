@@ -419,6 +419,7 @@ fn parse_badge(raw: RawBadge) -> Option<Arc<Badge>> {
         id: format!("7tv:{}", raw.id),
         url,
         title: Some(raw.tooltip.unwrap_or(raw.name)),
+        info: None,
     }))
 }
 

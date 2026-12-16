@@ -169,6 +169,7 @@ enum TwitchCmd {
         grant: bool,
         user: String,
     },
+    ListRole(Role),
     Shoutout {
         user: String,
     },
@@ -176,6 +177,24 @@ enum TwitchCmd {
         target: String,
     },
     Unraid,
+    Color {
+        color: String,
+    },
+    Block {
+        user: String,
+    },
+    Unblock {
+        user: String,
+    },
+    Whisper {
+        user: String,
+        message: String,
+    },
+    Title(String),
+    Game(String),
+    Marker(Option<String>),
+    Commercial(u32),
+    Clip,
 }
 
 /// The two native Twitch emote sets [`Controller::fetch_twitch_emotes`]
@@ -689,6 +708,29 @@ impl Controller {
         true
     }
 
+    fn is_own_twitch_channel(&self) -> bool {
+        !self.twitch_channel.is_empty()
+            && self
+                .session
+                .login_state()
+                .twitch
+                .as_deref()
+                .is_some_and(|login| login.eq_ignore_ascii_case(&self.twitch_channel))
+    }
+
+    fn require_own_twitch_channel(&self, action: &str) -> bool {
+        if !self.require_twitch_channel() {
+            return false;
+        }
+        if !self.is_own_twitch_channel() {
+            self.notice(format!(
+                "{action} can only be used in your own Twitch channel"
+            ));
+            return false;
+        }
+        true
+    }
+
     /// Whether this tab has a Kick channel, posting the explanatory notice
     /// when it doesn't.
     fn require_kick_channel(&self) -> bool {
@@ -766,6 +808,44 @@ impl Controller {
             }
             match actions.warn(&this.twitch_channel, &user, &reason).await {
                 Ok(()) => this.confirm(format!("warned {user}")),
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    pub fn twitch_logged_in_as(&self) -> Option<String> {
+        self.session.login_state().twitch
+    }
+
+    /// Blocks `user` on the logged-in Twitch account and updates the synced cache.
+    pub fn block_twitch(&self, user: String) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            match actions.block_user(&user).await {
+                Ok(id) => {
+                    crate::session::mark_twitch_blocked(id, user.clone());
+                    this.confirm(format!("blocked {user} on Twitch"));
+                }
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    /// Unblocks `user` on the logged-in Twitch account and updates the synced cache.
+    pub fn unblock_twitch(&self, user: String) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            match actions.unblock_user(&user).await {
+                Ok(id) => {
+                    crate::session::unmark_twitch_blocked(&id, &user);
+                    this.confirm(format!("unblocked {user} on Twitch"));
+                }
                 Err(err) => this.notice(format!("{err:#}")),
             }
         });
@@ -1021,6 +1101,215 @@ impl Controller {
             {
                 this.notice(format!("{err:#}"));
             }
+        });
+    }
+
+    /// Creates a Twitch poll on the broadcaster's own channel.
+    pub fn create_poll(
+        &self,
+        title: String,
+        choices: Vec<String>,
+        duration_secs: u32,
+        channel_points_per_vote: Option<u64>,
+    ) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            if !this.require_own_twitch_channel("Polls") {
+                return;
+            }
+            match actions
+                .create_poll(&title, &choices, duration_secs, channel_points_per_vote)
+                .await
+            {
+                Ok(poll) => {
+                    let _ = this
+                        .events
+                        .send(ChatEvent::Activity(Box::new(
+                            bks_platform::ActivityUpdate {
+                                platform: bks_core::Platform::Twitch,
+                                slot: bks_platform::ActivitySlot::Poll,
+                                activity: Some(bks_platform::StreamActivity::Poll(poll)),
+                            },
+                        )))
+                        .await;
+                }
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    /// Ends (`archive = false` -> `TERMINATED`) or archives (`archive = true`) the
+    /// broadcaster's active Twitch poll.
+    pub fn end_poll(&self, poll_id: String, archive: bool) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            if !this.require_own_twitch_channel("Ending polls") {
+                return;
+            }
+            match actions.end_poll(&poll_id, archive).await {
+                Ok(poll) => {
+                    let _ = this
+                        .events
+                        .send(ChatEvent::Activity(Box::new(
+                            bks_platform::ActivityUpdate {
+                                platform: bks_core::Platform::Twitch,
+                                slot: bks_platform::ActivitySlot::Poll,
+                                activity: Some(bks_platform::StreamActivity::Poll(poll)),
+                            },
+                        )))
+                        .await;
+                }
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    /// Creates a Twitch prediction on the broadcaster's own channel.
+    pub fn create_prediction(
+        &self,
+        title: String,
+        outcomes: Vec<String>,
+        prediction_window_secs: u32,
+    ) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            if !this.require_own_twitch_channel("Predictions") {
+                return;
+            }
+            match actions
+                .create_prediction(&title, &outcomes, prediction_window_secs)
+                .await
+            {
+                Ok(pred) => {
+                    let _ = this
+                        .events
+                        .send(ChatEvent::Activity(Box::new(
+                            bks_platform::ActivityUpdate {
+                                platform: bks_core::Platform::Twitch,
+                                slot: bks_platform::ActivitySlot::Prediction,
+                                activity: Some(bks_platform::StreamActivity::Prediction(pred)),
+                            },
+                        )))
+                        .await;
+                }
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    /// Locks submissions on a Twitch prediction (`status = "LOCKED"`).
+    pub fn lock_prediction(&self, prediction_id: String) {
+        self.patch_prediction(prediction_id, "LOCKED", None);
+    }
+
+    /// Resolves a Twitch prediction by declaring `winning_outcome_id`.
+    pub fn resolve_prediction(&self, prediction_id: String, winning_outcome_id: String) {
+        self.patch_prediction(prediction_id, "RESOLVED", Some(winning_outcome_id));
+    }
+
+    /// Cancels and refunds all points in a Twitch prediction.
+    pub fn cancel_prediction(&self, prediction_id: String) {
+        self.patch_prediction(prediction_id, "CANCELED", None);
+    }
+
+    fn patch_prediction(
+        &self,
+        prediction_id: String,
+        status: &'static str,
+        winning_outcome_id: Option<String>,
+    ) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let Some(actions) = this.twitch_actions_or_hint().await else {
+                return;
+            };
+            if !this.require_own_twitch_channel("Updating predictions") {
+                return;
+            }
+            match actions
+                .update_prediction(&prediction_id, status, winning_outcome_id.as_deref())
+                .await
+            {
+                Ok(pred) => {
+                    let _ = this
+                        .events
+                        .send(ChatEvent::Activity(Box::new(
+                            bks_platform::ActivityUpdate {
+                                platform: bks_core::Platform::Twitch,
+                                slot: bks_platform::ActivitySlot::Prediction,
+                                activity: Some(bks_platform::StreamActivity::Prediction(pred)),
+                            },
+                        )))
+                        .await;
+                }
+                Err(err) => this.notice(format!("{err:#}")),
+            }
+        });
+    }
+
+    /// Fetches unfulfilled custom reward redemptions for the broadcaster's Stream Tools tab.
+    pub fn fetch_pending_redemptions(
+        &self,
+        reply: smol::channel::Sender<anyhow::Result<Vec<bks_twitch::CustomRewardRedemption>>>,
+    ) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            if !this.is_own_twitch_channel() {
+                let _ = reply
+                    .send(Err(anyhow::anyhow!(
+                        "Stream Tools redemptions require your own Twitch channel"
+                    )))
+                    .await;
+                return;
+            }
+            let Some(actions) = this.session.twitch_actions().await else {
+                let _ = reply
+                    .send(Err(anyhow::anyhow!("log in to Twitch first")))
+                    .await;
+                return;
+            };
+            let res = actions.pending_redemptions().await;
+            let _ = reply.send(res).await;
+        });
+    }
+
+    /// Marks a Channel Points redemption fulfilled (`true`) or refunded (`false`).
+    pub fn update_redemption(
+        &self,
+        reward_id: String,
+        redemption_id: String,
+        fulfill: bool,
+        reply: smol::channel::Sender<anyhow::Result<()>>,
+    ) {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            if !this.is_own_twitch_channel() {
+                let _ = reply
+                    .send(Err(anyhow::anyhow!(
+                        "Stream Tools redemptions require your own Twitch channel"
+                    )))
+                    .await;
+                return;
+            }
+            let Some(actions) = this.session.twitch_actions().await else {
+                let _ = reply
+                    .send(Err(anyhow::anyhow!("log in to Twitch first")))
+                    .await;
+                return;
+            };
+            let res = actions
+                .update_redemption_status(&reward_id, &redemption_id, fulfill)
+                .await;
+            let _ = reply.send(res).await;
         });
     }
 
@@ -1295,6 +1584,8 @@ impl Controller {
             "emoteonlyoff" => self.twitch_cmd(target, cmd, TwitchCmd::EmoteOnly(false)),
             "uniquechat" => self.twitch_cmd(target, cmd, TwitchCmd::UniqueChat(true)),
             "uniquechatoff" => self.twitch_cmd(target, cmd, TwitchCmd::UniqueChat(false)),
+            "mods" => self.twitch_cmd(target, cmd, TwitchCmd::ListRole(Role::Moderator)),
+            "vips" => self.twitch_cmd(target, cmd, TwitchCmd::ListRole(Role::Vip)),
             "mod" | "unmod" | "vip" | "unvip" => match args.first().and_then(|u| user_arg(u)) {
                 Some(user) => self.twitch_cmd(
                     target,
@@ -1326,6 +1617,46 @@ impl Controller {
                 None => self.notice("usage: /raid <channel>"),
             },
             "unraid" => self.twitch_cmd(target, cmd, TwitchCmd::Unraid),
+            "color" => match join(args) {
+                Some(raw) => match bks_twitch::normalize_chat_color(&raw) {
+                    Ok(color) => self.twitch_cmd(target, cmd, TwitchCmd::Color { color }),
+                    Err(err) => self.notice(err),
+                },
+                None => self.notice("usage: /color <color|#RRGGBB>"),
+            },
+            "block" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => self.twitch_cmd(target, cmd, TwitchCmd::Block { user }),
+                None => self.notice("usage: /block <user>"),
+            },
+            "unblock" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => self.twitch_cmd(target, cmd, TwitchCmd::Unblock { user }),
+                None => self.notice("usage: /unblock <user>"),
+            },
+            "w" | "whisper" => match args.first().and_then(|u| user_arg(u)) {
+                Some(user) => match join(&args[1..]) {
+                    Some(message) => {
+                        self.twitch_cmd(target, cmd, TwitchCmd::Whisper { user, message })
+                    }
+                    None => self.notice(format!("usage: /{cmd} <user> <message>")),
+                },
+                None => self.notice(format!("usage: /{cmd} <user> <message>")),
+            },
+            "title" => match join(args) {
+                Some(title) => self.twitch_cmd(target, cmd, TwitchCmd::Title(title)),
+                None => self.notice("usage: /title <text>"),
+            },
+            "game" | "category" => match join(args) {
+                Some(query) => self.twitch_cmd(target, cmd, TwitchCmd::Game(query)),
+                None => self.notice(format!("usage: /{cmd} <category>")),
+            },
+            "marker" => self.twitch_cmd(target, cmd, TwitchCmd::Marker(join(args))),
+            "commercial" => match args.first().and_then(|s| s.parse::<u32>().ok()) {
+                Some(len) if bks_twitch::validate_commercial_length(len).is_ok() => {
+                    self.twitch_cmd(target, cmd, TwitchCmd::Commercial(len));
+                }
+                _ => self.notice("usage: /commercial <30|60|90|120|150|180>"),
+            },
+            "clip" => self.twitch_cmd(target, cmd, TwitchCmd::Clip),
             other => self.notice(format!("unknown command: /{other}")),
         }
     }
@@ -1340,11 +1671,30 @@ impl Controller {
             ));
         }
         let this = self.clone();
+        let name = name.to_owned();
         self.rt.spawn(async move {
             let Some(actions) = this.twitch_actions_or_hint().await else {
                 return;
             };
-            if !this.require_twitch_channel() {
+            let needs_channel = !matches!(
+                cmd,
+                TwitchCmd::Color { .. }
+                    | TwitchCmd::Block { .. }
+                    | TwitchCmd::Unblock { .. }
+                    | TwitchCmd::Whisper { .. }
+            );
+            let is_own_cmd = matches!(
+                cmd,
+                TwitchCmd::Title(_)
+                    | TwitchCmd::Game(_)
+                    | TwitchCmd::Marker(_)
+                    | TwitchCmd::Commercial(_)
+                    | TwitchCmd::Clip
+            );
+            if is_own_cmd && !this.require_own_twitch_channel(&format!("/{name}")) {
+                return;
+            }
+            if needs_channel && !this.require_twitch_channel() {
                 return;
             }
             let ch = &this.twitch_channel;
@@ -1392,6 +1742,16 @@ impl Controller {
                     };
                     (result, Some(format!("{verb} {user}")))
                 }
+                TwitchCmd::ListRole(role) => match role {
+                    Role::Moderator => match actions.moderators(ch).await {
+                        Ok(members) => (Ok(()), Some(format_role_list("moderators", ch, &members))),
+                        Err(err) => (Err(err), None),
+                    },
+                    Role::Vip => match actions.vips(ch).await {
+                        Ok(members) => (Ok(()), Some(format_role_list("VIPs", ch, &members))),
+                        Err(err) => (Err(err), None),
+                    },
+                },
                 TwitchCmd::Shoutout { user } => (
                     actions.shoutout(ch, &user).await,
                     Some(format!("shouted out {user}")),
@@ -1401,6 +1761,67 @@ impl Controller {
                     Some(format!("raiding {target}")),
                 ),
                 TwitchCmd::Unraid => (actions.unraid(ch).await, Some("raid cancelled".into())),
+                TwitchCmd::Color { color } => (
+                    actions.update_chat_color(&color).await,
+                    Some(format!("chat color set to {color}")),
+                ),
+                TwitchCmd::Block { user } => match actions.block_user(&user).await {
+                    Ok(id) => {
+                        crate::session::mark_twitch_blocked(id, user.clone());
+                        (Ok(()), Some(format!("blocked {user} on Twitch")))
+                    }
+                    Err(err) => (Err(err), None),
+                },
+                TwitchCmd::Unblock { user } => match actions.unblock_user(&user).await {
+                    Ok(id) => {
+                        crate::session::unmark_twitch_blocked(&id, &user);
+                        (Ok(()), Some(format!("unblocked {user} on Twitch")))
+                    }
+                    Err(err) => (Err(err), None),
+                },
+                TwitchCmd::Whisper { user, message } => {
+                    match actions.send_whisper(&user, &message).await {
+                        Ok(info) => {
+                            let label = if info.display_name.is_empty() {
+                                user.clone()
+                            } else {
+                                info.display_name.clone()
+                            };
+                            crate::whispers::record_outgoing(user, info.display_name, message);
+                            (Ok(()), Some(format!("whispered {label}")))
+                        }
+                        Err(err) => (Err(err), None),
+                    }
+                }
+                TwitchCmd::Title(title) => (
+                    actions.update_channel_title(&title).await,
+                    Some(format!("stream title updated to \"{title}\"")),
+                ),
+                TwitchCmd::Game(query) => match actions.update_channel_game(&query).await {
+                    Ok(name) => (Ok(()), Some(format!("stream category updated to {name}"))),
+                    Err(err) => (Err(err), None),
+                },
+                TwitchCmd::Marker(desc) => {
+                    match actions.create_stream_marker(desc.as_deref()).await {
+                        Ok(pos) => {
+                            let mins = pos / 60;
+                            let secs = pos % 60;
+                            (
+                                Ok(()),
+                                Some(format!("stream marker placed at {mins}:{secs:02}")),
+                            )
+                        }
+                        Err(err) => (Err(err), None),
+                    }
+                }
+                TwitchCmd::Commercial(len) => match actions.start_commercial(len).await {
+                    Ok(actual) => (Ok(()), Some(format!("started {actual}s commercial break"))),
+                    Err(err) => (Err(err), None),
+                },
+                TwitchCmd::Clip => match actions.create_clip().await {
+                    Ok(url) => (Ok(()), Some(format!("clip created: {url}"))),
+                    Err(err) => (Err(err), None),
+                },
             };
             match result {
                 Ok(()) => {
@@ -1802,6 +2223,29 @@ async fn apply_role(
     }
 }
 
+fn format_role_list(label: &str, channel: &str, members: &[bks_twitch::Chatter]) -> String {
+    if members.is_empty() {
+        return format!("No {label} in {channel}.");
+    }
+    let mut names: Vec<&str> = members
+        .iter()
+        .map(|m| {
+            if m.user_name.is_empty() {
+                m.user_login.as_str()
+            } else {
+                m.user_name.as_str()
+            }
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let mut title = label.chars();
+    let heading = match title.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), title.as_str()),
+        None => label.to_string(),
+    };
+    format!("{heading} ({}): {}", names.len(), names.join(", "))
+}
+
 fn join(parts: &[&str]) -> Option<String> {
     if parts.is_empty() {
         None
@@ -1973,5 +2417,34 @@ mod tests {
         })
         .await
         .expect("closed tab retained its controller");
+    }
+
+    #[test]
+    fn format_role_list_handles_empty_and_sorts_with_login_fallback() {
+        assert_eq!(
+            format_role_list("moderators", "streamer", &[]),
+            "No moderators in streamer."
+        );
+        let members = vec![
+            bks_twitch::Chatter {
+                user_id: "1".into(),
+                user_login: "zack".into(),
+                user_name: "".into(),
+            },
+            bks_twitch::Chatter {
+                user_id: "2".into(),
+                user_login: "alice".into(),
+                user_name: "Alice".into(),
+            },
+            bks_twitch::Chatter {
+                user_id: "3".into(),
+                user_login: "bob".into(),
+                user_name: "bob".into(),
+            },
+        ];
+        assert_eq!(
+            format_role_list("VIPs", "streamer", &members),
+            "VIPs (3): Alice, bob, zack"
+        );
     }
 }

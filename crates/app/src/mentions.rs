@@ -77,8 +77,11 @@ impl MentionStore {
         // toggle on and matched term unmuted (`play_ping` itself applies the
         // streamer-mode mute).
         if entry.sound && crate::settings::mention_sound_enabled() {
-            crate::sound::play_ping();
+            crate::sound::play(crate::settings::SoundKind::Mention);
         }
+        let body = format!("{}: {}", entry.msg.author.display_name, entry.msg.raw_text);
+        let title = format!("Mention in #{}", entry.source);
+        crate::toast::notify(crate::settings::ToastKind::Mention, &title, &body);
         self.entries.push_back((self.next_seq, entry));
         self.next_seq += 1;
         self.generation += 1;
@@ -149,6 +152,7 @@ pub struct FeedList {
     state: ListState,
     keys: Vec<u64>,
     generation: Option<u64>,
+    block_generation: u64,
     font_size: f32,
 }
 
@@ -158,6 +162,7 @@ impl Default for FeedList {
             state: list_state(),
             keys: Vec::new(),
             generation: None,
+            block_generation: 0,
             font_size: 0.,
         }
     }
@@ -175,15 +180,24 @@ impl FeedList {
         cx: &App,
     ) -> gpui::AnyElement {
         let model = store.read(cx);
-        if self.generation != Some(model.generation) {
+        let block_gen = crate::session::twitch_block_generation();
+        if self.generation != Some(model.generation) || self.block_generation != block_gen {
             let keys = model
                 .entries
                 .iter()
+                .filter(|(_, entry)| {
+                    !(entry.msg.platform == bks_core::Platform::Twitch
+                        && crate::session::is_twitch_blocked(
+                            &entry.msg.author.user_id,
+                            &entry.msg.author.login,
+                        ))
+                })
                 .map(|(seq, _)| *seq)
                 .collect::<Vec<_>>();
             sync_list(&self.state, &self.keys, &keys);
             self.keys = keys;
             self.generation = Some(model.generation);
+            self.block_generation = block_gen;
         }
         if self.font_size != font_size {
             self.font_size = font_size;
@@ -199,9 +213,14 @@ impl FeedList {
                 .into_any_element();
         }
         let store = store.clone();
+        let keys = self.keys.clone();
         let selection = selectable::Selection::new();
         let content = list(self.state.clone(), move |ix, _, cx| {
-            let Some((_, entry)) = store.read(cx).entries.get(ix) else {
+            let Some(&seq) = keys.get(ix) else {
+                return div().into_any_element();
+            };
+            let store_ref = store.read(cx);
+            let Some((_, entry)) = store_ref.entries.iter().find(|(s, _)| *s == seq) else {
                 return div().into_any_element();
             };
             div()

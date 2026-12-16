@@ -440,6 +440,20 @@ impl Palette {
     pub(crate) fn highlight_suspicious(&self) -> (u32, u32) {
         (self.suspicious_bg, self.suspicious_label)
     }
+
+    pub(crate) fn highlight_returning_chatter(&self) -> (u32, u32) {
+        (blend(self.chat_bg, self.link, 0.10), self.link)
+    }
+
+    pub(crate) fn highlight_effect(&self, anim: bks_core::MessageAnimation) -> (u32, u32) {
+        let accent = match anim {
+            bks_core::MessageAnimation::Simmer => 0xff6b2b,
+            bks_core::MessageAnimation::RainbowEclipse => 0xd946ef,
+            bks_core::MessageAnimation::CosmicAbyss => 0x6366f1,
+            bks_core::MessageAnimation::Other => 0x9147ff,
+        };
+        (blend(self.chat_bg, accent, 0.14), accent)
+    }
 }
 
 /// The subtle full-width tint a chat row gets while hovered. A translucent
@@ -1081,6 +1095,18 @@ fn text_token(
     bold: bool,
     starts_row: bool,
 ) -> gpui::AnyElement {
+    text_token_styled(ctx, ordinal, text, color, bold, false, starts_row)
+}
+
+fn text_token_styled(
+    ctx: &RenderCtx,
+    ordinal: &mut usize,
+    text: String,
+    color: Option<u32>,
+    bold: bool,
+    italic: bool,
+    starts_row: bool,
+) -> gpui::AnyElement {
     // Body words carry a trailing space glyph, which reads too wide; tighten it.
     let tighten = text.ends_with(char::is_whitespace);
     let ord = *ordinal;
@@ -1093,6 +1119,9 @@ fn text_token(
     }
     if bold {
         wrap = wrap.font_weight(NAME_WEIGHT);
+    }
+    if italic {
+        wrap = wrap.italic();
     }
     if tighten {
         wrap = wrap.mr(px(-WORD_TIGHTEN));
@@ -1140,6 +1169,17 @@ fn push_text_words(
     text: &str,
     color: Option<u32>,
 ) {
+    push_text_words_styled(tokens, ctx, ordinal, text, color, false);
+}
+
+fn push_text_words_styled(
+    tokens: &mut Vec<gpui::AnyElement>,
+    ctx: &RenderCtx,
+    ordinal: &mut usize,
+    text: &str,
+    color: Option<u32>,
+    italic: bool,
+) {
     for chunk in split_words(text) {
         // A very long word (a no-space blob like a pasted URL/token) is hard-broken
         // into row-width-ish pieces so it wraps instead of overflowing; normal
@@ -1147,15 +1187,18 @@ fn push_text_words(
         // original characters, so copy/selection still reproduce the word exactly.
         if chunk.trim_end().chars().count() > LONG_WORD_CHARS {
             for piece in break_long_word(chunk) {
-                tokens.push(text_token(ctx, ordinal, piece, color, false, false));
+                tokens.push(text_token_styled(
+                    ctx, ordinal, piece, color, false, italic, false,
+                ));
             }
         } else {
-            tokens.push(text_token(
+            tokens.push(text_token_styled(
                 ctx,
                 ordinal,
                 chunk.to_string(),
                 color,
                 false,
+                italic,
                 false,
             ));
         }
@@ -1174,13 +1217,14 @@ fn push_run(
     ordinal: &mut usize,
     text: &str,
     color: Option<u32>,
+    italic: bool,
     seventv_link_click: Option<&SeventvLinkClick>,
     link_hover: Option<&LinkHover>,
     link_preview_hover: Option<&LinkPreviewHover>,
 ) {
     // Without link handlers there's nothing interactive to build — keep it plain.
     if seventv_link_click.is_none() && link_hover.is_none() {
-        return push_text_words(tokens, ctx, ordinal, text, color);
+        return push_text_words_styled(tokens, ctx, ordinal, text, color, italic);
     }
     for chunk in split_words(text) {
         let word = chunk.trim_end();
@@ -1189,12 +1233,13 @@ fn push_run(
         if let (Some(cb), Some(id)) = (seventv_link_click, seventv_emote_id(word)) {
             tokens.push(seventv_link_token(ctx, ordinal, word, id, cb.clone()));
             if !trailing.is_empty() {
-                tokens.push(text_token(
+                tokens.push(text_token_styled(
                     ctx,
                     ordinal,
                     trailing.to_string(),
                     color,
                     false,
+                    italic,
                     false,
                 ));
             }
@@ -1209,28 +1254,32 @@ fn push_run(
                 link_preview_hover,
             );
             if !trailing.is_empty() {
-                tokens.push(text_token(
+                tokens.push(text_token_styled(
                     ctx,
                     ordinal,
                     trailing.to_string(),
                     color,
                     false,
+                    italic,
                     false,
                 ));
             }
         } else if chunk.chars().count() > LONG_WORD_CHARS {
             for piece in break_long_word(chunk) {
-                tokens.push(text_token(ctx, ordinal, piece, color, false, false));
+                tokens.push(text_token_styled(
+                    ctx, ordinal, piece, color, false, italic, false,
+                ));
             }
         } else {
             // Plain word: keep trailing whitespace attached so we emit one
             // element/shaping run instead of two per word.
-            tokens.push(text_token(
+            tokens.push(text_token_styled(
                 ctx,
                 ordinal,
                 chunk.to_string(),
                 color,
                 false,
+                italic,
                 false,
             ));
         }
@@ -1341,8 +1390,15 @@ fn name_token(
     click: Option<NameClick>,
     right_click: Option<NameRightClick>,
 ) -> gpui::AnyElement {
-    // Trailing margin gives the gap to the first body word (the row has no gap).
-    let base = div().mr_1().font_weight(NAME_WEIGHT);
+    // Trailing margin gives the gap to the first body word (the row has no gap),
+    // except `/me` action names already carry a trailing `' '` token separator so
+    // copying yields "name message" without inserting a double visual gap.
+    let base = if text.ends_with(' ') {
+        div()
+    } else {
+        div().mr_1()
+    }
+    .font_weight(NAME_WEIGHT);
     // The click/hover target wraps the name; it needs a stable id (the name's
     // first ordinal) when clickable.
     let click_ord = *ordinal;
@@ -1719,6 +1775,8 @@ pub struct RowFlags<'a> {
     pub suspicious: Option<SuspiciousTag>,
     /// Replayed join backlog row (from `Message::historical` or shared hub seed).
     pub historical: bool,
+    /// Show Twitch's returning-chatter indicator (mod/broadcaster only).
+    pub show_returning_chatter: bool,
     /// Active palette hoisted once per frame by callers in hot list loops.
     pub(crate) palette: Option<Palette>,
 }
@@ -1788,6 +1846,7 @@ pub fn render_message(
         suppressed,
         suspicious,
         historical,
+        show_returning_chatter,
         palette: flag_palette,
     } = flags;
     let is_historical = historical || msg.historical;
@@ -1805,12 +1864,18 @@ pub fn render_message(
 
     let mut tokens: Vec<gpui::AnyElement> = Vec::new();
     // The author name is the first selectable token so copying a line yields
-    // "name: message". When `name_click` is set it's also a click target (opens
-    // the usercard) — wrapped so a plain click fires but a drag still selects.
+    // "name: message" (or "name message" for `/me` actions). When `name_click`
+    // is set it's also a click target (opens the usercard) — wrapped so a plain
+    // click fires but a drag still selects.
+    let name_display = if msg.is_action {
+        format!("{} ", msg.author.chat_name(msg.platform))
+    } else {
+        format!("{}:", msg.author.chat_name(msg.platform))
+    };
     tokens.push(name_token(
         &ctx,
         ordinal,
-        format!("{}:", msg.author.chat_name(msg.platform)),
+        name_display,
         name_color,
         resolved_paint(cosmetics),
         name_click,
@@ -1834,9 +1899,20 @@ pub fn render_message(
         trim_reply_gap = true;
     }
     let mut first_text = true;
+    let last_emote_idx = (msg.effect == Some(bks_core::MessageEffect::GigantifiedEmote))
+        .then(|| {
+            elements.iter().rposition(|el| {
+                matches!(
+                    el,
+                    MessageElement::Emote(e)
+                        if e.url.starts_with("https://static-cdn.jtvnw.net/emoticons/v2/")
+                )
+            })
+        })
+        .flatten();
 
     let mut emote_index = 0usize;
-    for element in elements {
+    for (el_idx, element) in elements.iter().enumerate() {
         match element {
             MessageElement::Text { text, color } => {
                 let shown = if first_text {
@@ -1853,6 +1929,9 @@ pub fn render_message(
                 if shown.is_empty() {
                     continue; // The run was only the reply mention prefix.
                 }
+                let text_color = color
+                    .map(Color::to_u32)
+                    .or_else(|| msg.is_action.then_some(name_color));
                 // Per-word tokens so a long run wraps at word boundaries; URLs in
                 // the run are detected (7TV emote links open the popup, others are
                 // normal links).
@@ -1861,7 +1940,8 @@ pub fn render_message(
                     &ctx,
                     ordinal,
                     &shown,
-                    color.map(Color::to_u32),
+                    text_color,
+                    msg.is_action,
                     seventv_link_click.as_ref(),
                     link_hover.as_ref(),
                     link_preview_hover.as_ref(),
@@ -1870,8 +1950,13 @@ pub fn render_message(
             MessageElement::Emote(emote) => {
                 let ord = *ordinal;
                 *ordinal += 1;
+                let emote_height = if Some(el_idx) == last_emote_idx {
+                    (scale.emote * 2.5).round()
+                } else {
+                    scale.emote
+                };
                 let image =
-                    animated_img(ids.emote(emote_index), emote.url.clone(), px(scale.emote));
+                    animated_img(ids.emote(emote_index), emote.url.clone(), px(emote_height));
                 // A larger preview + name/provider/author shown on hover.
                 let tip_url = SharedString::from(emote.url.clone());
                 let tip_text = SharedString::from(emote_tooltip_text(emote));
@@ -1943,7 +2028,15 @@ pub fn render_message(
                 // they haven't chatted). Guarded like the other click targets
                 // so the click ending a drag-select doesn't fire.
                 let ord = *ordinal;
-                let token = text_token(&ctx, ordinal, format!("@{login}"), None, true, false);
+                let token = text_token_styled(
+                    &ctx,
+                    ordinal,
+                    format!("@{login}"),
+                    msg.is_action.then_some(name_color),
+                    true,
+                    msg.is_action,
+                    false,
+                );
                 match &mention_click {
                     Some(cb) => {
                         let cb = cb.clone();
@@ -2076,6 +2169,11 @@ pub fn render_message(
     // it without being caught in the body's flex-wrap. First-message wins if a row
     // is somehow both.
     let is_suspicious = suspicious.is_some();
+    let is_returning = show_returning_chatter && msg.returning_chatter;
+    let animated_effect = match msg.effect {
+        Some(bks_core::MessageEffect::Animated(anim)) => Some(anim),
+        _ => None,
+    };
     let corner_label: Option<(SharedString, u32)> = if let Some(tag) = suspicious {
         let status = if tag.restricted {
             "RESTRICTED"
@@ -2090,10 +2188,12 @@ pub fn render_message(
         Some((text.into(), p.suspicious_label))
     } else if msg.first_message {
         Some(("FIRST MESSAGE".into(), p.first_message_label))
+    } else if is_returning {
+        Some(("RETURNING CHATTER".into(), p.link))
     } else if msg.highlighted {
         Some(("HIGHLIGHTED".into(), p.highlighted_label))
     } else {
-        None
+        animated_effect.map(|anim| ("MESSAGE EFFECT".into(), p.highlight_effect(anim).1))
     };
     let body = if let Some((text, color)) = corner_label {
         h_flex()
@@ -2192,10 +2292,12 @@ pub fn render_message(
         Some(p.highlight_mention())
     } else if msg.first_message {
         Some(p.highlight_first_message())
+    } else if is_returning {
+        Some(p.highlight_returning_chatter())
     } else if msg.highlighted {
         Some(p.highlight_highlighted())
     } else {
-        None
+        animated_effect.map(|anim| p.highlight_effect(anim))
     };
     v_flex()
         .group(group_id)
@@ -2658,6 +2760,7 @@ pub fn render_day_divider(label: &str, font_size: f32) -> impl IntoElement {
 /// from the active [`palette`] so the row re-themes with the rest of the log.
 pub fn render_error(
     text: &str,
+    action: Option<(&str, &str)>,
     font_size: f32,
     selection: &Selection,
     ordinal: &mut usize,
@@ -2683,6 +2786,35 @@ pub fn render_error(
         true,
     ));
     push_text_words(&mut tokens, &ctx, ordinal, text, Some(p.error_text));
+
+    let action_chip = action
+        .filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://"))
+        .map(|(label, url)| {
+            let url = url.to_string();
+            let sel = selection.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "err-action:{}",
+                    stable_id(text)
+                )))
+                .flex_none()
+                .ml_2()
+                .px_1p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(p.error_text))
+                .cursor_pointer()
+                .text_size(px(scale.small))
+                .text_color(rgb(p.error_text))
+                .hover(|s| s.opacity(0.8))
+                .child(SharedString::from(label.to_string()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, move |_, _window, cx| {
+                    if !sel.has_selection() {
+                        cx.open_url(&url);
+                    }
+                })
+        });
 
     // A copy button; clicking it puts the whole error text on the clipboard.
     let copy_text = text.to_string();
@@ -2715,6 +2847,7 @@ pub fn render_error(
                 .items_start()
                 .children(tokens),
         )
+        .children(action_chip)
         .child(copy)
 }
 
@@ -3042,6 +3175,7 @@ pub fn render_event(
     cosmetics: Option<&bks_emotes::Cosmetics>,
     accent: Option<u32>,
     actor: Option<&str>,
+    source: Option<&bks_core::MessageSource>,
     mention_click: Option<&MentionClick>,
     font_size: f32,
     panel: bool,
@@ -3059,6 +3193,7 @@ pub fn render_event(
     // and any `@mention` in the text are clickable (open the usercard) when a
     // handler is supplied.
     let row_id = stable_id(text);
+    let shared_source = source.and_then(|s| bks_twitch::shared_source(&s.id));
     let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
 
     let time = timestamp.map(format_local_hhmm);
@@ -3080,6 +3215,10 @@ pub fn render_event(
         // is `items_start`), so it aligns with the leading text rather than
         // floating against the top of a multi-line event.
         .child(platform_badge(platform, scale).flex_none())
+        .children(
+            source
+                .map(|_| source_badge(shared_source.as_deref(), &format!("ev-{row_id}"), scale, p)),
+        )
         // `flex_1` + `min_w_0` let the content shrink below its width so it wraps
         // to multiple lines instead of overflowing the row on one line.
         .child(
@@ -3301,6 +3440,12 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         );
     }
 
+    let shared_source = ev
+        .details
+        .source
+        .as_ref()
+        .and_then(|s| bks_twitch::shared_source(&s.id));
+
     h_flex()
         .w_full()
         .min_w_0()
@@ -3323,6 +3468,11 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
             )
         })
         .child(platform_badge(ev.platform, scale).flex_none())
+        .children(
+            ev.details.source.as_ref().map(|_| {
+                source_badge(shared_source.as_deref(), &format!("evc-{row_id}"), scale, p)
+            }),
+        )
         .child(body)
 }
 
@@ -3356,14 +3506,44 @@ fn event_message_line(
         None => base_color,
     };
 
+    let shared_source = msg
+        .source
+        .as_ref()
+        .and_then(|source| bks_twitch::shared_source(&source.id));
+    let relayed_badges = msg.source.as_ref().map(|_| {
+        shared_source
+            .as_ref()
+            .map(|source| source.resolve_badges(&msg.author.badges))
+            .unwrap_or_default()
+    });
+    let badge_slice: &[std::sync::Arc<Badge>] =
+        relayed_badges.as_deref().unwrap_or(&msg.author.badges);
     let badges: Vec<gpui::AnyElement> = if compact {
         Vec::new()
     } else {
-        resolved_badges_slice(&msg.author.badges, cosmetics)
+        resolved_badges_slice(badge_slice, cosmetics)
             .enumerate()
             .map(|(i, badge)| {
+                let tip = badge.title.clone().map(|title| {
+                    (
+                        SharedString::from(badge.url.clone()),
+                        SharedString::from(title),
+                    )
+                });
                 image_line_box(scale, scale.badge)
+                    .id(("event-badge-wrap", row_id.wrapping_add(i as u64)))
                     .mr_1()
+                    .when_some(tip, |b, (url, title)| {
+                        b.tooltip(move |window, cx| {
+                            image_tooltip(
+                                url.clone(),
+                                title.clone(),
+                                TOOLTIP_BADGE_PREVIEW_HEIGHT,
+                                window,
+                                cx,
+                            )
+                        })
+                    })
                     .child(animated_img(
                         ("event-badge", row_id.wrapping_add(i as u64)),
                         badge.url.clone(),
@@ -3721,6 +3901,7 @@ mod tests {
                 id: "moderator".into(),
                 url: "platform-badge".into(),
                 title: None,
+                info: None,
             })],
             ..Default::default()
         };
@@ -3733,6 +3914,7 @@ mod tests {
                 id: "7tv".into(),
                 url: "cosmetic-badge".into(),
                 title: None,
+                info: None,
             })),
         };
 
@@ -3763,11 +3945,13 @@ mod tests {
                     id: "moderator".into(),
                     url: "platform-badge".into(),
                     title: None,
+                    info: None,
                 }),
                 std::sync::Arc::new(Badge {
                     id: "7tv".into(),
                     url: "stored-badge".into(),
                     title: None,
+                    info: None,
                 }),
             ],
             ..Default::default()
@@ -3777,6 +3961,7 @@ mod tests {
                 id: "7tv".into(),
                 url: "new-badge".into(),
                 title: None,
+                info: None,
             })),
             ..Default::default()
         };

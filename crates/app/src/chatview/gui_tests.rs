@@ -273,7 +273,7 @@ fn gui_send_error_preserves_draft_and_failed_message_for_retry(cx: &mut TestAppC
                 .read(cx)
                 .rows
                 .iter()
-                .any(|row| matches!(row, Row::Error(text) if text == reason))
+                .any(|row| matches!(row, Row::Error { text, action: None } if text == reason))
         );
     });
     assert_eq!(app.text(), "new draft");
@@ -282,6 +282,40 @@ fn gui_send_error_preserves_draft_and_failed_message_for_retry(cx: &mut TestAppC
     app.keys("down");
     assert_eq!(app.text(), "new draft");
     app.assert_composer_focused();
+}
+
+#[gpui::test]
+fn gui_action_error_stores_label_and_url_on_row(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::ActionError(Box::new(
+                    bks_platform::ActionError {
+                        text: "Twitch: Verify your phone number.".into(),
+                        action_label: "Open on Twitch ↗".into(),
+                        action_url: "https://www.twitch.tv/chan".into(),
+                    },
+                ))),
+                cx,
+            );
+        });
+    });
+    app.draw();
+    app.cx.update(|_, cx| {
+        assert!(app.view.read(cx).channel.read(cx).rows.iter().any(|row| {
+            matches!(
+                row,
+                Row::Error {
+                    text,
+                    action: Some((label, url)),
+                } if text == "Twitch: Verify your phone number."
+                    && label == "Open on Twitch ↗"
+                    && url == "https://www.twitch.tv/chan"
+            )
+        }));
+    });
 }
 
 #[gpui::test]
@@ -373,9 +407,12 @@ fn chat_message(ix: usize) -> Arc<Message> {
         }],
         reply: None,
         first_message: false,
+        returning_chatter: false,
+        is_action: false,
         highlighted: false,
         historical: false,
         reward_id: None,
+        effect: None,
         source: None,
     })
 }
@@ -829,5 +866,294 @@ fn gui_live_emote_updates_refresh_picker_and_colon_autocomplete(cx: &mut TestApp
         assert!(labels.iter().any(|s| s == "catAdded"));
         assert!(!labels.iter().any(|s| s == "catBefore"));
         assert!(!labels.iter().any(|s| s == "catGone"));
+    });
+}
+
+#[gpui::test]
+fn activity_strip_renders_expands_and_dismisses_shared_chat_and_hype_train(
+    cx: &mut TestAppContext,
+) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::SharedChat,
+                        activity: Some(bks_platform::StreamActivity::SharedChat(
+                            bks_platform::SharedChatActivity {
+                                session_id: "sc-1".into(),
+                                host_broadcaster_id: "1".into(),
+                                participants: vec![
+                                    bks_platform::SharedChatParticipant {
+                                        broadcaster_id: "1".into(),
+                                        login: "host".into(),
+                                        display_name: "Host".into(),
+                                        avatar_url: None,
+                                        is_host: true,
+                                    },
+                                    bks_platform::SharedChatParticipant {
+                                        broadcaster_id: "2".into(),
+                                        login: "guest".into(),
+                                        display_name: "Guest".into(),
+                                        avatar_url: None,
+                                        is_host: false,
+                                    },
+                                ],
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::HypeTrain,
+                        activity: Some(bks_platform::StreamActivity::HypeTrain(
+                            bks_platform::HypeTrainActivity {
+                                id: "ht-1".into(),
+                                level: 2,
+                                total: 1500,
+                                progress: 400,
+                                goal: 1000,
+                                expires_at: None,
+                                cooldown_ends_at: None,
+                                top_contributions: Vec::new(),
+                                is_golden_kappa: false,
+                                is_treasure: false,
+                                ended: false,
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+        });
+    });
+    app.draw();
+
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        let ch = view.channel.read(cx);
+        assert_eq!(ch.activities.len(), 2);
+        assert!(view.expanded_activity.is_none());
+    });
+
+    app.view.update(&mut app.cx, |view, cx| {
+        view.expanded_activity = Some((Platform::Twitch, bks_platform::ActivitySlot::HypeTrain));
+        cx.notify();
+    });
+    app.draw();
+}
+
+#[gpui::test]
+fn activity_strip_renders_interactive_poll_and_prediction_cards(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::ModStatus {
+                    platform: Platform::Twitch,
+                    is_mod: true,
+                    is_broadcaster: true,
+                }),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::Poll,
+                        activity: Some(bks_platform::StreamActivity::Poll(
+                            bks_platform::PollActivity {
+                                id: "poll-test".into(),
+                                broadcaster_id: "1".into(),
+                                title: "Map vote".into(),
+                                choices: vec![
+                                    bks_platform::PollChoice {
+                                        id: "c1".into(),
+                                        title: "Mirage".into(),
+                                        votes: 14,
+                                        channel_points_votes: 0,
+                                        bits_votes: 0,
+                                    },
+                                    bks_platform::PollChoice {
+                                        id: "c2".into(),
+                                        title: "Dust2".into(),
+                                        votes: 6,
+                                        channel_points_votes: 0,
+                                        bits_votes: 0,
+                                    },
+                                ],
+                                status: bks_platform::PollStatus::Active,
+                                channel_points_voting_enabled: false,
+                                channel_points_per_vote: 0,
+                                started_at: None,
+                                ends_at: None,
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::Prediction,
+                        activity: Some(bks_platform::StreamActivity::Prediction(
+                            bks_platform::PredictionActivity {
+                                id: "pred-test".into(),
+                                broadcaster_id: "1".into(),
+                                title: "Clutch round?".into(),
+                                outcomes: vec![
+                                    bks_platform::PredictionOutcome {
+                                        id: "o1".into(),
+                                        title: "YES".into(),
+                                        color: "BLUE".into(),
+                                        users: 5,
+                                        channel_points: 1000,
+                                    },
+                                    bks_platform::PredictionOutcome {
+                                        id: "o2".into(),
+                                        title: "NO".into(),
+                                        color: "PINK".into(),
+                                        users: 3,
+                                        channel_points: 500,
+                                    },
+                                ],
+                                winning_outcome_id: None,
+                                status: bks_platform::PredictionStatus::Locked,
+                                locks_at: None,
+                                ended_at: None,
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+        });
+    });
+
+    app.view.update(&mut app.cx, |view, cx| {
+        view.expanded_activity = Some((Platform::Twitch, bks_platform::ActivitySlot::Poll));
+        cx.notify();
+    });
+    app.draw();
+
+    app.view.update(&mut app.cx, |view, cx| {
+        view.expanded_activity = Some((Platform::Twitch, bks_platform::ActivitySlot::Prediction));
+        cx.notify();
+    });
+    app.draw();
+
+    app.cx.update(|_, cx| {
+        let ch = app.view.read(cx).channel.read(cx);
+        assert!(ch.is_broadcaster(Platform::Twitch));
+        assert!(
+            ch.activities
+                .contains_key(&(Platform::Twitch, bks_platform::ActivitySlot::Poll))
+        );
+        assert!(
+            ch.activities
+                .contains_key(&(Platform::Twitch, bks_platform::ActivitySlot::Prediction))
+        );
+    });
+}
+
+#[gpui::test]
+fn activity_strip_renders_goal_charity_and_stream_tools_tabs(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::ModStatus {
+                    platform: Platform::Twitch,
+                    is_mod: true,
+                    is_broadcaster: true,
+                }),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::Goal,
+                        activity: Some(bks_platform::StreamActivity::Goal(
+                            bks_platform::GoalActivity {
+                                id: "goal-1".into(),
+                                kind: "follower".into(),
+                                description: "Road to Partner".into(),
+                                current_amount: 75,
+                                target_amount: 100,
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: Platform::Twitch,
+                        slot: bks_platform::ActivitySlot::Charity,
+                        activity: Some(bks_platform::StreamActivity::Charity(
+                            bks_platform::CharityActivity {
+                                id: "charity-1".into(),
+                                charity_name: "Save the Trees".into(),
+                                description: "Planting trees".into(),
+                                current_value: 12500,
+                                decimal_places: 2,
+                                currency: "USD".into(),
+                                target_value: Some(50000),
+                            },
+                        )),
+                    },
+                ))),
+                cx,
+            );
+        });
+    });
+
+    app.view.update(&mut app.cx, |view, cx| {
+        view.expanded_activity = Some((Platform::Twitch, bks_platform::ActivitySlot::Goal));
+        cx.notify();
+    });
+    app.draw();
+
+    app.view.update(&mut app.cx, |view, cx| {
+        view.expanded_activity = Some((Platform::Twitch, bks_platform::ActivitySlot::Charity));
+        cx.notify();
+    });
+    app.draw();
+
+    // Construct a StreamToolsView window and render all three tabs cleanly.
+    let mut st_handle = None;
+    let tools_cx = app.cx.add_window(|window, cx| {
+        let host = app.view.clone();
+        let st =
+            cx.new(|cx| crate::chatview::stream_tools::StreamToolsView::new(&host, window, cx));
+        st_handle = Some(st.clone());
+        Root::new(st, window, cx)
+    });
+    let st = st_handle.unwrap();
+    let _ = tools_cx.update(&mut app.cx, |_, window, cx| {
+        st.update(cx, |this, cx| {
+            this.set_tab_for_test(
+                crate::chatview::stream_tools::StreamToolsTab::Predictions,
+                cx,
+            );
+            this.set_tab_for_test(
+                crate::chatview::stream_tools::StreamToolsTab::Redemptions,
+                cx,
+            );
+        });
+        window.refresh();
     });
 }

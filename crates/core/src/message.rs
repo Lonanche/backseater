@@ -141,7 +141,7 @@ impl Color {
 }
 
 /// A small image shown next to a username (moderator, subscriber, 7TV, ...).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Badge {
     pub id: String,
     pub url: String,
@@ -149,6 +149,11 @@ pub struct Badge {
     /// Filled by the platform that knows it (Twitch); `None` omits the tooltip.
     #[serde(default)]
     pub title: Option<String>,
+    /// Optional raw metadata from IRC `badge-info` / `source-badge-info` (e.g.
+    /// exact subscriber months or prediction outcome label) used during badge
+    /// resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info: Option<String>,
 }
 
 /// One step of a paint gradient: a position in `0.0..=1.0` along the gradient
@@ -346,6 +351,22 @@ pub struct ReplyParent {
     pub thread_root_id: Option<String>,
 }
 
+/// A Twitch animated message effect (`animation-id` tag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageAnimation {
+    Simmer,
+    RainbowEclipse,
+    CosmicAbyss,
+    Other,
+}
+
+/// Visual Power-Up effect attached to a chat message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MessageEffect {
+    GigantifiedEmote,
+    Animated(MessageAnimation),
+}
+
 /// A single chat message in platform-agnostic form.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
@@ -377,6 +398,15 @@ pub struct Message {
     /// live one. The UI renders these faded to set them apart.
     #[serde(default)]
     pub historical: bool,
+    /// Whether the message is a `/me` action message.
+    #[serde(default)]
+    pub is_action: bool,
+    /// Whether the author is flagged as a returning chatter (Twitch `returning-chatter=1`).
+    #[serde(default)]
+    pub returning_chatter: bool,
+    /// Optional Power-Up visual effect (gigantified emote or animated message effect).
+    #[serde(default)]
+    pub effect: Option<MessageEffect>,
     /// The Twitch custom-reward id when this message was sent by redeeming a
     /// channel-point reward that requires text (IRC `custom-reward-id` tag).
     /// The UI pairs such a message with its "X redeemed …" event and renders it

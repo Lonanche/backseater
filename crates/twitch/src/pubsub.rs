@@ -26,7 +26,11 @@ use std::time::{Duration, Instant};
 use crate::builder::emote_url;
 use anyhow::Context;
 use bks_core::{Author, Color, Message, MessageElement, Platform, plural};
-use bks_platform::{ChatEvent, ChatSink, EventKind};
+use bks_platform::{
+    ActivitySlot, ActivityUpdate, ChatEvent, ChatSink, EventKind, HypeContributor,
+    HypeTrainActivity, PollActivity, PollChoice, PollStatus, PredictionActivity, PredictionOutcome,
+    PredictionStatus, StreamActivity,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,14 +40,17 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 /// Hermes endpoint + the public web client id (not a secret; the same id our
 /// badge lookup uses). Works anonymously.
 const HERMES_URL: &str = "wss://hermes.twitch.tv/v1?clientId=kimne78kx3ncx6brgo4mv6wki5h1ko";
-/// Three topics per channel (`points`, `pins`, `vc`), capped at 30 channels (90
-/// topics, comfortably below Hermes' ~100-topic per-socket limit).
-const MAX_CHANNELS_PER_SOCKET: usize = 30;
+/// Six topics per channel (`points`, `pins`, `vc`, `hype`, `polls`, `preds`),
+/// capped at 15 channels (90 topics, comfortably below Hermes' ~100-topic per-socket limit).
+const MAX_CHANNELS_PER_SOCKET: usize = 15;
 
-const TOPICS: [(&str, &str); 3] = [
+const TOPICS: [(&str, &str); 6] = [
     ("points", "community-points-channel-v1"),
     ("pins", "pinned-chat-updates-v1"),
     ("vc", "video-playback-by-id"),
+    ("hype", "hype-train-events-v1"),
+    ("polls", "polls"),
+    ("preds", "predictions-channel-v1"),
 ];
 
 /// The Hermes envelope.
@@ -670,8 +677,271 @@ fn parse_pubsub_event(channel_id: &str, raw_pubsub: &str) -> Option<ChatEvent> {
                 count: Some(count),
             })
         }
+        "stream-up" => Some(ChatEvent::LiveRefresh {
+            platform: Platform::Twitch,
+        }),
+        "hype-train-start"
+        | "hype-train-begin"
+        | "hype-train-progression"
+        | "hype-train-progress"
+        | "hype-train-level-up" => parse_hermes_hype_train(channel_id, &payload.data, false),
+        "hype-train-end" => parse_hermes_hype_train(channel_id, &payload.data, true),
+        "POLL_CREATE" | "POLL_UPDATE" | "POLL_COMPLETE" | "POLL_TERMINATE" | "POLL_ARCHIVE" => {
+            parse_hermes_poll(channel_id, &payload.data)
+        }
+        "event-created" | "event-updated" => parse_hermes_prediction(channel_id, &payload.data),
         _ => None,
     }
+}
+
+fn parse_hermes_hype_train(channel_id: &str, data: &Value, ended: bool) -> Option<ChatEvent> {
+    let id = data["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("ht-{channel_id}"));
+    let prog = &data["progress"];
+    let level_val = if prog.is_object() {
+        &prog["level"]
+    } else {
+        &data["level"]
+    };
+    let level = level_val["value"]
+        .as_u64()
+        .or_else(|| level_val.as_u64())
+        .or_else(|| data["level"].as_u64())
+        .unwrap_or(1) as u32;
+    let total = prog["total"]
+        .as_u64()
+        .or_else(|| data["total"].as_u64())
+        .unwrap_or(0);
+    let progress = prog["value"]
+        .as_u64()
+        .or_else(|| data["progress"].as_u64())
+        .unwrap_or(0);
+    let goal = prog["goal"]
+        .as_u64()
+        .or_else(|| level_val["goal"].as_u64())
+        .or_else(|| data["goal"].as_u64())
+        .unwrap_or(100);
+    let expires_at = data["expires_at"]
+        .as_str()
+        .and_then(bks_core::parse_rfc3339)
+        .or_else(|| {
+            data["remaining_seconds"]
+                .as_i64()
+                .map(|s| chrono::Utc::now() + chrono::Duration::seconds(s.max(0)))
+        });
+    let cooldown_ends_at = if ended {
+        data["cooldown_ends_at"]
+            .as_str()
+            .and_then(bks_core::parse_rfc3339)
+            .or_else(|| {
+                data["cooldown_duration_seconds"]
+                    .as_i64()
+                    .map(|s| chrono::Utc::now() + chrono::Duration::seconds(s.max(0)))
+            })
+    } else {
+        None
+    };
+    let mut top_contributions = Vec::new();
+    for key in ["top_contributions", "all_time_high"] {
+        if let Some(arr) = data[key].as_array() {
+            for item in arr {
+                let total_pts = item["total"].as_u64().unwrap_or(0);
+                let user_name = item["user_display_name"]
+                    .as_str()
+                    .or_else(|| item["user_login"].as_str())
+                    .or_else(|| item["user_name"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let kind = item["type"].as_str().unwrap_or_default().to_string();
+                if !user_name.is_empty() && total_pts > 0 {
+                    top_contributions.push(HypeContributor {
+                        user_name,
+                        total: total_pts,
+                        kind,
+                    });
+                }
+            }
+            if !top_contributions.is_empty() {
+                break;
+            }
+        }
+    }
+    let kind_str = data["hype_train_type"].as_str().unwrap_or_default();
+    let is_golden_kappa = data["is_golden_kappa_train"]
+        .as_bool()
+        .unwrap_or_else(|| kind_str == "golden_kappa");
+    let is_treasure = kind_str == "treasure";
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::HypeTrain,
+        activity: Some(StreamActivity::HypeTrain(HypeTrainActivity {
+            id,
+            level: level.max(1),
+            total,
+            progress,
+            goal: goal.max(1),
+            expires_at,
+            cooldown_ends_at,
+            top_contributions,
+            is_golden_kappa,
+            is_treasure,
+            ended,
+        })),
+    })))
+}
+
+fn parse_hermes_poll(channel_id: &str, data: &Value) -> Option<ChatEvent> {
+    let poll = if data["poll"].is_object() {
+        &data["poll"]
+    } else {
+        data
+    };
+    let id = poll["poll_id"]
+        .as_str()
+        .or_else(|| poll["id"].as_str())?
+        .to_string();
+    let broadcaster_id = poll["owned_by"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(channel_id)
+        .to_string();
+    let title = poll["title"].as_str().unwrap_or_default().to_string();
+    let status = match poll["status"]
+        .as_str()
+        .unwrap_or("ACTIVE")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "COMPLETED" => PollStatus::Completed,
+        "TERMINATED" => PollStatus::Terminated,
+        "ARCHIVED" => PollStatus::Archived,
+        "MODERATED" => PollStatus::Moderated,
+        "INVALID" => PollStatus::Invalid,
+        _ => PollStatus::Active,
+    };
+    let choices = poll["choices"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    let v = &c["votes"];
+                    let cp = v["channel_points"].as_u64().unwrap_or(0);
+                    let bits = v["bits"].as_u64().unwrap_or(0);
+                    let total = v["total"].as_u64().unwrap_or(cp + bits);
+                    PollChoice {
+                        id: c["choice_id"]
+                            .as_str()
+                            .or_else(|| c["id"].as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        title: c["title"].as_str().unwrap_or_default().to_string(),
+                        votes: total,
+                        channel_points_votes: cp,
+                        bits_votes: bits,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let cp_settings = &poll["settings"]["channel_points_votes"];
+    let channel_points_voting_enabled = cp_settings["is_enabled"].as_bool().unwrap_or(false);
+    let channel_points_per_vote = cp_settings["cost"].as_u64().unwrap_or(0);
+    let started_at = poll["started_at"]
+        .as_str()
+        .and_then(bks_core::parse_rfc3339);
+    let ends_at = if let Some(ms) = poll["remaining_duration_milliseconds"].as_i64() {
+        Some(chrono::Utc::now() + chrono::Duration::milliseconds(ms.max(0)))
+    } else if let (Some(start), Some(dur)) = (started_at, poll["duration_seconds"].as_i64()) {
+        Some(start + chrono::Duration::seconds(dur.max(0)))
+    } else {
+        None
+    };
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Poll,
+        activity: Some(StreamActivity::Poll(PollActivity {
+            id,
+            broadcaster_id,
+            title,
+            choices,
+            status,
+            channel_points_voting_enabled,
+            channel_points_per_vote,
+            started_at,
+            ends_at,
+        })),
+    })))
+}
+
+fn parse_hermes_prediction(channel_id: &str, data: &Value) -> Option<ChatEvent> {
+    let ev = if data["event"].is_object() {
+        &data["event"]
+    } else {
+        data
+    };
+    let id = ev["id"].as_str()?.to_string();
+    let broadcaster_id = ev["channel_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(channel_id)
+        .to_string();
+    let title = ev["title"].as_str().unwrap_or_default().to_string();
+    let status = match ev["status"]
+        .as_str()
+        .unwrap_or("ACTIVE")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "LOCKED" => PredictionStatus::Locked,
+        "RESOLVED" | "RESOLVE_PENDING" => PredictionStatus::Resolved,
+        "CANCELED" | "CANCEL_PENDING" => PredictionStatus::Canceled,
+        _ => PredictionStatus::Active,
+    };
+    let winning_outcome_id = ev["winning_outcome_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let outcomes = ev["outcomes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(ix, o)| PredictionOutcome {
+                    id: o["id"].as_str().unwrap_or_default().to_string(),
+                    title: o["title"].as_str().unwrap_or_default().to_string(),
+                    color: o["color"]
+                        .as_str()
+                        .unwrap_or(if ix % 2 == 0 { "BLUE" } else { "PINK" })
+                        .to_string(),
+                    users: o["total_users"].as_u64().unwrap_or(0),
+                    channel_points: o["total_points"].as_u64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let created_at = ev["created_at"].as_str().and_then(bks_core::parse_rfc3339);
+    let locks_at = match (created_at, ev["prediction_window_seconds"].as_i64()) {
+        (Some(start), Some(secs)) => Some(start + chrono::Duration::seconds(secs.max(0))),
+        _ => None,
+    };
+    let ended_at = ev["ended_at"].as_str().and_then(bks_core::parse_rfc3339);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Prediction,
+        activity: Some(StreamActivity::Prediction(PredictionActivity {
+            id,
+            broadcaster_id,
+            title,
+            outcomes,
+            winning_outcome_id,
+            status,
+            locks_at,
+            ended_at,
+        })),
+    })))
 }
 
 /// A pin payload's unix timestamp as UTC; `None` for 0/absent. Values that look
@@ -751,6 +1021,9 @@ fn pin_event(data: PinData) -> Option<ChatEvent> {
         first_message: false,
         highlighted: false,
         historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     };
@@ -843,6 +1116,18 @@ mod tests {
         let payload: PubSubPayload = serde_json::from_str(inner).unwrap();
         assert_eq!(payload.kind, "viewcount");
         assert_eq!(payload.viewers, Some(4090));
+    }
+
+    #[test]
+    fn stream_up_payload_emits_live_refresh() {
+        let inner = r#"{"type":"stream-up","server_time":1700000000,"play_delay":0}"#;
+        assert!(matches!(
+            parse_pubsub_event("42", inner),
+            Some(ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            })
+        ));
+        assert!(parse_pubsub_event("42", r#"{"type":"stream-down"}"#).is_none());
     }
 
     #[test]
@@ -1033,5 +1318,98 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn hype_train_hermes_progression_and_end_parse() {
+        let start_msg = serde_json::json!({
+            "type": "hype-train-progression",
+            "data": {
+                "id": "ht-99",
+                "hype_train_type": "golden_kappa",
+                "remaining_seconds": 240,
+                "progress": {
+                    "level": { "value": 3, "goal": 1800 },
+                    "value": 900,
+                    "goal": 1800,
+                    "total": 4500
+                }
+            }
+        })
+        .to_string();
+        let Some(ChatEvent::Activity(upd)) = parse_pubsub_event("123", &start_msg) else {
+            panic!("expected Activity");
+        };
+        assert_eq!(upd.slot, ActivitySlot::HypeTrain);
+        let Some(StreamActivity::HypeTrain(ht)) = upd.activity else {
+            panic!("expected HypeTrain");
+        };
+        assert_eq!(ht.id, "ht-99");
+        assert_eq!(ht.level, 3);
+        assert_eq!(ht.progress, 900);
+        assert_eq!(ht.goal, 1800);
+        assert_eq!(ht.total, 4500);
+        assert!(ht.is_golden_kappa);
+        assert!(!ht.ended);
+    }
+
+    #[test]
+    fn poll_and_prediction_hermes_parse() {
+        let poll_msg = serde_json::json!({
+            "type": "POLL_UPDATE",
+            "data": {
+                "poll": {
+                    "poll_id": "poll-1",
+                    "owned_by": "123",
+                    "title": "Next game?",
+                    "status": "ACTIVE",
+                    "remaining_duration_milliseconds": 45000,
+                    "settings": { "channel_points_votes": { "is_enabled": true, "cost": 250 } },
+                    "choices": [
+                        { "choice_id": "c1", "title": "Yes", "votes": { "total": 12, "channel_points": 4, "bits": 0 } },
+                        { "choice_id": "c2", "title": "No", "votes": { "total": 3, "channel_points": 0, "bits": 0 } }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let Some(ChatEvent::Activity(upd)) = parse_pubsub_event("123", &poll_msg) else {
+            panic!("expected Poll Activity");
+        };
+        assert_eq!(upd.slot, ActivitySlot::Poll);
+        let Some(StreamActivity::Poll(p)) = upd.activity else {
+            panic!("expected Poll");
+        };
+        assert_eq!(p.choices.len(), 2);
+        assert_eq!(p.choices[0].votes, 12);
+        assert!(p.channel_points_voting_enabled);
+        assert_eq!(p.channel_points_per_vote, 250);
+
+        let pred_msg = serde_json::json!({
+            "type": "event-updated",
+            "data": {
+                "event": {
+                    "id": "pred-1",
+                    "channel_id": "123",
+                    "title": "First try?",
+                    "status": "LOCKED",
+                    "outcomes": [
+                        { "id": "o1", "title": "Believe", "color": "BLUE", "total_users": 10, "total_points": 5000 },
+                        { "id": "o2", "title": "Doubt", "color": "PINK", "total_users": 5, "total_points": 2500 }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let Some(ChatEvent::Activity(upd)) = parse_pubsub_event("123", &pred_msg) else {
+            panic!("expected Prediction Activity");
+        };
+        assert_eq!(upd.slot, ActivitySlot::Prediction);
+        let Some(StreamActivity::Prediction(pr)) = upd.activity else {
+            panic!("expected Prediction");
+        };
+        assert_eq!(pr.status, PredictionStatus::Locked);
+        assert_eq!(pr.outcomes[0].channel_points, 5000);
+        assert_eq!(pr.outcomes[1].color, "PINK");
     }
 }

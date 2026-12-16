@@ -35,9 +35,11 @@ mod stale_hover;
 mod streamer_mode;
 mod tabs;
 mod thread;
+mod toast;
 mod updater;
 mod usercard;
 mod viewerlist;
+mod whispers;
 mod window_state;
 
 use std::sync::Arc;
@@ -277,6 +279,7 @@ pub(crate) struct BackseaterApp {
     /// Watches the session so the account UI re-renders when login changes
     /// (e.g. after the browser OAuth round-trip completes).
     _login_watch: Task<()>,
+    _block_watch: Task<()>,
     /// Whether a broadcast app (OBS etc.) was running at the last poll. Drives
     /// streamer mode when the setting is Auto.
     obs_running: bool,
@@ -313,6 +316,13 @@ pub(crate) struct BackseaterApp {
     /// the bold-name unread cue on its chip (like a normal tab's `unread`);
     /// cleared when the Mentions tab is selected.
     mentions_unread: bool,
+    /// Session-only in-memory store & view for Twitch whispers.
+    whisper_store: Entity<whispers::WhisperStore>,
+    whisper_view: Entity<whispers::WhisperTabView>,
+    whispers_tab_selected: bool,
+    whispers_unread: bool,
+    _whisper_task: Task<()>,
+    _whisper_sub: Subscription,
     /// Debounced persistence task for live panel-layout drags so `sync_layouts`
     /// never writes `tabs.json` synchronously inside `Render::render`.
     layout_save_task: Option<Task<()>>,
@@ -467,8 +477,32 @@ impl BackseaterApp {
                 // per-account — drop it so the next picker/`:` refetches.
                 let ok = weak.update(cx, |this, cx| {
                     this.refresh_mentions(cx);
+                    if !this.show_whispers_tab(cx) {
+                        this.whispers_tab_selected = false;
+                    }
                     cx.emit(settings_ui::SettingsChanged);
                     this.for_each_view(cx, |view, cx| view.refresh_personal_emotes(cx));
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut block_rx = session::subscribe_twitch_blocks();
+        let _block_watch = cx.spawn(async move |weak, cx| {
+            while block_rx.changed().await.is_ok() {
+                let ok = weak.update(cx, |this, cx| {
+                    this.remeasure_tabs(cx);
+                    this.mentions_feed.remeasure();
+                    if let Some(view) = this
+                        .mentions_window_view
+                        .as_ref()
+                        .and_then(WeakEntity::upgrade)
+                    {
+                        view.update(cx, |w, cx| w.remeasure(cx));
+                    }
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -508,6 +542,23 @@ impl BackseaterApp {
             tab.view.update(cx, |v, cx| v.focus_composer(window, cx));
         }
 
+        let whisper_store = cx.new(|_| whispers::WhisperStore::default());
+        let whisper_view = cx.new(|cx| {
+            whispers::WhisperTabView::new(session.clone(), whisper_store.clone(), window, cx)
+        });
+        let _whisper_sub = cx.observe(&whisper_store, |_, _, cx| cx.notify());
+        let whisper_rx = whispers::start_bridge(session.clone());
+        let _whisper_task = cx.spawn(async move |weak, cx| {
+            while let Ok(ev) = whisper_rx.recv().await {
+                let ok = weak.update(cx, |this, cx| {
+                    this.handle_whisper_feed_event(ev, cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
         Self {
             session,
             tabs,
@@ -533,6 +584,7 @@ impl BackseaterApp {
             mentions_window_view: None,
             mentions_opening: false,
             _login_watch,
+            _block_watch,
             obs_running,
             _obs_watch,
             streamer_banner_dismissed: false,
@@ -545,6 +597,12 @@ impl BackseaterApp {
             mentions_tab_selected: false,
             mentions_feed: mentions::FeedList::default(),
             mentions_unread: false,
+            whisper_store,
+            whisper_view,
+            whispers_tab_selected: false,
+            whispers_unread: false,
+            _whisper_task,
+            _whisper_sub,
             layout_save_task: None,
             tab_flash_armed: false,
             _mention_subs,
@@ -613,7 +671,10 @@ impl BackseaterApp {
             };
             // The active tab (and only when a real tab, not the mentions feed,
             // is showing) is considered read as messages arrive.
-            if ix == this.active && !this.mentions_tab_selected {
+            let active_is_real_tab = ix == this.active
+                && !(this.settings.mentions_tab && this.mentions_tab_selected)
+                && !(this.show_whispers_tab(cx) && this.whispers_tab_selected);
+            if active_is_real_tab {
                 return;
             }
             if !this.tabs[ix].unread {
@@ -670,13 +731,19 @@ impl BackseaterApp {
         id: u64,
         cx: &mut Context<Self>,
     ) -> gpui::Subscription {
-        cx.subscribe(view, move |this, _view, ev: &chatview::TabWentLive, cx| {
-            if !this.settings.flash_tab_on_live {
-                return;
-            }
+        cx.subscribe(view, move |this, view, ev: &chatview::TabWentLive, cx| {
             let Some(ix) = this.tabs.iter().position(|t| t.id == id) else {
                 return;
             };
+            let title = view
+                .read(cx)
+                .live_title(ev.platform, cx)
+                .unwrap_or_default();
+            let heading = format!("{} went live", this.tabs[ix].config.display_name());
+            toast::notify(settings::ToastKind::GoLive, &heading, &title);
+            if !this.settings.flash_tab_on_live {
+                return;
+            }
             this.tabs[ix].flash_start = Some((std::time::Instant::now(), ev.platform));
             this.schedule_tab_flash_tick(cx);
             cx.notify();
@@ -915,6 +982,7 @@ impl BackseaterApp {
         self.tabs.push(entry);
         self.active = self.tabs.len() - 1;
         self.mentions_tab_selected = false;
+        self.whispers_tab_selected = false;
         self.persist(cx);
         // A new tab has no channels yet, so go straight to choosing them.
         self.open_settings(self.active, cx);
@@ -938,10 +1006,11 @@ impl BackseaterApp {
         let count = self.tabs.len();
         // The Mentions pseudo-tab isn't a numbered tab: cycling from it lands
         // back on the tab strip's active tab.
-        let on_mentions = self.settings.mentions_tab && self.mentions_tab_selected;
+        let on_pseudo = (self.settings.mentions_tab && self.mentions_tab_selected)
+            || (self.show_whispers_tab(cx) && self.whispers_tab_selected);
         match ks.key.as_str() {
             "tab" if count > 0 => {
-                let next = if on_mentions {
+                let next = if on_pseudo {
                     self.active
                 } else if m.shift {
                     (self.active + count - 1) % count
@@ -1019,6 +1088,7 @@ impl BackseaterApp {
         if ix < self.tabs.len() {
             self.active = ix;
             self.mentions_tab_selected = false;
+            self.whispers_tab_selected = false;
             self.tabs[ix].unread = false;
             if self.persistence_enabled() {
                 tabs::save_active(self.active);
@@ -1722,6 +1792,120 @@ impl BackseaterApp {
         cx.notify();
     }
 
+    fn set_whispers_tab(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.whispers_tab = on;
+        if !on {
+            self.whispers_tab_selected = false;
+        }
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    fn set_whisper_sound(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.whisper_sound = on;
+        self.save_settings(cx);
+        self.settings.apply_sound_flags();
+        cx.notify();
+    }
+
+    fn set_automod_sound(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.automod_sound = on;
+        self.save_settings(cx);
+        self.settings.apply_sound_flags();
+        cx.notify();
+    }
+
+    fn set_toast_settings(&mut self, toasts: settings::ToastSettings, cx: &mut Context<Self>) {
+        self.settings.desktop_toasts = toasts;
+        self.save_settings(cx);
+        self.settings.apply_sound_flags();
+        cx.notify();
+    }
+
+    fn set_custom_sound(
+        &mut self,
+        kind: settings::SoundKind,
+        path: Option<String>,
+        volume: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.settings.custom_sounds.get_mut(kind);
+        entry.path = path;
+        entry.volume = volume.clamp(0.0, 1.0);
+        self.save_settings(cx);
+        self.settings.apply_sound_flags();
+        cx.notify();
+    }
+
+    fn handle_whisper_feed_event(
+        &mut self,
+        event: whispers::WhisperFeedEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            whispers::WhisperFeedEvent::Incoming(ev) => {
+                let sender = if ev.from_user_name.is_empty() {
+                    ev.from_user_login.clone()
+                } else {
+                    ev.from_user_name.clone()
+                };
+                let inserted = self.whisper_store.update(cx, |store, cx| {
+                    store.push_incoming_dedup(
+                        &ev.whisper_id,
+                        ev.from_user_login.clone(),
+                        ev.from_user_name.clone(),
+                        ev.text.clone(),
+                        ev.timestamp,
+                        cx,
+                    )
+                });
+                if !inserted {
+                    return;
+                }
+                if !(self.show_whispers_tab(cx) && self.whispers_tab_selected) {
+                    self.whispers_unread = true;
+                }
+                if settings::whisper_sound_enabled() {
+                    sound::play(settings::SoundKind::Whisper);
+                }
+                let title = format!("Whisper from {sender}");
+                toast::notify(settings::ToastKind::Whisper, &title, &ev.text);
+                cx.notify();
+            }
+            whispers::WhisperFeedEvent::Outgoing(out) => {
+                self.whisper_store.update(cx, |store, cx| {
+                    store.push(
+                        out.peer_login,
+                        out.peer_name,
+                        true,
+                        out.text,
+                        out.timestamp,
+                        cx,
+                    );
+                });
+                cx.notify();
+            }
+            whispers::WhisperFeedEvent::Reset => {
+                self.whisper_store.update(cx, whispers::WhisperStore::clear);
+                self.whispers_unread = false;
+                self.whispers_tab_selected = false;
+                cx.notify();
+            }
+        }
+    }
+
+    fn show_whispers_tab(&self, cx: &App) -> bool {
+        if !self.settings.whispers_tab {
+            return false;
+        }
+        let has_scope = session::twitch_granted_scopes().is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|s| s == "user:read:whispers" || s == "user:manage:whispers")
+        });
+        has_scope || !self.whisper_store.read(cx).is_empty()
+    }
+
     /// Toggles whether active streamer mode silences mention pings.
     fn set_streamer_mute_sounds(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.streamer_mute_sounds = on;
@@ -1847,7 +2031,9 @@ impl BackseaterApp {
         }
         self.settings.font_size = size;
         self.save_settings(cx);
+        self.settings.apply_visibility_flags();
         self.for_each_view(cx, |view, cx| view.set_font_size(size, cx));
+        self.whisper_view.update(cx, |_, cx| cx.notify());
         if let Some(view) = self
             .mentions_window_view
             .as_ref()
@@ -1968,6 +2154,16 @@ impl BackseaterApp {
         self.save_settings(cx);
         self.settings.apply_visibility_flags();
         self.remeasure_tabs(cx);
+        cx.notify();
+    }
+
+    fn set_auto_expand_activity_cards(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.settings.auto_expand_activity_cards == on {
+            return;
+        }
+        self.settings.auto_expand_activity_cards = on;
+        self.save_settings(cx);
+        self.settings.apply_visibility_flags();
         cx.notify();
     }
 
@@ -2428,6 +2624,7 @@ impl BackseaterApp {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.mentions_tab_selected = true;
+                this.whispers_tab_selected = false;
                 this.mentions_unread = false;
                 cx.notify();
             }))
@@ -2479,6 +2676,44 @@ impl BackseaterApp {
             .bg(gpui::rgb(render::chat_bg()))
             .child(body)
             .into_any_element()
+    }
+
+    fn whispers_tab_chip(&self, selected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = SharedString::from("✉ Whispers");
+        let unread = self.whispers_unread && !selected;
+        Self::tab_chip_base("whispers-tab", selected, cx)
+            .flex_none()
+            .child(if unread {
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().foreground)
+                    .child(label)
+            } else {
+                div().child(label)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.whispers_tab_selected = true;
+                this.mentions_tab_selected = false;
+                this.whispers_unread = false;
+                let view = this.whisper_view.clone();
+                view.update(cx, |v, cx| v.focus_composer(window, cx));
+                cx.notify();
+            }))
+            .context_menu({
+                let app = cx.entity().downgrade();
+                move |menu, _window, _cx| {
+                    let for_close = app.clone();
+                    menu.min_w(px(180.)).item(
+                        PopupMenuItem::new("Close tab")
+                            .icon(IconName::Close)
+                            .on_click(move |_, _, cx| {
+                                for_close
+                                    .update(cx, |this, cx| this.set_whispers_tab(false, cx))
+                                    .ok();
+                            }),
+                    )
+                }
+            })
     }
 
     /// The custom title bar (kit `TitleBar`): a draggable caption whose right
@@ -2632,6 +2867,8 @@ impl BackseaterApp {
         let active = self.active;
         // While the global Mentions pseudo-tab is selected, no normal chip is.
         let mentions_selected = self.settings.mentions_tab && self.mentions_tab_selected;
+        let show_whispers = self.show_whispers_tab(cx);
+        let whispers_selected = show_whispers && self.whispers_tab_selected;
         // Collected eagerly so the `cx` borrow held by this map's listeners ends
         // here, freeing `cx` for the arrow buttons built further down.
         let tabs: Vec<_> = self
@@ -2639,7 +2876,7 @@ impl BackseaterApp {
             .iter()
             .enumerate()
             .map(|(ix, tab)| {
-                let selected = ix == active && !mentions_selected;
+                let selected = ix == active && !mentions_selected && !whispers_selected;
                 let label = SharedString::from(tab.config.display_name());
                 let being_dragged = self.dragging == Some(ix);
                 // Unread (new activity while this tab wasn't active) bolds +
@@ -2892,6 +3129,9 @@ impl BackseaterApp {
                     .when(self.settings.mentions_tab, |this| {
                         this.child(self.mentions_tab_chip(mentions_selected, cx))
                     })
+                    .when(show_whispers, |this| {
+                        this.child(self.whispers_tab_chip(whispers_selected, cx))
+                    })
                     .children(tabs.into_iter().map(|t| t.flex_none()))
                     // The `+` matches a tab chip's box (h_6 + my_0p5) so it sits on
                     // the same baseline as the tabs it follows.
@@ -3086,8 +3326,12 @@ impl Render for BackseaterApp {
         // Title follows the active tab; memoized here so every path that changes
         // it (select, rename, close, restore) is covered without call-site hooks.
         let mentions_tab = self.settings.mentions_tab && self.mentions_tab_selected;
+        let whispers_tab =
+            !mentions_tab && self.show_whispers_tab(cx) && self.whispers_tab_selected;
         let title = if mentions_tab {
             self.mentions_window_title()
+        } else if whispers_tab {
+            "Backseater - Whispers".to_string()
         } else {
             match self.tabs.get(self.active) {
                 Some(tab) => format!("Backseater - {}", tab.config.display_name()),
@@ -3101,6 +3345,8 @@ impl Render for BackseaterApp {
 
         let content: gpui::AnyElement = if mentions_tab {
             self.mentions_tab_body(cx)
+        } else if whispers_tab {
+            self.whisper_view.clone().into_any_element()
         } else if let Some(tab) = self.tabs.get(self.active) {
             tab.view.clone().into_any_element()
         } else {
@@ -3523,6 +3769,7 @@ mod tests {
             scopes: ScopeChoice {
                 preset,
                 broadcaster: false,
+                whispers: false,
             }
             .scopes()
             .iter()

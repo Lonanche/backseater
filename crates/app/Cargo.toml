@@ -55,7 +55,7 @@ gpui-kit-assets = "1.0.0"
 # Win32_UI_Input_KeyboardAndMouse: GetKeyState for the stale-hover clear (stale_hover.rs).
 # Win32_System_Console: AttachConsole so a release build started from a terminal logs there.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Console"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_Media_Audio", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Console", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_WinRT", "Media_Playback", "Media_Core", "Foundation"] }
 
 # Embeds resources/icon.ico as the exe's icon resource (see build.rs).
 [build-dependencies]

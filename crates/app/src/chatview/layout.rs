@@ -312,7 +312,7 @@ impl ChatView {
             .flex_1()
             .min_h_0()
             .child(
-                div()
+                gpui::image_cache(self.image_cache.clone())
                     .size_full()
                     .text_size(px(font_size))
                     .child(events_list),
@@ -459,7 +459,15 @@ impl ChatView {
                     generation,
                     &self.mentions_list_state,
                     |_, historical, msg| {
-                        !historical && !msg.historical && self.mentions.matches(&msg.raw_text)
+                        !historical
+                            && !msg.historical
+                            && self.mentions.matches(&msg.raw_text)
+                            && !self.ignore.matches_message(msg)
+                            && !(msg.platform == bks_core::Platform::Twitch
+                                && crate::session::is_twitch_blocked(
+                                    &msg.author.user_id,
+                                    &msg.author.login,
+                                ))
                     },
                 );
             }

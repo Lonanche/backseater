@@ -49,6 +49,15 @@ impl Harness {
                     })
                     .collect();
                 drop(channel);
+                let whisper_store = cx.new(|_| whispers::WhisperStore::default());
+                let whisper_view = cx.new(|cx| {
+                    whispers::WhisperTabView::new(
+                        session.clone(),
+                        whisper_store.clone(),
+                        window,
+                        cx,
+                    )
+                });
                 BackseaterApp {
                     session,
                     tabs,
@@ -75,6 +84,7 @@ impl Harness {
                     mentions_window_view: None,
                     mentions_opening: false,
                     _login_watch: cx.spawn(async |_, _| {}),
+                    _block_watch: cx.spawn(async |_, _| {}),
                     obs_running: false,
                     _obs_watch: cx.spawn(async |_, _| {}),
                     streamer_banner_dismissed: false,
@@ -87,6 +97,12 @@ impl Harness {
                     mentions_tab_selected: false,
                     mentions_feed: mentions::FeedList::default(),
                     mentions_unread: false,
+                    whisper_view,
+                    whispers_tab_selected: false,
+                    whispers_unread: false,
+                    _whisper_task: cx.spawn(async |_, _| {}),
+                    _whisper_sub: cx.observe(&whisper_store, |_, _, _| {}),
+                    whisper_store,
                     layout_save_task: None,
                     tab_flash_armed: false,
                     _mention_subs: Vec::new(),

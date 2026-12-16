@@ -2,9 +2,10 @@ use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, MouseButton, SharedString, Window, div, img, px};
+use gpui_component::button::ButtonVariants;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 use super::ChatView;
 use super::types::*;
@@ -90,6 +91,10 @@ impl ChatView {
         match cmd.as_str() {
             "chatters" | "viewers" => {
                 self.open_viewer_list(cx);
+                true
+            }
+            "streamtools" | "tools" => {
+                self.open_stream_tools(cx);
                 true
             }
             "usercard" | "user" => {
@@ -259,6 +264,10 @@ impl ChatView {
         match cmd {
             "chatters" | "viewers" => {
                 self.open_viewer_list(cx);
+                true
+            }
+            "streamtools" | "tools" => {
+                self.open_stream_tools(cx);
                 true
             }
             "usercard" | "user" => {
@@ -479,6 +488,8 @@ impl ChatView {
             // A slash only triggers commands at the start of the line — "and/or"
             // or a mid-sentence path stays plain text.
             return Some(self.command_popup(&word[1..], cx));
+        } else if let Some(colors) = self.color_popup(&text[..start], word) {
+            colors
         } else {
             let stem = word.strip_prefix(':')?;
             self.emote_popup_candidates(stem, cx)
@@ -540,6 +551,38 @@ impl ChatView {
             window_start: 0,
             empty_text: empty_text.into(),
         }
+    }
+
+    /// Standard Twitch color candidates when typing `/color <stem>`.
+    fn color_popup(&self, prefix: &str, word: &str) -> Option<Vec<PopupItem>> {
+        let trimmed = prefix.trim();
+        if !trimmed.eq_ignore_ascii_case("/color") {
+            return None;
+        }
+        if self.controller.send_target() == controller::SendTarget::Both {
+            return None;
+        }
+        if !self
+            .target_platforms()
+            .contains(&bks_core::Platform::Twitch)
+            || crate::session::twitch_scope_missing(crate::commands::SCOPE_CHAT_COLOR)
+        {
+            return None;
+        }
+        let stem: String = word
+            .chars()
+            .filter(|c| *c != '_')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let items: Vec<PopupItem> = bks_twitch::TWITCH_CHAT_COLORS
+            .iter()
+            .filter(|(name, _)| {
+                let compact: String = name.chars().filter(|c| *c != '_').collect();
+                compact.starts_with(&stem) || name.starts_with(&word.to_ascii_lowercase())
+            })
+            .map(|&(name, rgb)| PopupItem::Color(name, rgb))
+            .collect();
+        (!items.is_empty()).then_some(items)
     }
 
     /// The platform(s) popup candidates are drawn from: the send target
@@ -866,6 +909,19 @@ impl ChatView {
                                     )
                                     .into_any_element()
                             }
+                            PopupItem::Color(name, rgb) => h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(12.))
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(gpui::rgb(*rgb)),
+                                )
+                                .child(SharedString::from(*name))
+                                .into_any_element(),
                         };
                         div()
                             .id(("popup-item", ix))
@@ -1125,6 +1181,7 @@ impl ChatView {
                     .relative()
                     .px_2()
                     .py_1p5()
+                    .gap_1p5()
                     .items_center()
                     // The input bar sits on the chrome tone (one elevation step
                     // above the log), separated by a hairline instead of a
@@ -1206,6 +1263,27 @@ impl ChatView {
                                 },
                             ))
                             .child(input),
+                    )
+                    .when(
+                        !self.config.twitch_channel.is_empty()
+                            && self
+                                .channel
+                                .read(cx)
+                                .is_broadcaster(bks_core::Platform::Twitch),
+                        |row| {
+                            row.child(
+                                gpui_component::button::Button::new("open-stream-tools")
+                                    .icon(gpui_component::IconName::LayoutDashboard)
+                                    .label("Tools")
+                                    .ghost()
+                                    .small()
+                                    .compact()
+                                    .tooltip("Stream Tools — Polls, Predictions, Redemptions")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_stream_tools(cx);
+                                    })),
+                            )
+                        },
                     )
                     .children(self.render_input_popup(cx)),
             )

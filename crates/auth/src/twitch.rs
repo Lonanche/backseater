@@ -30,7 +30,15 @@ const CHAT_SCOPES: &[&str] = &[
     "chat:edit",
     "user:write:chat",
     "user:read:emotes",
+    "user:read:chat",
+    "user:manage:chat_color",
+    "user:read:blocked_users",
+    "user:manage:blocked_users",
 ];
+
+/// Optional Whisper inbox & `/w` sending, requested only when the user checks
+/// the Whispers box in Settings → Account → Permissions.
+const WHISPER_SCOPES: &[&str] = &["user:read:whispers", "user:manage:whispers"];
 
 /// Basic moderation on top of chat: ban/timeout/unban (+ the usercard's timeout
 /// chips), single-message delete + `/clear`, pin/unpin, and the viewer list.
@@ -66,6 +74,17 @@ const BROADCASTER_SCOPES: &[&str] = &[
     "channel:manage:raids",
     "channel:manage:moderators",
     "channel:manage:vips",
+    "channel:manage:broadcast",
+    "channel:edit:commercial",
+    "channel:read:ads",
+    "clips:edit",
+    "channel:manage:redemptions",
+    "channel:manage:polls",
+    "channel:manage:predictions",
+    "channel:read:hype_train",
+    "channel:read:goals",
+    "channel:read:charity",
+    "bits:read",
 ];
 
 /// How much of Twitch the user chose to authorize at login — the consent screen
@@ -88,14 +107,17 @@ pub struct ScopeChoice {
     pub preset: ScopePreset,
     #[serde(default)]
     pub broadcaster: bool,
+    #[serde(default)]
+    pub whispers: bool,
 }
 
 impl Default for ScopeChoice {
-    /// Everything — what logins requested before the choice existed.
+    /// Everything except opt-in Whispers — preserves pre-existing defaults.
     fn default() -> Self {
         Self {
             preset: ScopePreset::FullModerator,
             broadcaster: true,
+            whispers: false,
         }
     }
 }
@@ -113,6 +135,9 @@ impl ScopeChoice {
         if self.broadcaster {
             scopes.extend_from_slice(BROADCASTER_SCOPES);
         }
+        if self.whispers {
+            scopes.extend_from_slice(WHISPER_SCOPES);
+        }
         scopes
     }
 
@@ -127,18 +152,21 @@ impl ScopeChoice {
     /// (an old token from before the tiers reads as whatever it carries).
     pub fn summarize(granted: &[String]) -> String {
         let has = |s: &str| granted.iter().any(|x| x == s);
-        let tier = if FULL_MOD_SCOPES.iter().all(|s| has(s)) {
+        let mut summary = if FULL_MOD_SCOPES.iter().all(|s| has(s)) {
             "full moderator"
         } else if BASIC_MOD_SCOPES.iter().all(|s| has(s)) {
             "basic moderation"
         } else {
             "chat only"
-        };
-        if BROADCASTER_SCOPES.iter().all(|s| has(s)) {
-            format!("{tier} + broadcaster")
-        } else {
-            tier.to_string()
         }
+        .to_string();
+        if BROADCASTER_SCOPES.iter().all(|s| has(s)) {
+            summary.push_str(" + broadcaster");
+        }
+        if WHISPER_SCOPES.iter().all(|s| has(s)) {
+            summary.push_str(" + whispers");
+        }
+        summary
     }
 }
 
@@ -282,16 +310,19 @@ mod tests {
         let chat = ScopeChoice {
             preset: ScopePreset::ChatOnly,
             broadcaster: false,
+            whispers: false,
         }
         .scopes();
         let basic = ScopeChoice {
             preset: ScopePreset::BasicModeration,
             broadcaster: false,
+            whispers: false,
         }
         .scopes();
         let full = ScopeChoice {
             preset: ScopePreset::FullModerator,
             broadcaster: false,
+            whispers: false,
         }
         .scopes();
         assert_eq!(chat, CHAT_SCOPES);
@@ -300,11 +331,20 @@ mod tests {
         assert!(basic.contains(&"moderator:read:chatters"));
         assert!(!basic.contains(&"moderator:manage:warnings"));
         assert!(!full.iter().any(|s| s.starts_with("channel:manage:")));
+        assert!(!full.contains(&"user:read:whispers"));
 
-        // The default choice (pre-existing behavior) requests every scope, and
-        // nothing twice.
-        let all = ScopeChoice::default().scopes();
-        assert!(all.contains(&"channel:manage:raids"));
+        // The default choice keeps Whispers opt-in while requesting every other tier.
+        let default_scopes = ScopeChoice::default().scopes();
+        assert!(default_scopes.contains(&"channel:manage:raids"));
+        assert!(!default_scopes.contains(&"user:read:whispers"));
+
+        let all = ScopeChoice {
+            whispers: true,
+            ..ScopeChoice::default()
+        }
+        .scopes();
+        assert!(all.contains(&"user:read:whispers"));
+        assert!(all.contains(&"user:manage:whispers"));
         let mut deduped = all.clone();
         deduped.sort();
         deduped.dedup();
@@ -319,6 +359,7 @@ mod tests {
         let full = ScopeChoice {
             preset: ScopePreset::FullModerator,
             broadcaster: false,
+            whispers: false,
         }
         .scopes();
         let covered = |name: &str| {
@@ -344,10 +385,16 @@ mod tests {
         let chat = ScopeChoice {
             preset: ScopePreset::ChatOnly,
             broadcaster: false,
+            whispers: false,
         };
         let basic = ScopeChoice {
             preset: ScopePreset::BasicModeration,
             broadcaster: false,
+            whispers: false,
+        };
+        let whispers = ScopeChoice {
+            whispers: true,
+            ..ScopeChoice::default()
         };
         assert_eq!(ScopeChoice::summarize(&owned(&chat.scopes())), "chat only");
         assert_eq!(
@@ -357,6 +404,10 @@ mod tests {
         assert_eq!(
             ScopeChoice::summarize(&owned(&ScopeChoice::default().scopes())),
             "full moderator + broadcaster"
+        );
+        assert_eq!(
+            ScopeChoice::summarize(&owned(&whispers.scopes())),
+            "full moderator + broadcaster + whispers"
         );
         // A legacy token (no scopes stored) reads as the floor.
         assert_eq!(ScopeChoice::summarize(&[]), "chat only");

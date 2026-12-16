@@ -22,13 +22,32 @@
 
 use anyhow::{Context, bail};
 use bks_core::Platform;
-use bks_platform::{AutoModStatus, ChatEvent, SuspiciousStatus};
+use bks_platform::{
+    ActivitySlot, ActivityUpdate, AutoModStatus, CharityActivity, ChatEvent, GoalActivity,
+    HypeContributor, HypeTrainActivity, PollActivity, PollChoice, PollStatus, PredictionActivity,
+    PredictionOutcome, PredictionStatus, SharedChatActivity, SharedChatParticipant, StreamActivity,
+    SuspiciousStatus,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) const EVENTSUB_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 pub(crate) const SUBSCRIPTIONS_URL: &str = "https://api.twitch.tv/helix/eventsub/subscriptions";
+
+/// Incoming Twitch whisper delivered by EventSub `user.whisper.message` v1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhisperEvent {
+    pub whisper_id: String,
+    pub from_user_id: String,
+    pub from_user_login: String,
+    pub from_user_name: String,
+    pub to_user_id: String,
+    pub to_user_login: String,
+    pub to_user_name: String,
+    pub text: String,
+    pub timestamp: DateTime<Utc>,
+}
 
 /// What the EventSub feed needs from the logged-in session: the app id + user
 /// token for the Helix subscription calls, the user's id (the `moderator_user_id`
@@ -43,11 +62,15 @@ pub struct EventsubAuth {
 }
 
 impl EventsubAuth {
-    /// Whether this token can power any part of the moderator feed. `false`
-    /// means don't even connect (an old token from before the scopes were added
-    /// — a fresh `/login` picks them up).
+    /// Whether this token can power any part of the moderator or own-channel
+    /// feed. `false` means don't even connect unless viewing own channel (an old
+    /// token from before the scopes were added — a fresh `/login` picks them up).
     pub fn feed_available(&self) -> bool {
-        can_moderate_feed(&self.scopes) || can_automod(&self.scopes) || can_suspicious(&self.scopes)
+        can_moderate_feed(&self.scopes)
+            || can_automod(&self.scopes)
+            || can_suspicious(&self.scopes)
+            || can_warnings(&self.scopes)
+            || can_shoutouts(&self.scopes)
     }
 
     /// Whether the token carries the `channel.moderate` scope set. Public so
@@ -65,6 +88,88 @@ impl EventsubAuth {
     /// Whether the token carries the suspicious-user (Low Trust) scope.
     pub fn wants_suspicious(&self) -> bool {
         can_suspicious(&self.scopes)
+    }
+
+    /// Whether the token carries a warnings scope (`channel.warning.acknowledge`).
+    pub fn wants_warnings(&self) -> bool {
+        can_warnings(&self.scopes)
+    }
+
+    /// Whether the token carries a shoutouts scope (`channel.shoutout.create`/`.receive`).
+    pub fn wants_shoutouts(&self) -> bool {
+        can_shoutouts(&self.scopes)
+    }
+
+    /// Whether `broadcaster_id` is the logged-in user's own channel (cost 0 for
+    /// `stream.online`, `stream.offline`, and `channel.update` v2).
+    pub fn wants_own_channel(&self, broadcaster_id: &str) -> bool {
+        !self.user_id.is_empty() && self.user_id == broadcaster_id
+    }
+
+    /// Whether the token carries a whisper scope (`user.whisper.message`).
+    pub fn wants_whispers(&self) -> bool {
+        can_whispers(&self.scopes)
+    }
+
+    /// Whether `broadcaster_id` is the logged-in user's channel so we can
+    /// subscribe to `channel.shared_chat.*` at cost 0 (non-own channels are
+    /// seeded via Helix and relayed via IRC `source-room-id`).
+    pub fn wants_shared_chat(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+    }
+
+    /// Whether `broadcaster_id` is the logged-in user's channel and the token
+    /// carries `channel:read:hype_train` (cost 0 on EventSub).
+    pub fn wants_hype_train(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self.scopes.iter().any(|s| s == "channel:read:hype_train")
+    }
+
+    /// Whether `broadcaster_id` is the logged-in user's channel and the token
+    /// carries `channel:read:polls` or `channel:manage:polls`.
+    pub fn wants_polls(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self
+                .scopes
+                .iter()
+                .any(|s| s == "channel:read:polls" || s == "channel:manage:polls")
+    }
+
+    /// Whether `broadcaster_id` is the logged-in user's channel and the token
+    /// carries `channel:read:predictions` or `channel:manage:predictions`.
+    pub fn wants_predictions(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self
+                .scopes
+                .iter()
+                .any(|s| s == "channel:read:predictions" || s == "channel:manage:predictions")
+    }
+
+    pub fn wants_ads(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self.scopes.iter().any(|s| s == "channel:read:ads")
+    }
+
+    pub fn wants_bits(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id) && self.scopes.iter().any(|s| s == "bits:read")
+    }
+
+    pub fn wants_redemptions(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self
+                .scopes
+                .iter()
+                .any(|s| s == "channel:read:redemptions" || s == "channel:manage:redemptions")
+    }
+
+    pub fn wants_goals(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self.scopes.iter().any(|s| s == "channel:read:goals")
+    }
+
+    pub fn wants_charity(&self, broadcaster_id: &str) -> bool {
+        self.wants_own_channel(broadcaster_id)
+            && self.scopes.iter().any(|s| s == "channel:read:charity")
     }
 }
 
@@ -107,6 +212,24 @@ fn can_suspicious(scopes: &[String]) -> bool {
         .any(|s| s == "moderator:read:suspicious_users")
 }
 
+fn can_warnings(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|s| s == "moderator:read:warnings" || s == "moderator:manage:warnings")
+}
+
+fn can_shoutouts(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|s| s == "moderator:read:shoutouts" || s == "moderator:manage:shoutouts")
+}
+
+fn can_whispers(scopes: &[String]) -> bool {
+    scopes
+        .iter()
+        .any(|s| s == "user:read:whispers" || s == "user:manage:whispers")
+}
+
 /// The envelope every EventSub WebSocket frame shares.
 #[derive(Deserialize)]
 pub(crate) struct Frame {
@@ -144,13 +267,73 @@ pub(crate) async fn subscribe(
     sub_type: &str,
     version: &str,
 ) -> anyhow::Result<SubResult> {
+    subscribe_with_condition(
+        client,
+        auth,
+        session_id,
+        sub_type,
+        version,
+        serde_json::json!({
+            "broadcaster_user_id": broadcaster_id,
+            "moderator_user_id": auth.user_id,
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn subscribe_broadcaster(
+    client: &reqwest::Client,
+    auth: &EventsubAuth,
+    session_id: &str,
+    broadcaster_id: &str,
+    sub_type: &str,
+    version: &str,
+) -> anyhow::Result<SubResult> {
+    subscribe_with_condition(
+        client,
+        auth,
+        session_id,
+        sub_type,
+        version,
+        serde_json::json!({
+            "broadcaster_user_id": broadcaster_id,
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn subscribe_user(
+    client: &reqwest::Client,
+    auth: &EventsubAuth,
+    session_id: &str,
+    sub_type: &str,
+    version: &str,
+) -> anyhow::Result<SubResult> {
+    subscribe_with_condition(
+        client,
+        auth,
+        session_id,
+        sub_type,
+        version,
+        serde_json::json!({
+            "user_id": auth.user_id,
+        }),
+    )
+    .await
+}
+
+pub(crate) async fn subscribe_with_condition(
+    client: &reqwest::Client,
+    auth: &EventsubAuth,
+    session_id: &str,
+    sub_type: &str,
+    version: &str,
+    condition: Value,
+) -> anyhow::Result<SubResult> {
     let body = serde_json::json!({
         "type": sub_type,
         "version": version,
-        "condition": {
-            "broadcaster_user_id": broadcaster_id,
-            "moderator_user_id": auth.user_id,
-        },
+        "condition": condition,
         "transport": { "method": "websocket", "session_id": session_id },
     });
     let resp = client
@@ -177,6 +360,12 @@ pub(crate) async fn subscribe(
     }
     if status == reqwest::StatusCode::FORBIDDEN {
         tracing::info!("EventSub {sub_type} not available ({status}): {text}");
+        return Ok(SubResult::Declined);
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        && !text.contains("websocket transports limit exceeded")
+    {
+        tracing::warn!("EventSub {sub_type} cost/rate limited ({status}): {text}");
         return Ok(SubResult::Declined);
     }
     bail!("EventSub {sub_type} subscription failed ({status}): {text}")
@@ -233,6 +422,64 @@ pub(crate) fn notification_events(
             .map(ChatEvent::Notice)
             .into_iter()
             .collect(),
+        "channel.warning.acknowledge" => warning_acknowledged(event)
+            .map(ChatEvent::Notice)
+            .into_iter()
+            .collect(),
+        "channel.shoutout.create" => shoutout_created(event)
+            .map(ChatEvent::Notice)
+            .into_iter()
+            .collect(),
+        "channel.shoutout.receive" => shoutout_received(event, now).into_iter().collect(),
+        "stream.online" | "stream.offline" => {
+            vec![ChatEvent::LiveRefresh {
+                platform: Platform::Twitch,
+            }]
+        }
+        "channel.update" => channel_update_events(event),
+        "channel.shared_chat.begin" | "channel.shared_chat.update" => {
+            shared_chat_activity(event).into_iter().collect()
+        }
+        "channel.shared_chat.end" => vec![ChatEvent::Activity(Box::new(ActivityUpdate {
+            platform: Platform::Twitch,
+            slot: ActivitySlot::SharedChat,
+            activity: None,
+        }))],
+        "channel.hype_train.begin" | "channel.hype_train.progress" => {
+            hype_train_activity(event, false).into_iter().collect()
+        }
+        "channel.hype_train.end" => hype_train_activity(event, true).into_iter().collect(),
+        "channel.poll.begin" | "channel.poll.progress" | "channel.poll.end" => {
+            poll_activity(sub_type, event).into_iter().collect()
+        }
+        "channel.prediction.begin"
+        | "channel.prediction.progress"
+        | "channel.prediction.lock"
+        | "channel.prediction.end" => prediction_activity(sub_type, event).into_iter().collect(),
+        "channel.ad_break.begin" => ad_break_event(event, now).into_iter().collect(),
+        "channel.bits.use" => bits_power_up_event(event, now).into_iter().collect(),
+        "channel.goal.begin" | "channel.goal.progress" => {
+            goal_activity(event).into_iter().collect()
+        }
+        "channel.goal.end" => vec![ChatEvent::Activity(Box::new(ActivityUpdate {
+            platform: Platform::Twitch,
+            slot: ActivitySlot::Goal,
+            activity: None,
+        }))],
+        "channel.charity_campaign.start" | "channel.charity_campaign.progress" => {
+            charity_activity(event).into_iter().collect()
+        }
+        "channel.charity_campaign.stop" => vec![ChatEvent::Activity(Box::new(ActivityUpdate {
+            platform: Platform::Twitch,
+            slot: ActivitySlot::Charity,
+            activity: None,
+        }))],
+        "channel.channel_points_custom_reward_redemption.add"
+        | "channel.channel_points_custom_reward_redemption.update" => {
+            vec![ChatEvent::RedemptionsChanged {
+                platform: Platform::Twitch,
+            }]
+        }
         _ => Vec::new(),
     }
 }
@@ -563,6 +810,9 @@ fn suspicious_message(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
         first_message: false,
         highlighted: false,
         historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     };
@@ -622,6 +872,479 @@ fn suspicious_update(event: &Value) -> Option<String> {
             return None;
         }
     })
+}
+
+fn warning_acknowledged(event: &Value) -> Option<String> {
+    let has_user = event["user_name"].as_str().is_some_and(|s| !s.is_empty())
+        || event["user_login"].as_str().is_some_and(|s| !s.is_empty());
+    if !has_user {
+        return None;
+    }
+    Some(format!("{} acknowledged their warning", target_name(event)))
+}
+
+fn shoutout_created(event: &Value) -> Option<String> {
+    let moderator = moderator_name(event);
+    let target = name_of(
+        event,
+        "to_broadcaster_user_name",
+        "to_broadcaster_user_login",
+    );
+    let viewers = event["viewer_count"].as_u64().unwrap_or(0);
+    if viewers > 0 {
+        Some(format!(
+            "{moderator} shouted out {target} to {viewers} {}",
+            bks_core::plural(viewers, "viewer", "viewers")
+        ))
+    } else {
+        Some(format!("{moderator} shouted out {target}"))
+    }
+}
+
+fn shoutout_received(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
+    let from = name_of(
+        event,
+        "from_broadcaster_user_name",
+        "from_broadcaster_user_login",
+    );
+    let viewers = event["viewer_count"].as_u64().unwrap_or(0);
+    let text = if viewers > 0 {
+        format!(
+            "{from} gave this channel a shoutout to {viewers} {}",
+            bks_core::plural(viewers, "viewer", "viewers")
+        )
+    } else {
+        format!("{from} gave this channel a shoutout")
+    };
+    let compact = if viewers > 0 {
+        format!(
+            "shoutout · {viewers} {}",
+            bks_core::plural(viewers, "viewer", "viewers")
+        )
+    } else {
+        "shoutout".to_string()
+    };
+    let timestamp = event["started_at"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or(now);
+    Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+        platform: Platform::Twitch,
+        kind: bks_platform::EventKind::Other,
+        text,
+        timestamp,
+        message: None,
+        details: bks_platform::EventDetails {
+            actor: Some(from),
+            compact: Some(compact),
+            ..Default::default()
+        },
+    })))
+}
+
+fn channel_update_events(event: &Value) -> Vec<ChatEvent> {
+    let mut out = Vec::with_capacity(2);
+    let title = event["title"].as_str().unwrap_or_default().trim();
+    let category = event["category_name"].as_str().unwrap_or_default().trim();
+    let notice = match (!title.is_empty(), !category.is_empty()) {
+        (true, true) => Some(format!("Stream updated — {title} ({category})")),
+        (true, false) => Some(format!("Stream title updated — {title}")),
+        (false, true) => Some(format!("Stream category updated — {category}")),
+        (false, false) => None,
+    };
+    if let Some(notice) = notice {
+        out.push(ChatEvent::Notice(notice));
+    }
+    out.push(ChatEvent::LiveRefresh {
+        platform: Platform::Twitch,
+    });
+    out
+}
+
+pub(crate) fn parse_whisper_event(event: &Value, now: DateTime<Utc>) -> Option<WhisperEvent> {
+    let text = event["whisper"]["text"].as_str()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let from_user_login = event["from_user_login"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let from_user_name = event["from_user_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| from_user_login.clone());
+    if from_user_login.is_empty() && from_user_name.is_empty() {
+        return None;
+    }
+    Some(WhisperEvent {
+        whisper_id: event["whisper_id"].as_str().unwrap_or_default().to_string(),
+        from_user_id: event["from_user_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        from_user_login,
+        from_user_name,
+        to_user_id: event["to_user_id"].as_str().unwrap_or_default().to_string(),
+        to_user_login: event["to_user_login"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        to_user_name: event["to_user_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        text: text.to_string(),
+        timestamp: now,
+    })
+}
+
+fn shared_chat_activity(event: &Value) -> Option<ChatEvent> {
+    let session_id = event["session_id"].as_str()?.to_string();
+    let host_broadcaster_id = event["host_broadcaster_user_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut participants = Vec::new();
+    if let Some(arr) = event["participants"].as_array() {
+        for p in arr {
+            let broadcaster_id = p["broadcaster_user_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            if broadcaster_id.is_empty() {
+                continue;
+            }
+            let login = p["broadcaster_user_login"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let display_name = name_of(p, "broadcaster_user_name", "broadcaster_user_login");
+            let is_host = broadcaster_id == host_broadcaster_id;
+            participants.push(SharedChatParticipant {
+                broadcaster_id,
+                login,
+                display_name,
+                avatar_url: None,
+                is_host,
+            });
+        }
+    }
+    if participants.is_empty() {
+        return None;
+    }
+    participants.sort_by_key(|p| !p.is_host);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::SharedChat,
+        activity: Some(StreamActivity::SharedChat(SharedChatActivity {
+            session_id,
+            host_broadcaster_id,
+            participants,
+        })),
+    })))
+}
+
+fn hype_train_activity(event: &Value, ended: bool) -> Option<ChatEvent> {
+    let id = event["id"].as_str()?.to_string();
+    let level = event["level"].as_u64().unwrap_or(1) as u32;
+    let total = event["total"].as_u64().unwrap_or(0);
+    let progress = event["progress"].as_u64().unwrap_or(0);
+    let goal = event["goal"].as_u64().unwrap_or(100);
+    let expires_at = event["expires_at"]
+        .as_str()
+        .and_then(bks_core::parse_rfc3339);
+    let cooldown_ends_at = if ended {
+        event["cooldown_ends_at"]
+            .as_str()
+            .and_then(bks_core::parse_rfc3339)
+    } else {
+        None
+    };
+    let mut top_contributions = Vec::new();
+    if let Some(arr) = event["top_contributions"].as_array() {
+        for item in arr {
+            let total_pts = item["total"].as_u64().unwrap_or(0);
+            let user_name = name_of(item, "user_name", "user_login");
+            let kind = item["type"].as_str().unwrap_or_default().to_string();
+            if total_pts > 0 {
+                top_contributions.push(HypeContributor {
+                    user_name,
+                    total: total_pts,
+                    kind,
+                });
+            }
+        }
+    }
+    let kind_str = event["type"].as_str().unwrap_or_default();
+    let is_golden_kappa =
+        kind_str == "golden_kappa" || event["is_golden_kappa_train"].as_bool() == Some(true);
+    let is_treasure = kind_str == "treasure";
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::HypeTrain,
+        activity: Some(StreamActivity::HypeTrain(HypeTrainActivity {
+            id,
+            level: level.max(1),
+            total,
+            progress,
+            goal: goal.max(1),
+            expires_at,
+            cooldown_ends_at,
+            top_contributions,
+            is_golden_kappa,
+            is_treasure,
+            ended,
+        })),
+    })))
+}
+
+fn poll_activity(sub_type: &str, event: &Value) -> Option<ChatEvent> {
+    let id = event["id"].as_str()?.to_string();
+    let broadcaster_id = event["broadcaster_user_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let title = event["title"].as_str().unwrap_or_default().to_string();
+    let status = match event["status"]
+        .as_str()
+        .unwrap_or(if sub_type == "channel.poll.end" {
+            "completed"
+        } else {
+            "active"
+        })
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "completed" => PollStatus::Completed,
+        "terminated" => PollStatus::Terminated,
+        "archived" => PollStatus::Archived,
+        "moderated" => PollStatus::Moderated,
+        "invalid" => PollStatus::Invalid,
+        _ => PollStatus::Active,
+    };
+    let choices = event["choices"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|c| {
+                    let cp = c["channel_points_votes"].as_u64().unwrap_or(0);
+                    let bits = c["bits_votes"].as_u64().unwrap_or(0);
+                    let votes = c["votes"].as_u64().unwrap_or(cp + bits);
+                    PollChoice {
+                        id: c["id"].as_str().unwrap_or_default().to_string(),
+                        title: c["title"].as_str().unwrap_or_default().to_string(),
+                        votes,
+                        channel_points_votes: cp,
+                        bits_votes: bits,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let cp_voting = &event["channel_points_voting"];
+    let channel_points_voting_enabled = cp_voting["is_enabled"].as_bool().unwrap_or(false);
+    let channel_points_per_vote = cp_voting["amount_per_vote"].as_u64().unwrap_or(0);
+    let started_at = event["started_at"]
+        .as_str()
+        .and_then(bks_core::parse_rfc3339);
+    let ends_at = event["ends_at"]
+        .as_str()
+        .or_else(|| event["ended_at"].as_str())
+        .and_then(bks_core::parse_rfc3339);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Poll,
+        activity: Some(StreamActivity::Poll(PollActivity {
+            id,
+            broadcaster_id,
+            title,
+            choices,
+            status,
+            channel_points_voting_enabled,
+            channel_points_per_vote,
+            started_at,
+            ends_at,
+        })),
+    })))
+}
+
+fn prediction_activity(sub_type: &str, event: &Value) -> Option<ChatEvent> {
+    let id = event["id"].as_str()?.to_string();
+    let broadcaster_id = event["broadcaster_user_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let title = event["title"].as_str().unwrap_or_default().to_string();
+    let status = match event["status"]
+        .as_str()
+        .unwrap_or(match sub_type {
+            "channel.prediction.lock" => "locked",
+            "channel.prediction.end" => "resolved",
+            _ => "active",
+        })
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "locked" => PredictionStatus::Locked,
+        "resolved" => PredictionStatus::Resolved,
+        "canceled" | "cancelled" => PredictionStatus::Canceled,
+        _ => PredictionStatus::Active,
+    };
+    let winning_outcome_id = event["winning_outcome_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let outcomes = event["outcomes"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(ix, o)| PredictionOutcome {
+                    id: o["id"].as_str().unwrap_or_default().to_string(),
+                    title: o["title"].as_str().unwrap_or_default().to_string(),
+                    color: o["color"]
+                        .as_str()
+                        .unwrap_or(if ix % 2 == 0 { "blue" } else { "pink" })
+                        .to_ascii_uppercase(),
+                    users: o["users"].as_u64().unwrap_or(0),
+                    channel_points: o["channel_points"].as_u64().unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let locks_at = event["locks_at"].as_str().and_then(bks_core::parse_rfc3339);
+    let ended_at = event["ended_at"].as_str().and_then(bks_core::parse_rfc3339);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Prediction,
+        activity: Some(StreamActivity::Prediction(PredictionActivity {
+            id,
+            broadcaster_id,
+            title,
+            outcomes,
+            winning_outcome_id,
+            status,
+            locks_at,
+            ended_at,
+        })),
+    })))
+}
+
+fn ad_break_event(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
+    let duration = event["duration_seconds"].as_u64()?;
+    let auto = event["is_automatic"].as_bool().unwrap_or(false);
+    let requester = name_of(event, "requester_user_name", "requester_user_login");
+    let text = if auto {
+        format!("Scheduled {duration}s ad break started")
+    } else {
+        format!("{requester} started a {duration}s ad break")
+    };
+    let timestamp = event["started_at"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or(now);
+    Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+        platform: Platform::Twitch,
+        kind: bks_platform::EventKind::Other,
+        text,
+        timestamp,
+        message: None,
+        details: bks_platform::EventDetails {
+            accent: Some(0xF59E0B),
+            actor: (!auto).then_some(requester),
+            compact: Some(format!("ad break · {duration}s")),
+            ..Default::default()
+        },
+    })))
+}
+
+fn bits_power_up_event(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
+    if event["type"].as_str() != Some("power_up") {
+        return None;
+    }
+    let user = name_of(event, "user_name", "user_login");
+    let bits = event["bits"].as_u64().unwrap_or(0);
+    let power_name = event["power_up"]["type"]
+        .as_str()
+        .unwrap_or("Power-Up")
+        .replace('_', " ");
+    let text = format!("{user} used {power_name} ({bits} bits)");
+    Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+        platform: Platform::Twitch,
+        kind: bks_platform::EventKind::Bits,
+        text,
+        timestamp: now,
+        message: None,
+        details: bks_platform::EventDetails {
+            accent: Some(0x9146FF),
+            actor: Some(user),
+            compact: Some(format!("{bits} bits · {power_name}")),
+            ..Default::default()
+        },
+    })))
+}
+
+fn goal_activity(event: &Value) -> Option<ChatEvent> {
+    let id = event["id"].as_str()?.to_string();
+    let kind = event["type"].as_str().unwrap_or("follower").to_string();
+    let description = event["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let current_amount = event["current_amount"].as_u64().unwrap_or(0);
+    let target_amount = event["target_amount"].as_u64().unwrap_or(1).max(1);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Goal,
+        activity: Some(StreamActivity::Goal(GoalActivity {
+            id,
+            kind,
+            description,
+            current_amount,
+            target_amount,
+        })),
+    })))
+}
+
+fn charity_activity(event: &Value) -> Option<ChatEvent> {
+    let id = event["campaign_id"]
+        .as_str()
+        .or_else(|| event["id"].as_str())?
+        .to_string();
+    let charity_name = event["charity_name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let description = event["charity_description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let current_value = event["current_amount"]["value"].as_u64().unwrap_or(0);
+    let decimal_places = event["current_amount"]["decimal_places"]
+        .as_u64()
+        .unwrap_or(2) as u32;
+    let currency = event["current_amount"]["currency"]
+        .as_str()
+        .unwrap_or("USD")
+        .to_string();
+    let target_value = event["target_amount"]["value"].as_u64().filter(|&v| v > 0);
+    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
+        platform: Platform::Twitch,
+        slot: ActivitySlot::Charity,
+        activity: Some(StreamActivity::Charity(CharityActivity {
+            id,
+            charity_name,
+            description,
+            current_value,
+            decimal_places,
+            currency,
+            target_value,
+        })),
+    })))
 }
 
 #[cfg(test)]
@@ -985,5 +1708,298 @@ mod tests {
         assert!(can_suspicious(&[
             "moderator:read:suspicious_users".to_string()
         ]));
+        assert!(!can_warnings(&old));
+        assert!(can_warnings(&["moderator:read:warnings".to_string()]));
+        assert!(can_warnings(&["moderator:manage:warnings".to_string()]));
+        assert!(!can_shoutouts(&old));
+        assert!(can_shoutouts(&["moderator:read:shoutouts".to_string()]));
+        assert!(can_shoutouts(&["moderator:manage:shoutouts".to_string()]));
+
+        let auth = EventsubAuth {
+            client_id: "c".into(),
+            token: "t".into(),
+            user_id: "42".into(),
+            scopes: vec!["user:read:whispers".into()],
+        };
+        assert!(auth.wants_own_channel("42"));
+        assert!(!auth.wants_own_channel("99"));
+        assert!(auth.wants_whispers());
+    }
+
+    #[test]
+    fn parses_whisper_notification() {
+        let now = Utc::now();
+        let ev = json!({
+            "from_user_id": "10",
+            "from_user_login": "alice",
+            "from_user_name": "Alice",
+            "to_user_id": "20",
+            "to_user_login": "bob",
+            "to_user_name": "Bob",
+            "whisper_id": "w-1",
+            "whisper": { "text": "psst hey" }
+        });
+        let parsed = parse_whisper_event(&ev, now).unwrap();
+        assert_eq!(parsed.whisper_id, "w-1");
+        assert_eq!(parsed.from_user_login, "alice");
+        assert_eq!(parsed.from_user_name, "Alice");
+        assert_eq!(parsed.text, "psst hey");
+        assert!(parse_whisper_event(&json!({"whisper": {"text": "   "}}), now).is_none());
+    }
+
+    #[test]
+    fn warning_acknowledge_and_shoutout_notifications() {
+        let now = Utc::now();
+        let warn = json!({ "user_name": "BadUser", "user_login": "baduser" });
+        assert!(matches!(
+            notification_events("channel.warning.acknowledge", &warn, now).as_slice(),
+            [ChatEvent::Notice(t)] if t == "BadUser acknowledged their warning"
+        ));
+
+        let created = json!({
+            "moderator_user_name": "StreamMod",
+            "to_broadcaster_user_name": "CoolStreamer",
+            "viewer_count": 42
+        });
+        assert!(matches!(
+            notification_events("channel.shoutout.create", &created, now).as_slice(),
+            [ChatEvent::Notice(t)] if t == "StreamMod shouted out CoolStreamer to 42 viewers"
+        ));
+
+        let received = json!({
+            "from_broadcaster_user_name": "BigFriend",
+            "viewer_count": 1,
+            "started_at": "2026-08-01T12:00:00Z"
+        });
+        match notification_events("channel.shoutout.receive", &received, now).as_slice() {
+            [ChatEvent::Event(ev)] => {
+                assert_eq!(ev.kind, bks_platform::EventKind::Other);
+                assert_eq!(
+                    ev.text,
+                    "BigFriend gave this channel a shoutout to 1 viewer"
+                );
+                assert_eq!(ev.details.actor.as_deref(), Some("BigFriend"));
+                assert_eq!(ev.details.compact.as_deref(), Some("shoutout · 1 viewer"));
+            }
+            other => panic!("expected Event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn own_channel_live_and_update_notifications() {
+        let now = Utc::now();
+        assert!(matches!(
+            notification_events("stream.online", &json!({}), now).as_slice(),
+            [ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            }]
+        ));
+        assert!(matches!(
+            notification_events("stream.offline", &json!({}), now).as_slice(),
+            [ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            }]
+        ));
+        assert!(matches!(
+            notification_events(
+                "channel.update",
+                &json!({ "title": "Just Chatting", "category_name": "Software" }),
+                now,
+            )
+            .as_slice(),
+            [
+                ChatEvent::Notice(t),
+                ChatEvent::LiveRefresh { platform: Platform::Twitch }
+            ] if t == "Stream updated — Just Chatting (Software)"
+        ));
+        assert!(matches!(
+            notification_events(
+                "channel.update",
+                &json!({ "title": "New Title", "category_name": "" }),
+                now,
+            )
+            .as_slice(),
+            [
+                ChatEvent::Notice(t),
+                ChatEvent::LiveRefresh { platform: Platform::Twitch }
+            ] if t == "Stream title updated — New Title"
+        ));
+        assert!(matches!(
+            notification_events(
+                "channel.update",
+                &json!({ "title": "", "category_name": "Science" }),
+                now,
+            )
+            .as_slice(),
+            [
+                ChatEvent::Notice(t),
+                ChatEvent::LiveRefresh { platform: Platform::Twitch }
+            ] if t == "Stream category updated — Science"
+        ));
+    }
+
+    #[test]
+    fn shared_chat_begin_and_end_notifications() {
+        let now = Utc::now();
+        let ev = json!({
+            "session_id": "sc-1",
+            "host_broadcaster_user_id": "10",
+            "participants": [
+                { "broadcaster_user_id": "20", "broadcaster_user_login": "guest", "broadcaster_user_name": "Guest" },
+                { "broadcaster_user_id": "10", "broadcaster_user_login": "host", "broadcaster_user_name": "Host" },
+            ]
+        });
+        let events = notification_events("channel.shared_chat.begin", &ev, now);
+        let [ChatEvent::Activity(upd)] = events.as_slice() else {
+            panic!("expected Activity");
+        };
+        assert_eq!(upd.slot, ActivitySlot::SharedChat);
+        let Some(StreamActivity::SharedChat(sc)) = &upd.activity else {
+            panic!("expected SharedChat");
+        };
+        assert_eq!(sc.participants.len(), 2);
+        assert!(sc.participants[0].is_host);
+        assert_eq!(sc.participants[0].display_name, "Host");
+
+        let end_events = notification_events("channel.shared_chat.end", &json!({}), now);
+        assert!(matches!(
+            end_events.as_slice(),
+            [ChatEvent::Activity(u)] if u.slot == ActivitySlot::SharedChat && u.activity.is_none()
+        ));
+    }
+
+    #[test]
+    fn hype_train_v2_progress_and_end_notifications() {
+        let now = Utc::now();
+        let ev = json!({
+            "id": "ht-v2",
+            "level": 4,
+            "total": 9000,
+            "progress": 600,
+            "goal": 1200,
+            "type": "golden_kappa",
+            "top_contributions": [
+                { "user_name": "Hero", "user_login": "hero", "type": "bits", "total": 500 }
+            ]
+        });
+        let events = notification_events("channel.hype_train.progress", &ev, now);
+        let [ChatEvent::Activity(upd)] = events.as_slice() else {
+            panic!("expected Activity");
+        };
+        let Some(StreamActivity::HypeTrain(ht)) = &upd.activity else {
+            panic!("expected HypeTrain");
+        };
+        assert_eq!(ht.level, 4);
+        assert!(ht.is_golden_kappa);
+        assert!(!ht.ended);
+        assert_eq!(ht.top_contributions[0].user_name, "Hero");
+    }
+
+    #[test]
+    fn poll_and_prediction_eventsub_notifications() {
+        let now = Utc::now();
+        let poll_ev = json!({
+            "id": "p-1",
+            "broadcaster_user_id": "42",
+            "title": "Coffee or Tea?",
+            "status": "completed",
+            "choices": [
+                { "id": "c1", "title": "Coffee", "votes": 20, "channel_points_votes": 5, "bits_votes": 0 },
+                { "id": "c2", "title": "Tea", "votes": 8, "channel_points_votes": 2, "bits_votes": 0 }
+            ]
+        });
+        let events = notification_events("channel.poll.end", &poll_ev, now);
+        let [ChatEvent::Activity(upd)] = events.as_slice() else {
+            panic!("expected Activity");
+        };
+        let Some(StreamActivity::Poll(p)) = &upd.activity else {
+            panic!("expected Poll");
+        };
+        assert_eq!(p.status, PollStatus::Completed);
+        assert_eq!(p.choices[0].votes, 20);
+
+        let pred_ev = json!({
+            "id": "pr-1",
+            "broadcaster_user_id": "42",
+            "title": "Sub 20?",
+            "status": "resolved",
+            "winning_outcome_id": "o1",
+            "outcomes": [
+                { "id": "o1", "title": "Yes", "color": "blue", "users": 4, "channel_points": 900 },
+                { "id": "o2", "title": "No", "color": "pink", "users": 3, "channel_points": 600 }
+            ]
+        });
+        let events = notification_events("channel.prediction.end", &pred_ev, now);
+        let [ChatEvent::Activity(upd)] = events.as_slice() else {
+            panic!("expected Activity");
+        };
+        let Some(StreamActivity::Prediction(pr)) = &upd.activity else {
+            panic!("expected Prediction");
+        };
+        assert_eq!(pr.status, PredictionStatus::Resolved);
+        assert_eq!(pr.winning_outcome_id.as_deref(), Some("o1"));
+    }
+
+    #[test]
+    fn ads_bits_goals_charity_and_redemption_eventsub_notifications() {
+        let now = Utc::now();
+        let ad = json!({
+            "duration_seconds": 90,
+            "is_automatic": false,
+            "requester_user_name": "Host",
+            "requester_user_login": "host"
+        });
+        assert!(matches!(
+            notification_events("channel.ad_break.begin", &ad, now).as_slice(),
+            [ChatEvent::Event(ev)] if ev.text == "Host started a 90s ad break"
+        ));
+
+        let bits_pu = json!({
+            "type": "power_up",
+            "bits": 200,
+            "user_name": "Supporter",
+            "power_up": { "type": "celebration" }
+        });
+        assert!(matches!(
+            notification_events("channel.bits.use", &bits_pu, now).as_slice(),
+            [ChatEvent::Event(ev)] if ev.kind == bks_platform::EventKind::Bits && ev.text.contains("200 bits")
+        ));
+        let bits_cheer = json!({ "type": "cheer", "bits": 100 });
+        assert!(notification_events("channel.bits.use", &bits_cheer, now).is_empty());
+
+        let goal = json!({
+            "id": "g-1",
+            "type": "follower",
+            "description": "Goal!",
+            "current_amount": 50,
+            "target_amount": 100
+        });
+        assert!(matches!(
+            notification_events("channel.goal.progress", &goal, now).as_slice(),
+            [ChatEvent::Activity(u)] if matches!(&u.activity, Some(StreamActivity::Goal(g)) if g.current_amount == 50)
+        ));
+
+        let charity = json!({
+            "campaign_id": "c-1",
+            "charity_name": "Good Cause",
+            "current_amount": { "value": 4000, "decimal_places": 2, "currency": "USD" },
+            "target_amount": { "value": 10000, "decimal_places": 2, "currency": "USD" }
+        });
+        assert!(matches!(
+            notification_events("channel.charity_campaign.progress", &charity, now).as_slice(),
+            [ChatEvent::Activity(u)] if matches!(&u.activity, Some(StreamActivity::Charity(c)) if c.current_value == 4000)
+        ));
+
+        assert!(matches!(
+            notification_events(
+                "channel.channel_points_custom_reward_redemption.add",
+                &json!({}),
+                now
+            )
+            .as_slice(),
+            [ChatEvent::RedemptionsChanged {
+                platform: Platform::Twitch
+            }]
+        ));
     }
 }

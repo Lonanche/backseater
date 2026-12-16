@@ -99,6 +99,9 @@ impl EventSink {
             Self::Hub { hub, signal } => {
                 if signal.is_closed() {
                     Err(())
+                } else if matches!(event, ChatEvent::LiveRefresh { .. }) {
+                    hub.notify_live_refresh();
+                    Ok(())
                 } else {
                     hub.publish(event);
                     Ok(())
@@ -118,6 +121,9 @@ impl EventSink {
                     Err(smol::channel::TrySendError::Closed(DeliveredEvent::live(
                         event,
                     )))
+                } else if matches!(event, ChatEvent::LiveRefresh { .. }) {
+                    hub.notify_live_refresh();
+                    Ok(())
                 } else {
                     hub.publish(event);
                     Ok(())
@@ -164,6 +170,7 @@ enum StateKey {
     ModStatus,
     ModFeed,
     Pin,
+    Activity(bks_core::Platform, bks_platform::ActivitySlot),
     Cosmetics(String),
     Deleted(String),
     Cleared(Option<String>),
@@ -183,6 +190,7 @@ impl StateKey {
                 | Self::ModStatus
                 | Self::ModFeed
                 | Self::Pin
+                | Self::Activity(_, _)
         )
     }
 }
@@ -194,7 +202,10 @@ struct Inner {
     events: broadcast::Sender<SourceEvent>,
 }
 
-pub(crate) struct SourceHub(Mutex<Inner>);
+pub(crate) struct SourceHub {
+    inner: Mutex<Inner>,
+    live_refresh: Notify,
+}
 
 impl SourceHub {
     pub fn new() -> Self {
@@ -203,12 +214,23 @@ impl SourceHub {
 
     fn with_capacity(capacity: usize) -> Self {
         let (events, _) = broadcast::channel(capacity);
-        Self(Mutex::new(Inner {
-            sequence: 0,
-            history: VecDeque::new(),
-            state: HashMap::new(),
-            events,
-        }))
+        Self {
+            inner: Mutex::new(Inner {
+                sequence: 0,
+                history: VecDeque::new(),
+                state: HashMap::new(),
+                events,
+            }),
+            live_refresh: Notify::new(),
+        }
+    }
+
+    pub(crate) fn notify_live_refresh(&self) {
+        self.live_refresh.notify_one();
+    }
+
+    pub(crate) async fn wait_live_refresh(&self) {
+        self.live_refresh.notified().await;
     }
 
     pub fn publish(&self, mut event: ChatEvent) {
@@ -230,6 +252,7 @@ impl SourceHub {
             ChatEvent::ModStatus { .. } => Some(StateKey::ModStatus),
             ChatEvent::ModFeed { .. } => Some(StateKey::ModFeed),
             ChatEvent::PinMessage { .. } | ChatEvent::UnpinMessage { .. } => Some(StateKey::Pin),
+            ChatEvent::Activity(ev) => Some(StateKey::Activity(ev.platform, ev.slot)),
             ChatEvent::Cosmetics(c) => Some(StateKey::Cosmetics(c.user_id.clone())),
             ChatEvent::DeleteMessage { message_id, .. } => {
                 Some(StateKey::Deleted(message_id.clone()))
@@ -241,11 +264,39 @@ impl SourceHub {
             }
             _ => None,
         };
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
+        let event_arc = if let ChatEvent::Activity(ev) = event.as_ref()
+            && ev.slot == bks_platform::ActivitySlot::SharedChat
+            && let Some(bks_platform::StreamActivity::SharedChat(sc)) = &ev.activity
+            && let Some(prev_src) = inner.state.get(&StateKey::Activity(ev.platform, ev.slot))
+            && let ChatEvent::Activity(prev_ev) = prev_src.event.as_ref()
+            && let Some(bks_platform::StreamActivity::SharedChat(prev_sc)) = &prev_ev.activity
+        {
+            let mut merged = sc.clone();
+            for p in &mut merged.participants {
+                if p.avatar_url.is_none()
+                    && let Some(old) = prev_sc
+                        .participants
+                        .iter()
+                        .find(|o| o.broadcaster_id == p.broadcaster_id)
+                {
+                    p.avatar_url = old.avatar_url.clone();
+                }
+            }
+            Arc::new(ChatEvent::Activity(Box::new(
+                bks_platform::ActivityUpdate {
+                    platform: ev.platform,
+                    slot: ev.slot,
+                    activity: Some(bks_platform::StreamActivity::SharedChat(merged)),
+                },
+            )))
+        } else {
+            event
+        };
         inner.sequence += 1;
         let event = SourceEvent {
             sequence: inner.sequence,
-            event,
+            event: event_arc,
         };
         if let Some(key) = key {
             inner.state.insert(key, event.clone());
@@ -264,7 +315,10 @@ impl SourceHub {
                     .state
                     .retain(|key, value| key.persistent() || value.sequence > through);
             }
-        } else if !matches!(&*event.event, ChatEvent::System(_) | ChatEvent::Notice(_)) {
+        } else if !matches!(
+            &*event.event,
+            ChatEvent::System(_) | ChatEvent::Notice(_) | ChatEvent::RedemptionsChanged { .. }
+        ) {
             // Routine notices have no historical flag and would create false
             // unread activity on join. Source errors remain visible in replay:
             // a failed connection must still explain itself to a later feed.
@@ -280,7 +334,7 @@ impl SourceHub {
     /// an event is either in the seed or the receiver, never lost between them.
     /// On lag, only unseen rows and state changes replay.
     pub fn subscribe(&self, after: u64) -> Subscription {
-        let inner = self.0.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         let mut seed: Vec<_> = inner
             .state
             .values()
@@ -321,6 +375,9 @@ mod tests {
             first_message: false,
             highlighted: false,
             historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
             reward_id: None,
             source: None,
         }))
@@ -485,5 +542,32 @@ mod tests {
         assert!(
             matches!(&*joined.seed[0].event, ChatEvent::Error(text) if text == "connection failed")
         );
+    }
+
+    #[tokio::test]
+    async fn live_refresh_wakes_poller_without_broadcasting_a_row() {
+        let hub = Arc::new(SourceHub::new());
+        let signal = Arc::new(CloseSignal::default());
+        let sink = EventSink::Hub {
+            hub: Arc::clone(&hub),
+            signal,
+        };
+        let mut sub = hub.subscribe(0);
+        let waiter = tokio::spawn({
+            let hub = Arc::clone(&hub);
+            async move { hub.wait_live_refresh().await }
+        });
+        tokio::task::yield_now().await;
+        sink.send(ChatEvent::LiveRefresh {
+            platform: Platform::Twitch,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sub.events.try_recv().is_err());
+        assert!(hub.subscribe(0).seed.is_empty());
     }
 }

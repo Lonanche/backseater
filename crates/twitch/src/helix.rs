@@ -62,6 +62,8 @@ struct HelixUserEmote {
 struct HelixUser {
     id: String,
     #[serde(default)]
+    login: String,
+    #[serde(default)]
     display_name: String,
     #[serde(default)]
     profile_image_url: String,
@@ -74,6 +76,7 @@ struct HelixUser {
 #[derive(Clone, Debug)]
 pub struct UserInfo {
     pub id: String,
+    pub login: String,
     pub display_name: String,
     pub profile_image_url: String,
     pub created_at: String,
@@ -193,6 +196,7 @@ impl Helix {
             .next()
             .map(|u| UserInfo {
                 id: u.id,
+                login: u.login,
                 display_name: u.display_name,
                 profile_image_url: u.profile_image_url,
                 created_at: u.created_at,
@@ -455,6 +459,70 @@ impl Helix {
     pub async fn remove_vip(&self, broadcaster: &str, target: &str) -> anyhow::Result<()> {
         self.set_role("channels/vips", false, broadcaster, target, "remove VIP")
             .await
+    }
+
+    /// Lists `broadcaster`'s channel moderators (`channel:manage:moderators`).
+    /// Twitch requires `broadcaster_id` to match the logged-in token user.
+    pub async fn moderators(&self, broadcaster: &str) -> anyhow::Result<Vec<Chatter>> {
+        self.role_members("moderation/moderators", broadcaster, "moderators")
+            .await
+    }
+
+    /// Lists `broadcaster`'s channel VIPs (`channel:manage:vips`). Twitch
+    /// requires `broadcaster_id` to match the logged-in token user.
+    pub async fn vips(&self, broadcaster: &str) -> anyhow::Result<Vec<Chatter>> {
+        self.role_members("channels/vips", broadcaster, "VIPs")
+            .await
+    }
+
+    async fn role_members(
+        &self,
+        endpoint: &str,
+        broadcaster: &str,
+        label: &str,
+    ) -> anyhow::Result<Vec<Chatter>> {
+        const MAX_ROLE_PAGES: usize = 50;
+        let broadcaster_id = self.user_id(broadcaster).await?;
+        if broadcaster_id != self.moderator_id {
+            anyhow::bail!("Twitch only lets the broadcaster list channel {label}");
+        }
+        let mut members = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_ROLE_PAGES {
+            let mut url = format!("{HELIX}/{endpoint}?broadcaster_id={broadcaster_id}&first=100");
+            if let Some(c) = &cursor {
+                url.push_str("&after=");
+                url.push_str(&bks_core::encode_url_component(c));
+            }
+            let resp = self
+                .send_get_with_ratelimit_retry(&url, &[], "listing channel roles")
+                .await?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::FORBIDDEN {
+                anyhow::bail!("Twitch only lets the broadcaster list channel {label}");
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                anyhow::bail!(
+                    "Twitch rejected the request (401) — log in again with Broadcaster \
+                     permissions (Settings → Account → Permissions)"
+                );
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("listing {label} failed ({status}): {body}");
+            }
+            let page: RoleMembersResponse = resp.json().await?;
+            members.extend(page.data);
+            cursor = page.pagination.cursor;
+            let Some(next) = cursor.as_ref() else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
+                break;
+            }
+        }
+        Ok(members)
     }
 
     /// Grants (`POST`) or revokes (`DELETE`) a role at `endpoint` (moderators /
@@ -848,6 +916,1128 @@ impl Helix {
         let resp = self.delete(url).send().await.context("unraid request")?;
         ensure_ok(resp, "unraid").await
     }
+
+    /// Updates the logged-in user's Twitch chat name color (`PUT /chat/color`).
+    /// Named colors work for all accounts; `#RRGGBB` requires Turbo/Prime.
+    pub async fn update_chat_color(&self, color: &str) -> anyhow::Result<()> {
+        let normalized = normalize_chat_color(color).map_err(anyhow::Error::msg)?;
+        let encoded = bks_core::encode_url_component(&normalized);
+        let url = format!(
+            "{HELIX}/chat/color?user_id={}&color={encoded}",
+            self.moderator_id
+        );
+        let resp = self.put(url).send().await.context("chat color request")?;
+        ensure_ok(resp, "chat color").await
+    }
+
+    /// Lists users blocked by the logged-in Twitch account (`GET /users/blocks`),
+    /// following pagination.
+    pub async fn blocked_users(&self) -> anyhow::Result<Vec<Chatter>> {
+        const MAX_BLOCK_PAGES: usize = 50;
+        let mut blocked = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
+        for _ in 0..MAX_BLOCK_PAGES {
+            let mut url = format!(
+                "{HELIX}/users/blocks?broadcaster_id={}&first=100",
+                self.moderator_id
+            );
+            if let Some(c) = &cursor {
+                url.push_str("&after=");
+                url.push_str(&bks_core::encode_url_component(c));
+            }
+            let resp = self
+                .send_get_with_ratelimit_retry(&url, &[], "listing blocked users")
+                .await?;
+            if !resp.status().is_success() {
+                return ensure_ok(resp, "list blocked users")
+                    .await
+                    .map(|()| Vec::new());
+            }
+            let page: RoleMembersResponse = resp.json().await?;
+            blocked.extend(page.data);
+            cursor = page.pagination.cursor;
+            let Some(next) = cursor.as_ref() else {
+                break;
+            };
+            if !seen_cursors.insert(next.clone()) {
+                break;
+            }
+        }
+        Ok(blocked)
+    }
+
+    /// Blocks `target` on the logged-in Twitch account (`PUT /users/blocks`),
+    /// returning the target's numeric user id.
+    pub async fn block_user(&self, target: &str) -> anyhow::Result<String> {
+        let target_id = self.user_id(target).await?;
+        if target_id == self.moderator_id {
+            anyhow::bail!("you cannot block yourself");
+        }
+        let url = format!("{HELIX}/users/blocks?target_user_id={target_id}&source_context=chat");
+        let resp = self.put(url).send().await.context("block request")?;
+        ensure_ok(resp, "block").await?;
+        Ok(target_id)
+    }
+
+    /// Unblocks `target` on the logged-in Twitch account (`DELETE /users/blocks`),
+    /// returning the target's numeric user id.
+    pub async fn unblock_user(&self, target: &str) -> anyhow::Result<String> {
+        let target_id = self.user_id(target).await?;
+        let url = format!("{HELIX}/users/blocks?target_user_id={target_id}");
+        let resp = self.delete(url).send().await.context("unblock request")?;
+        ensure_ok(resp, "unblock").await?;
+        Ok(target_id)
+    }
+
+    /// Sends a whisper to `target` from the logged-in Twitch account
+    /// (`POST /whispers`, requires `user:manage:whispers` + verified phone).
+    pub async fn send_whisper(&self, target: &str, message: &str) -> anyhow::Result<UserInfo> {
+        let message = message.trim();
+        if message.is_empty() {
+            anyhow::bail!("whisper message cannot be empty");
+        }
+        let info = self.user_info(target).await?;
+        if info.id == self.moderator_id {
+            anyhow::bail!("you cannot whisper yourself");
+        }
+        let url = format!(
+            "{HELIX}/whispers?from_user_id={}&to_user_id={}",
+            self.moderator_id, info.id
+        );
+        let resp = self
+            .post(url)
+            .json(&serde_json::json!({ "message": message }))
+            .send()
+            .await
+            .context("whisper request")?;
+        ensure_ok(resp, "whisper").await?;
+        Ok(info)
+    }
+
+    /// Batch-fetches public user profiles for up to 100 numeric ids per request
+    /// (`GET /helix/users?id=...`).
+    pub async fn users_by_ids(&self, ids: &[String]) -> anyhow::Result<Vec<UserInfo>> {
+        let mut out = Vec::new();
+        for chunk in ids.chunks(100) {
+            let query: Vec<(&str, &str)> = chunk.iter().map(|id| ("id", id.as_str())).collect();
+            if query.is_empty() {
+                continue;
+            }
+            let resp: UsersResponse = self
+                .send_get_with_ratelimit_retry(
+                    &format!("{HELIX}/users"),
+                    &query,
+                    "fetching users by id",
+                )
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            for u in resp.data {
+                out.push(UserInfo {
+                    id: u.id,
+                    login: u.login,
+                    display_name: u.display_name,
+                    profile_image_url: u.profile_image_url,
+                    created_at: u.created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches the active Shared Chat session for `broadcaster_id` (`GET
+    /// /helix/shared_chat/session`), resolving each participant's login, display
+    /// name, and avatar via `/helix/users`.
+    pub async fn shared_chat_session(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Option<bks_platform::SharedChatActivity>> {
+        let resp: SharedChatSessionResponse = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/shared_chat/session"),
+                &[("broadcaster_id", broadcaster_id)],
+                "fetching shared chat session",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let Some(session) = resp.data.into_iter().next() else {
+            return Ok(None);
+        };
+        if session.session_id.is_empty() || session.participants.is_empty() {
+            return Ok(None);
+        }
+        let ids: Vec<String> = session
+            .participants
+            .iter()
+            .map(|p| p.broadcaster_id.clone())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let profiles = self.users_by_ids(&ids).await.unwrap_or_default();
+        Ok(Some(build_shared_chat_activity(session, &profiles)))
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SharedChatSessionResponse {
+    #[serde(default)]
+    data: Vec<SharedChatSessionData>,
+}
+
+#[derive(Default, Deserialize)]
+struct SharedChatSessionData {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    host_broadcaster_id: String,
+    #[serde(default)]
+    participants: Vec<SharedChatParticipantId>,
+}
+
+#[derive(Default, Deserialize)]
+struct SharedChatParticipantId {
+    #[serde(default)]
+    broadcaster_id: String,
+}
+
+fn build_shared_chat_activity(
+    session: SharedChatSessionData,
+    profiles: &[UserInfo],
+) -> bks_platform::SharedChatActivity {
+    let mut participants: Vec<bks_platform::SharedChatParticipant> = session
+        .participants
+        .into_iter()
+        .filter(|p| !p.broadcaster_id.is_empty())
+        .map(|p| {
+            let prof = profiles.iter().find(|u| u.id == p.broadcaster_id);
+            let login = prof
+                .map(|u| u.login.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| p.broadcaster_id.clone());
+            let display_name = prof
+                .map(|u| u.display_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| login.clone());
+            let avatar_url = prof
+                .map(|u| u.profile_image_url.clone())
+                .filter(|s| !s.is_empty());
+            let is_host = p.broadcaster_id == session.host_broadcaster_id;
+            bks_platform::SharedChatParticipant {
+                broadcaster_id: p.broadcaster_id,
+                login,
+                display_name,
+                avatar_url,
+                is_host,
+            }
+        })
+        .collect();
+    participants.sort_by_key(|p| !p.is_host);
+    bks_platform::SharedChatActivity {
+        session_id: session.session_id,
+        host_broadcaster_id: session.host_broadcaster_id,
+        participants,
+    }
+}
+
+impl Helix {
+    /// Fetches the latest poll for `broadcaster_id` (`GET /helix/polls`), returning
+    /// `Some` when one is currently active.
+    pub async fn active_poll(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Option<bks_platform::PollActivity>> {
+        let resp: HelixDataResponse<HelixPoll> = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/polls"),
+                &[("broadcaster_id", broadcaster_id), ("first", "1")],
+                "fetching polls",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp
+            .data
+            .into_iter()
+            .next()
+            .map(HelixPoll::into_activity)
+            .filter(|p| p.status == bks_platform::PollStatus::Active))
+    }
+
+    /// Creates a Twitch poll (`POST /helix/polls`, `channel:manage:polls`).
+    pub async fn create_poll(
+        &self,
+        broadcaster_id: &str,
+        title: &str,
+        choices: &[String],
+        duration_secs: u32,
+        channel_points_per_vote: Option<u64>,
+    ) -> anyhow::Result<bks_platform::PollActivity> {
+        let title = title.trim();
+        anyhow::ensure!(!title.is_empty(), "poll title cannot be empty");
+        anyhow::ensure!(
+            (2..=5).contains(&choices.len()),
+            "polls require 2 to 5 choices"
+        );
+        anyhow::ensure!(
+            (15..=1800).contains(&duration_secs),
+            "poll duration must be 15–1800 seconds"
+        );
+        let choice_objs: Vec<serde_json::Value> = choices
+            .iter()
+            .map(|c| serde_json::json!({ "title": c.trim() }))
+            .collect();
+        let mut body = serde_json::json!({
+            "broadcaster_id": broadcaster_id,
+            "title": title,
+            "choices": choice_objs,
+            "duration": duration_secs,
+        });
+        if let Some(pts) = channel_points_per_vote
+            && pts > 0
+        {
+            body["channel_points_voting_enabled"] = serde_json::json!(true);
+            body["channel_points_per_vote"] = serde_json::json!(pts);
+        }
+        let resp = self.patch_or_post_poll(true, body, "creating poll").await?;
+        Ok(resp)
+    }
+
+    /// Ends or archives a Twitch poll (`PATCH /helix/polls`).
+    pub async fn end_poll(
+        &self,
+        broadcaster_id: &str,
+        poll_id: &str,
+        archive: bool,
+    ) -> anyhow::Result<bks_platform::PollActivity> {
+        let status = if archive { "ARCHIVED" } else { "TERMINATED" };
+        let body = serde_json::json!({
+            "broadcaster_id": broadcaster_id,
+            "id": poll_id,
+            "status": status,
+        });
+        self.patch_or_post_poll(false, body, "ending poll").await
+    }
+
+    async fn patch_or_post_poll(
+        &self,
+        is_post: bool,
+        body: serde_json::Value,
+        action: &str,
+    ) -> anyhow::Result<bks_platform::PollActivity> {
+        let url = format!("{HELIX}/polls");
+        let req = if is_post {
+            self.post(url)
+        } else {
+            self.client
+                .patch(url)
+                .header("Client-Id", &self.client_id)
+                .bearer_auth(&self.access_token)
+        };
+        let resp = req.json(&body).send().await.context(action.to_string())?;
+        if !resp.status().is_success() {
+            ensure_ok(resp, action).await?;
+            unreachable!();
+        }
+        let parsed: HelixDataResponse<HelixPoll> = resp.json().await?;
+        parsed
+            .data
+            .into_iter()
+            .next()
+            .map(HelixPoll::into_activity)
+            .ok_or_else(|| anyhow!("Twitch returned no poll"))
+    }
+
+    /// Fetches the latest prediction for `broadcaster_id` (`GET /helix/predictions`),
+    /// returning `Some` when one is currently active or locked.
+    pub async fn active_prediction(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Option<bks_platform::PredictionActivity>> {
+        let resp: HelixDataResponse<HelixPrediction> = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/predictions"),
+                &[("broadcaster_id", broadcaster_id), ("first", "1")],
+                "fetching predictions",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp
+            .data
+            .into_iter()
+            .next()
+            .map(HelixPrediction::into_activity)
+            .filter(|p| {
+                matches!(
+                    p.status,
+                    bks_platform::PredictionStatus::Active | bks_platform::PredictionStatus::Locked
+                )
+            }))
+    }
+
+    /// Creates a Twitch prediction (`POST /helix/predictions`).
+    pub async fn create_prediction(
+        &self,
+        broadcaster_id: &str,
+        title: &str,
+        outcomes: &[String],
+        prediction_window_secs: u32,
+    ) -> anyhow::Result<bks_platform::PredictionActivity> {
+        let title = title.trim();
+        anyhow::ensure!(!title.is_empty(), "prediction title cannot be empty");
+        anyhow::ensure!(
+            (2..=10).contains(&outcomes.len()),
+            "predictions require 2 to 10 outcomes"
+        );
+        anyhow::ensure!(
+            (30..=1800).contains(&prediction_window_secs),
+            "prediction window must be 30–1800 seconds"
+        );
+        let outcome_objs: Vec<serde_json::Value> = outcomes
+            .iter()
+            .map(|o| serde_json::json!({ "title": o.trim() }))
+            .collect();
+        let body = serde_json::json!({
+            "broadcaster_id": broadcaster_id,
+            "title": title,
+            "outcomes": outcome_objs,
+            "prediction_window": prediction_window_secs,
+        });
+        self.send_prediction_write(true, body, "creating prediction")
+            .await
+    }
+
+    /// Locks, resolves, or cancels a Twitch prediction (`PATCH /helix/predictions`).
+    pub async fn update_prediction(
+        &self,
+        broadcaster_id: &str,
+        prediction_id: &str,
+        status: &str,
+        winning_outcome_id: Option<&str>,
+    ) -> anyhow::Result<bks_platform::PredictionActivity> {
+        let mut body = serde_json::json!({
+            "broadcaster_id": broadcaster_id,
+            "id": prediction_id,
+            "status": status,
+        });
+        if let Some(win) = winning_outcome_id {
+            body["winning_outcome_id"] = serde_json::json!(win);
+        }
+        self.send_prediction_write(false, body, "updating prediction")
+            .await
+    }
+
+    async fn send_prediction_write(
+        &self,
+        is_post: bool,
+        body: serde_json::Value,
+        action: &str,
+    ) -> anyhow::Result<bks_platform::PredictionActivity> {
+        let url = format!("{HELIX}/predictions");
+        let req = if is_post {
+            self.post(url)
+        } else {
+            self.client
+                .patch(url)
+                .header("Client-Id", &self.client_id)
+                .bearer_auth(&self.access_token)
+        };
+        let resp = req.json(&body).send().await.context(action.to_string())?;
+        if !resp.status().is_success() {
+            ensure_ok(resp, action).await?;
+            unreachable!();
+        }
+        let parsed: HelixDataResponse<HelixPrediction> = resp.json().await?;
+        parsed
+            .data
+            .into_iter()
+            .next()
+            .map(HelixPrediction::into_activity)
+            .ok_or_else(|| anyhow!("Twitch returned no prediction"))
+    }
+
+    /// Updates the stream title (`PATCH /helix/channels`, `channel:manage:broadcast`).
+    pub async fn update_channel_title(
+        &self,
+        broadcaster_id: &str,
+        title: &str,
+    ) -> anyhow::Result<()> {
+        let title = title.trim();
+        anyhow::ensure!(!title.is_empty(), "stream title cannot be empty");
+        let url = format!("{HELIX}/channels?broadcaster_id={broadcaster_id}");
+        let resp = self
+            .client
+            .patch(url)
+            .header("Client-Id", &self.client_id)
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({ "title": title }))
+            .send()
+            .await
+            .context("updating stream title")?;
+        ensure_ok(resp, "update title").await
+    }
+
+    /// Searches Twitch categories (`GET /helix/search/categories`) returning
+    /// `(id, name)` for the best match (exact case-insensitive match preferred).
+    pub async fn search_category(&self, query: &str) -> anyhow::Result<Option<(String, String)>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let resp: HelixDataResponse<HelixCategory> = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/search/categories"),
+                &[("query", query), ("first", "5")],
+                "searching categories",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let chosen = resp
+            .data
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(query))
+            .or_else(|| resp.data.first())
+            .map(|c| (c.id.clone(), c.name.clone()));
+        Ok(chosen)
+    }
+
+    /// Updates the stream category/game (`PATCH /helix/channels`,
+    /// `channel:manage:broadcast`). `"none"` or `"clear"` clears the category.
+    pub async fn update_channel_game(
+        &self,
+        broadcaster_id: &str,
+        query: &str,
+    ) -> anyhow::Result<String> {
+        let trimmed = query.trim();
+        let (game_id, canonical) = if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("clear")
+        {
+            (String::new(), "No category".to_string())
+        } else {
+            self.search_category(trimmed)
+                .await?
+                .ok_or_else(|| anyhow!("no Twitch category matching '{trimmed}'"))?
+        };
+        let url = format!("{HELIX}/channels?broadcaster_id={broadcaster_id}");
+        let resp = self
+            .client
+            .patch(url)
+            .header("Client-Id", &self.client_id)
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({ "game_id": game_id }))
+            .send()
+            .await
+            .context("updating stream category")?;
+        ensure_ok(resp, "update category").await?;
+        Ok(canonical)
+    }
+
+    /// Creates a VOD stream marker (`POST /helix/streams/markers`), returning its
+    /// `position_seconds` offset into the broadcast.
+    pub async fn create_stream_marker(
+        &self,
+        broadcaster_id: &str,
+        description: Option<&str>,
+    ) -> anyhow::Result<u64> {
+        let mut body = serde_json::json!({ "user_id": broadcaster_id });
+        if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+            let clipped: String = desc.chars().take(140).collect();
+            body["description"] = serde_json::json!(clipped);
+        }
+        let resp = self
+            .post(format!("{HELIX}/streams/markers"))
+            .json(&body)
+            .send()
+            .await
+            .context("creating stream marker")?;
+        if !resp.status().is_success() {
+            ensure_ok(resp, "create marker").await?;
+            unreachable!();
+        }
+        let parsed: HelixDataResponse<HelixMarker> = resp.json().await?;
+        Ok(parsed
+            .data
+            .into_iter()
+            .next()
+            .map_or(0, |m| m.position_seconds))
+    }
+
+    /// Runs a commercial break (`POST /helix/channels/commercial`,
+    /// `channel:edit:commercial`). Returns the commercial duration in seconds.
+    pub async fn start_commercial(&self, broadcaster_id: &str, length: u32) -> anyhow::Result<u32> {
+        validate_commercial_length(length)?;
+        let resp = self
+            .post(format!("{HELIX}/channels/commercial"))
+            .json(&serde_json::json!({
+                "broadcaster_id": broadcaster_id,
+                "length": length,
+            }))
+            .send()
+            .await
+            .context("starting commercial")?;
+        if !resp.status().is_success() {
+            ensure_ok(resp, "commercial").await?;
+            unreachable!();
+        }
+        let parsed: HelixDataResponse<HelixCommercial> = resp.json().await?;
+        Ok(parsed
+            .data
+            .into_iter()
+            .next()
+            .map_or(length, |c| c.length.max(1)))
+    }
+
+    /// Creates a clip of the live stream (`POST /helix/clips`, `clips:edit`),
+    /// returning the clip edit URL.
+    pub async fn create_clip(&self, broadcaster_id: &str) -> anyhow::Result<String> {
+        let resp = self
+            .post(format!("{HELIX}/clips?broadcaster_id={broadcaster_id}"))
+            .send()
+            .await
+            .context("creating clip")?;
+        if !resp.status().is_success() {
+            ensure_ok(resp, "create clip").await?;
+            unreachable!();
+        }
+        let parsed: HelixDataResponse<HelixClip> = resp.json().await?;
+        parsed
+            .data
+            .into_iter()
+            .next()
+            .map(|c| c.edit_url)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| anyhow!("Twitch returned no clip URL"))
+    }
+
+    /// Lists all `UNFULFILLED` Channel Points redemptions across the channel's
+    /// custom rewards (`channel:manage:redemptions`), sorted newest-first.
+    pub async fn pending_redemptions(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Vec<CustomRewardRedemption>> {
+        let rewards_resp = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/channel_points/custom_rewards"),
+                &[
+                    ("broadcaster_id", broadcaster_id),
+                    ("only_manageable_rewards", "true"),
+                ],
+                "fetching custom rewards",
+            )
+            .await?;
+        if !rewards_resp.status().is_success() {
+            ensure_ok(rewards_resp, "fetching custom rewards").await?;
+            unreachable!();
+        }
+        let rewards: HelixDataResponse<HelixCustomReward> = rewards_resp.json().await?;
+        let mut all = Vec::new();
+        for reward in rewards.data {
+            let resp = self
+                .send_get_with_ratelimit_retry(
+                    &format!("{HELIX}/channel_points/custom_rewards/redemptions"),
+                    &[
+                        ("broadcaster_id", broadcaster_id),
+                        ("reward_id", &reward.id),
+                        ("status", "UNFULFILLED"),
+                        ("first", "50"),
+                    ],
+                    "fetching pending redemptions",
+                )
+                .await;
+            let Ok(resp) = resp else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(parsed) = resp.json::<HelixDataResponse<HelixRedemption>>().await else {
+                continue;
+            };
+            for r in parsed.data {
+                all.push(CustomRewardRedemption {
+                    id: r.id,
+                    reward_id: reward.id.clone(),
+                    reward_title: if r.reward.title.is_empty() {
+                        reward.title.clone()
+                    } else {
+                        r.reward.title
+                    },
+                    reward_cost: if r.reward.cost == 0 {
+                        reward.cost
+                    } else {
+                        r.reward.cost
+                    },
+                    user_login: r.user_login,
+                    user_name: r.user_name,
+                    user_input: r.user_input,
+                    status: r.status,
+                    redeemed_at: r.redeemed_at,
+                });
+            }
+        }
+        all.sort_by(|a, b| b.redeemed_at.cmp(&a.redeemed_at));
+        Ok(all)
+    }
+
+    /// Marks one custom reward redemption `FULFILLED` or `CANCELED` (refund).
+    pub async fn update_redemption_status(
+        &self,
+        broadcaster_id: &str,
+        reward_id: &str,
+        redemption_id: &str,
+        fulfill: bool,
+    ) -> anyhow::Result<()> {
+        let status = if fulfill { "FULFILLED" } else { "CANCELED" };
+        let url = format!(
+            "{HELIX}/channel_points/custom_rewards/redemptions?broadcaster_id={broadcaster_id}&reward_id={reward_id}&id={redemption_id}"
+        );
+        let resp = self
+            .client
+            .patch(url)
+            .header("Client-Id", &self.client_id)
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({ "status": status }))
+            .send()
+            .await
+            .context("updating redemption status")?;
+        ensure_ok(resp, "update redemption").await
+    }
+
+    /// Fetches the channel's first active creator goal (`GET /helix/goals`).
+    pub async fn creator_goal(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Option<bks_platform::GoalActivity>> {
+        let resp: HelixDataResponse<HelixGoal> = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/goals"),
+                &[("broadcaster_id", broadcaster_id)],
+                "fetching creator goals",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp.data.into_iter().next().map(HelixGoal::into_activity))
+    }
+
+    /// Fetches the active charity campaign (`GET /helix/charity/campaigns`).
+    pub async fn charity_campaign(
+        &self,
+        broadcaster_id: &str,
+    ) -> anyhow::Result<Option<bks_platform::CharityActivity>> {
+        let resp: HelixDataResponse<HelixCharityCampaign> = self
+            .send_get_with_ratelimit_retry(
+                &format!("{HELIX}/charity/campaigns"),
+                &[("broadcaster_id", broadcaster_id)],
+                "fetching charity campaign",
+            )
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp
+            .data
+            .into_iter()
+            .next()
+            .filter(|c| !c.id.is_empty())
+            .map(HelixCharityCampaign::into_activity))
+    }
+}
+
+/// Validates allowed Twitch commercial lengths (`30`, `60`, `90`, `120`, `150`, `180`).
+pub fn validate_commercial_length(length: u32) -> anyhow::Result<u32> {
+    anyhow::ensure!(
+        matches!(length, 30 | 60 | 90 | 120 | 150 | 180),
+        "commercial length must be 30, 60, 90, 120, 150, or 180 seconds"
+    );
+    Ok(length)
+}
+
+/// A Channel Points custom reward redemption for the Stream Tools queue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomRewardRedemption {
+    pub id: String,
+    pub reward_id: String,
+    pub reward_title: String,
+    pub reward_cost: u64,
+    pub user_login: String,
+    pub user_name: String,
+    pub user_input: String,
+    pub status: String,
+    pub redeemed_at: String,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixCategory {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixMarker {
+    #[serde(default)]
+    position_seconds: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixCommercial {
+    #[serde(default)]
+    length: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixClip {
+    #[serde(default)]
+    edit_url: String,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixCustomReward {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    cost: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixRedemptionReward {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    cost: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixRedemption {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    user_login: String,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    user_input: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    redeemed_at: String,
+    #[serde(default)]
+    reward: HelixRedemptionReward,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixGoal {
+    #[serde(default)]
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    current_amount: u64,
+    #[serde(default)]
+    target_amount: u64,
+}
+
+impl HelixGoal {
+    fn into_activity(self) -> bks_platform::GoalActivity {
+        bks_platform::GoalActivity {
+            id: self.id,
+            kind: self.kind,
+            description: self.description,
+            current_amount: self.current_amount,
+            target_amount: self.target_amount,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct HelixMoneyAmount {
+    #[serde(default)]
+    value: u64,
+    #[serde(default)]
+    decimal_places: u32,
+    #[serde(default)]
+    currency: String,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixCharityCampaign {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    charity_name: String,
+    #[serde(default)]
+    charity_description: String,
+    #[serde(default)]
+    current_amount: HelixMoneyAmount,
+    #[serde(default)]
+    target_amount: Option<HelixMoneyAmount>,
+}
+
+impl HelixCharityCampaign {
+    fn into_activity(self) -> bks_platform::CharityActivity {
+        bks_platform::CharityActivity {
+            id: self.id,
+            charity_name: self.charity_name,
+            description: self.charity_description,
+            current_value: self.current_amount.value,
+            decimal_places: self.current_amount.decimal_places,
+            currency: self.current_amount.currency,
+            target_value: self.target_amount.map(|t| t.value).filter(|&v| v > 0),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct HelixDataResponse<T> {
+    #[serde(default)]
+    data: Vec<T>,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixPoll {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    broadcaster_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    choices: Vec<HelixPollChoice>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    channel_points_voting_enabled: bool,
+    #[serde(default)]
+    channel_points_per_vote: u64,
+    #[serde(default)]
+    started_at: String,
+    #[serde(default)]
+    duration: i64,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixPollChoice {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    votes: u64,
+    #[serde(default)]
+    channel_points_votes: u64,
+    #[serde(default)]
+    bits_votes: u64,
+}
+
+impl HelixPoll {
+    fn into_activity(self) -> bks_platform::PollActivity {
+        let status = match self.status.to_ascii_uppercase().as_str() {
+            "COMPLETED" => bks_platform::PollStatus::Completed,
+            "TERMINATED" => bks_platform::PollStatus::Terminated,
+            "ARCHIVED" => bks_platform::PollStatus::Archived,
+            "MODERATED" => bks_platform::PollStatus::Moderated,
+            "INVALID" => bks_platform::PollStatus::Invalid,
+            _ => bks_platform::PollStatus::Active,
+        };
+        let started_at = bks_core::parse_rfc3339(&self.started_at);
+        let ends_at = started_at.map(|s| s + chrono::Duration::seconds(self.duration.max(0)));
+        bks_platform::PollActivity {
+            id: self.id,
+            broadcaster_id: self.broadcaster_id,
+            title: self.title,
+            choices: self
+                .choices
+                .into_iter()
+                .map(|c| bks_platform::PollChoice {
+                    id: c.id,
+                    title: c.title,
+                    votes: c.votes,
+                    channel_points_votes: c.channel_points_votes,
+                    bits_votes: c.bits_votes,
+                })
+                .collect(),
+            status,
+            channel_points_voting_enabled: self.channel_points_voting_enabled,
+            channel_points_per_vote: self.channel_points_per_vote,
+            started_at,
+            ends_at,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct HelixPrediction {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    broadcaster_id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    outcomes: Vec<HelixPredictionOutcome>,
+    #[serde(default)]
+    winning_outcome_id: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    prediction_window: i64,
+    #[serde(default)]
+    ended_at: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct HelixPredictionOutcome {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    color: String,
+    #[serde(default)]
+    users: u64,
+    #[serde(default)]
+    channel_points: u64,
+}
+
+impl HelixPrediction {
+    fn into_activity(self) -> bks_platform::PredictionActivity {
+        let status = match self.status.to_ascii_uppercase().as_str() {
+            "LOCKED" => bks_platform::PredictionStatus::Locked,
+            "RESOLVED" => bks_platform::PredictionStatus::Resolved,
+            "CANCELED" | "CANCELLED" => bks_platform::PredictionStatus::Canceled,
+            _ => bks_platform::PredictionStatus::Active,
+        };
+        let created_at = bks_core::parse_rfc3339(&self.created_at);
+        let locks_at =
+            created_at.map(|s| s + chrono::Duration::seconds(self.prediction_window.max(0)));
+        let ended_at = self.ended_at.as_deref().and_then(bks_core::parse_rfc3339);
+        bks_platform::PredictionActivity {
+            id: self.id,
+            broadcaster_id: self.broadcaster_id,
+            title: self.title,
+            outcomes: self
+                .outcomes
+                .into_iter()
+                .enumerate()
+                .map(|(ix, o)| bks_platform::PredictionOutcome {
+                    id: o.id,
+                    title: o.title,
+                    color: if o.color.is_empty() {
+                        if ix % 2 == 0 { "BLUE" } else { "PINK" }.to_string()
+                    } else {
+                        o.color.to_ascii_uppercase()
+                    },
+                    users: o.users,
+                    channel_points: o.channel_points,
+                })
+                .collect(),
+            winning_outcome_id: self.winning_outcome_id.filter(|s| !s.is_empty()),
+            status,
+            locks_at,
+            ended_at,
+        }
+    }
+}
+
+/// Fetches the channel's active poll, if any (own-channel / poll-scope gated).
+pub async fn fetch_active_poll(
+    auth: &crate::EventsubAuth,
+    broadcaster_id: &str,
+) -> anyhow::Result<Option<bks_platform::PollActivity>> {
+    let helix = Helix::new(
+        auth.client_id.clone(),
+        auth.token.clone(),
+        auth.user_id.clone(),
+    );
+    helix.active_poll(broadcaster_id).await
+}
+
+/// Fetches the channel's active/locked prediction, if any.
+pub async fn fetch_active_prediction(
+    auth: &crate::EventsubAuth,
+    broadcaster_id: &str,
+) -> anyhow::Result<Option<bks_platform::PredictionActivity>> {
+    let helix = Helix::new(
+        auth.client_id.clone(),
+        auth.token.clone(),
+        auth.user_id.clone(),
+    );
+    helix.active_prediction(broadcaster_id).await
+}
+
+/// Standard Twitch chat name colors (canonical Helix snake_case name + RGB).
+pub const TWITCH_CHAT_COLORS: &[(&str, u32)] = &[
+    ("blue", 0x0000FF),
+    ("blue_violet", 0x8A2BE2),
+    ("cadet_blue", 0x5F9EA0),
+    ("chocolate", 0xD2691E),
+    ("coral", 0xFF7F50),
+    ("dodger_blue", 0x1E90FF),
+    ("firebrick", 0xB22222),
+    ("golden_rod", 0xDAA520),
+    ("green", 0x008000),
+    ("hot_pink", 0xFF69B4),
+    ("orange_red", 0xFF4500),
+    ("red", 0xFF0000),
+    ("sea_green", 0x2E8B57),
+    ("spring_green", 0x00FF7F),
+    ("yellow_green", 0x9ACD32),
+];
+
+/// Validates and canonicalizes a Twitch `/color` argument into either a
+/// standard Helix snake_case color name or `#RRGGBB` (Turbo/Prime).
+pub fn normalize_chat_color(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(format!("#{}", hex.to_ascii_uppercase()));
+        }
+        return Err("hex colors must use #RRGGBB format".to_string());
+    }
+    let key: String = trimmed
+        .chars()
+        .filter(|c| *c != '_' && *c != ' ')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if let Some((canonical, _)) = TWITCH_CHAT_COLORS.iter().find(|(name, _)| {
+        let mut norm = name.chars().filter(|c| *c != '_');
+        let mut input_chars = key.chars();
+        loop {
+            match (norm.next(), input_chars.next()) {
+                (Some(a), Some(b)) if a == b => {}
+                (None, None) => break true,
+                _ => break false,
+            }
+        }
+    }) {
+        return Ok((*canonical).to_string());
+    }
+    Err("use a standard Twitch color (e.g. blue, dodger_blue) or #RRGGBB (Turbo/Prime)".to_string())
+}
+
+#[derive(Deserialize)]
+struct RoleMembersResponse {
+    #[serde(default)]
+    data: Vec<Chatter>,
+    #[serde(default)]
+    pagination: Pagination,
 }
 
 #[derive(Deserialize)]
@@ -860,14 +2050,14 @@ struct ChattersResponse {
     total: u64,
 }
 
-/// One user connected to a channel's chat, from `GET /chat/chatters`.
+/// One user connected to a channel's chat or block list.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Chatter {
     #[serde(default)]
     pub user_id: String,
     #[serde(default)]
     pub user_login: String,
-    #[serde(default)]
+    #[serde(default, alias = "display_name")]
     pub user_name: String,
 }
 
@@ -1018,6 +2208,9 @@ impl PinnedChat {
             first_message: false,
             highlighted: false,
             historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
             reward_id: None,
             source: None,
         }
@@ -1051,6 +2244,46 @@ pub async fn fetch_pinned_message(
     }))
 }
 
+/// Convenience wrapper for the bridge's background seed task: fetches the
+/// channel's active Shared Chat session if one exists.
+pub async fn fetch_shared_chat_session(
+    auth: &crate::EventsubAuth,
+    broadcaster_id: &str,
+) -> anyhow::Result<Option<bks_platform::SharedChatActivity>> {
+    let helix = Helix::new(
+        auth.client_id.clone(),
+        auth.token.clone(),
+        auth.user_id.clone(),
+    );
+    helix.shared_chat_session(broadcaster_id).await
+}
+
+/// Fetches the channel's active creator goal, if any (`channel:read:goals`).
+pub async fn fetch_creator_goal(
+    auth: &crate::EventsubAuth,
+    broadcaster_id: &str,
+) -> anyhow::Result<Option<bks_platform::GoalActivity>> {
+    let helix = Helix::new(
+        auth.client_id.clone(),
+        auth.token.clone(),
+        auth.user_id.clone(),
+    );
+    helix.creator_goal(broadcaster_id).await
+}
+
+/// Fetches the channel's active charity campaign, if any (`channel:read:charity`).
+pub async fn fetch_charity_campaign(
+    auth: &crate::EventsubAuth,
+    broadcaster_id: &str,
+) -> anyhow::Result<Option<bks_platform::CharityActivity>> {
+    let helix = Helix::new(
+        auth.client_id.clone(),
+        auth.token.clone(),
+        auth.user_id.clone(),
+    );
+    helix.charity_campaign(broadcaster_id).await
+}
+
 /// Turns a non-2xx Helix response into an error carrying its body (Helix puts a
 /// useful `message` field there), so failures aren't just "400 Bad Request".
 async fn ensure_ok(resp: reqwest::Response, action: &str) -> anyhow::Result<()> {
@@ -1076,4 +2309,149 @@ fn ratelimit_delay(headers: &reqwest::header::HeaderMap) -> std::time::Duration 
         .map(|d| d.as_secs())
         .unwrap_or(0);
     std::time::Duration::from_secs(reset.saturating_sub(now).clamp(1, 10))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_chat_color_accepts_names_aliases_and_hex() {
+        assert_eq!(normalize_chat_color("blue").as_deref(), Ok("blue"));
+        assert_eq!(
+            normalize_chat_color("BlueViolet").as_deref(),
+            Ok("blue_violet")
+        );
+        assert_eq!(
+            normalize_chat_color("goldenrod").as_deref(),
+            Ok("golden_rod")
+        );
+        assert_eq!(
+            normalize_chat_color("golden_rod").as_deref(),
+            Ok("golden_rod")
+        );
+        assert_eq!(
+            normalize_chat_color("dodger_blue").as_deref(),
+            Ok("dodger_blue")
+        );
+        assert_eq!(normalize_chat_color("#9146ff").as_deref(), Ok("#9146FF"));
+        assert!(normalize_chat_color("#fff").is_err());
+        assert!(normalize_chat_color("chartreuse").is_err());
+    }
+
+    #[test]
+    fn shared_chat_session_merges_profiles_and_sorts_host_first() {
+        let resp: SharedChatSessionResponse = serde_json::from_value(serde_json::json!({
+            "data": [{
+                "session_id": "s-1",
+                "host_broadcaster_id": "10",
+                "participants": [
+                    { "broadcaster_id": "20" },
+                    { "broadcaster_id": "10" }
+                ]
+            }]
+        }))
+        .unwrap();
+        let profiles = vec![
+            UserInfo {
+                id: "10".into(),
+                login: "host".into(),
+                display_name: "Host".into(),
+                profile_image_url: "https://cdn/host.png".into(),
+                created_at: String::new(),
+            },
+            UserInfo {
+                id: "20".into(),
+                login: "guest".into(),
+                display_name: "Guest".into(),
+                profile_image_url: "https://cdn/guest.png".into(),
+                created_at: String::new(),
+            },
+        ];
+        let act = build_shared_chat_activity(resp.data.into_iter().next().unwrap(), &profiles);
+        assert_eq!(act.session_id, "s-1");
+        assert!(act.participants[0].is_host);
+        assert_eq!(act.participants[0].login, "host");
+        assert_eq!(
+            act.participants[1].avatar_url.as_deref(),
+            Some("https://cdn/guest.png")
+        );
+    }
+
+    #[test]
+    fn poll_and_prediction_helix_json_parse() {
+        let poll_resp: HelixDataResponse<HelixPoll> = serde_json::from_value(serde_json::json!({
+            "data": [{
+                "id": "p1",
+                "broadcaster_id": "42",
+                "title": "Win?",
+                "status": "ACTIVE",
+                "duration": 120,
+                "started_at": "2025-01-01T00:00:00Z",
+                "choices": [
+                    { "id": "c1", "title": "Yes", "votes": 10, "channel_points_votes": 2, "bits_votes": 0 }
+                ]
+            }]
+        }))
+        .unwrap();
+        let poll = poll_resp.data.into_iter().next().unwrap().into_activity();
+        assert_eq!(poll.status, bks_platform::PollStatus::Active);
+        assert_eq!(poll.choices[0].votes, 10);
+
+        let pred_resp: HelixDataResponse<HelixPrediction> =
+            serde_json::from_value(serde_json::json!({
+                "data": [{
+                    "id": "pr1",
+                    "broadcaster_id": "42",
+                    "title": "Boss kill?",
+                    "status": "LOCKED",
+                    "prediction_window": 90,
+                    "created_at": "2025-01-01T00:00:00Z",
+                    "outcomes": [
+                        { "id": "o1", "title": "Y", "color": "BLUE", "users": 3, "channel_points": 300 }
+                    ]
+                }]
+            }))
+            .unwrap();
+        let pred = pred_resp.data.into_iter().next().unwrap().into_activity();
+        assert_eq!(pred.status, bks_platform::PredictionStatus::Locked);
+        assert_eq!(pred.outcomes[0].channel_points, 300);
+    }
+
+    #[test]
+    fn commercial_validation_and_goal_charity_redemption_parse() {
+        assert!(validate_commercial_length(30).is_ok());
+        assert!(validate_commercial_length(180).is_ok());
+        assert!(validate_commercial_length(45).is_err());
+
+        let goal: HelixDataResponse<HelixGoal> = serde_json::from_value(serde_json::json!({
+            "data": [{
+                "id": "g1",
+                "type": "subscription",
+                "description": "Road to 100",
+                "current_amount": 42,
+                "target_amount": 100
+            }]
+        }))
+        .unwrap();
+        let g = goal.data.into_iter().next().unwrap().into_activity();
+        assert_eq!(g.kind, "subscription");
+        assert_eq!(g.current_amount, 42);
+
+        let charity: HelixDataResponse<HelixCharityCampaign> =
+            serde_json::from_value(serde_json::json!({
+                "data": [{
+                    "id": "ch1",
+                    "charity_name": "Save Pets",
+                    "charity_description": "Help pets",
+                    "current_amount": { "value": 12500, "decimal_places": 2, "currency": "USD" },
+                    "target_amount": { "value": 50000, "decimal_places": 2, "currency": "USD" }
+                }]
+            }))
+            .unwrap();
+        let c = charity.data.into_iter().next().unwrap().into_activity();
+        assert_eq!(c.charity_name, "Save Pets");
+        assert_eq!(c.current_value, 12500);
+        assert_eq!(c.target_value, Some(50000));
+    }
 }

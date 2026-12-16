@@ -194,6 +194,7 @@ impl SettingsView {
                     .unwrap_or(bks_auth::twitch::ScopeChoice {
                         preset: bks_auth::twitch::ScopePreset::ChatOnly,
                         broadcaster: false,
+                        whispers: false,
                     });
         }
         cx.notify();
@@ -320,7 +321,7 @@ impl SettingsView {
                 "twitch-perm-chat",
                 ScopePreset::ChatOnly,
                 "Chat only",
-                "Read and send chat messages. The shortest consent screen.",
+                "Read and send chat, change /color, sync your Twitch block list, and see Shared Chat sessions.",
                 cx,
             ))
             .child(preset_row(
@@ -339,40 +340,53 @@ impl SettingsView {
                 cx,
             ))
             .child({
-                // A checkbox indicator in the same row chrome — it's an
-                // add-on, not a fourth tier.
-                let checked = choice.broadcaster;
-                let boxed = div()
-                    .flex_none()
-                    .mt(px(2.))
-                    .size(px(14.))
-                    .rounded_sm()
-                    .border_2()
-                    .border_color(if checked { accent } else { cx.theme().border })
-                    .when(checked, |el| el.bg(accent))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(checked, |el| {
-                        el.child(
-                            Icon::new(IconName::Check)
-                                .size(px(10.))
-                                .text_color(cx.theme().primary_foreground),
-                        )
-                    })
-                    .into_any_element();
-                option_row(
-                    "twitch-perm-broadcaster",
-                    checked,
-                    boxed,
-                    "Broadcaster tools",
-                    "/raid and granting mod/VIP — only useful on your own channel.",
-                    Box::new(|this, cx| {
-                        this.twitch_perm_choice.broadcaster = !this.twitch_perm_choice.broadcaster;
-                        cx.notify();
-                    }),
-                    cx,
-                )
+                let border = cx.theme().border;
+                let check_fg = cx.theme().primary_foreground;
+                let checkbox_indicator = |checked: bool| {
+                    div()
+                        .flex_none()
+                        .mt(px(2.))
+                        .size(px(14.))
+                        .rounded_sm()
+                        .border_2()
+                        .border_color(if checked { accent } else { border })
+                        .when(checked, |el| el.bg(accent))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(checked, |el| {
+                            el.child(Icon::new(IconName::Check).size(px(10.)).text_color(check_fg))
+                        })
+                        .into_any_element()
+                };
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(option_row(
+                        "twitch-perm-broadcaster",
+                        choice.broadcaster,
+                        checkbox_indicator(choice.broadcaster),
+                        "Broadcaster tools",
+                        "/raid, /mod, /vip, /title, /game, /commercial, /clip, polls, predictions, and Channel Points redemptions — only useful on your own channel.",
+                        Box::new(|this, cx| {
+                            this.twitch_perm_choice.broadcaster =
+                                !this.twitch_perm_choice.broadcaster;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
+                    .child(option_row(
+                        "twitch-perm-whispers",
+                        choice.whispers,
+                        checkbox_indicator(choice.whispers),
+                        "Whispers",
+                        "Read and send Twitch whispers in a session-only inbox tab (/w).",
+                        Box::new(|this, cx| {
+                            this.twitch_perm_choice.whispers = !this.twitch_perm_choice.whispers;
+                            cx.notify();
+                        }),
+                        cx,
+                    ))
             })
             .child(
                 h_flex()

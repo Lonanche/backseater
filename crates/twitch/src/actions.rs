@@ -150,6 +150,14 @@ impl TwitchActions {
         self.helix.remove_vip(channel, user).await
     }
 
+    pub async fn moderators(&self, channel: &str) -> anyhow::Result<Vec<crate::helix::Chatter>> {
+        self.helix.moderators(channel).await
+    }
+
+    pub async fn vips(&self, channel: &str) -> anyhow::Result<Vec<crate::helix::Chatter>> {
+        self.helix.vips(channel).await
+    }
+
     // Moderation via Helix (removed from IRC in Feb 2023). The channel is the
     // broadcaster login; Helix resolves it to an id.
     pub async fn ban(&self, channel: &str, user: &str, reason: Option<&str>) -> anyhow::Result<()> {
@@ -313,5 +321,131 @@ impl TwitchActions {
     /// Cancels `channel`'s pending raid (broadcaster only).
     pub async fn unraid(&self, channel: &str) -> anyhow::Result<()> {
         self.helix.cancel_raid(channel).await
+    }
+
+    /// Updates the logged-in user's Twitch chat name color.
+    pub async fn update_chat_color(&self, color: &str) -> anyhow::Result<()> {
+        self.helix.update_chat_color(color).await
+    }
+
+    /// Lists users blocked by the logged-in Twitch account.
+    pub async fn blocked_users(&self) -> anyhow::Result<Vec<crate::helix::Chatter>> {
+        self.helix.blocked_users().await
+    }
+
+    /// Blocks `user` on Twitch, returning their numeric user id.
+    pub async fn block_user(&self, user: &str) -> anyhow::Result<String> {
+        self.helix.block_user(user).await
+    }
+
+    /// Unblocks `user` on Twitch, returning their numeric user id.
+    pub async fn unblock_user(&self, user: &str) -> anyhow::Result<String> {
+        self.helix.unblock_user(user).await
+    }
+
+    /// Sends a whisper to `user` on Twitch.
+    pub async fn send_whisper(&self, user: &str, message: &str) -> anyhow::Result<UserInfo> {
+        self.helix.send_whisper(user, message).await
+    }
+
+    /// Creates a poll on the broadcaster's own channel.
+    pub async fn create_poll(
+        &self,
+        title: &str,
+        choices: &[String],
+        duration_secs: u32,
+        channel_points_per_vote: Option<u64>,
+    ) -> anyhow::Result<bks_platform::PollActivity> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix
+            .create_poll(&id, title, choices, duration_secs, channel_points_per_vote)
+            .await
+    }
+
+    /// Ends or archives a poll on the broadcaster's own channel.
+    pub async fn end_poll(
+        &self,
+        poll_id: &str,
+        archive: bool,
+    ) -> anyhow::Result<bks_platform::PollActivity> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.end_poll(&id, poll_id, archive).await
+    }
+
+    /// Creates a prediction on the broadcaster's own channel.
+    pub async fn create_prediction(
+        &self,
+        title: &str,
+        outcomes: &[String],
+        prediction_window_secs: u32,
+    ) -> anyhow::Result<bks_platform::PredictionActivity> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix
+            .create_prediction(&id, title, outcomes, prediction_window_secs)
+            .await
+    }
+
+    /// Updates a prediction (LOCKED / RESOLVED / CANCELED) on the broadcaster's own channel.
+    pub async fn update_prediction(
+        &self,
+        prediction_id: &str,
+        status: &str,
+        winning_outcome_id: Option<&str>,
+    ) -> anyhow::Result<bks_platform::PredictionActivity> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix
+            .update_prediction(&id, prediction_id, status, winning_outcome_id)
+            .await
+    }
+
+    /// Updates the broadcaster's stream title (`PATCH /helix/channels`).
+    pub async fn update_channel_title(&self, title: &str) -> anyhow::Result<()> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.update_channel_title(&id, title).await
+    }
+
+    /// Updates the broadcaster's stream category/game (`PATCH /helix/channels`).
+    pub async fn update_channel_game(&self, query: &str) -> anyhow::Result<String> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.update_channel_game(&id, query).await
+    }
+
+    /// Drops a VOD stream marker on the broadcaster's channel.
+    pub async fn create_stream_marker(&self, description: Option<&str>) -> anyhow::Result<u64> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.create_stream_marker(&id, description).await
+    }
+
+    /// Starts a commercial break (`30..=180`s in 30s steps) on the broadcaster's channel.
+    pub async fn start_commercial(&self, length: u32) -> anyhow::Result<u32> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.start_commercial(&id, length).await
+    }
+
+    /// Creates a clip of the broadcaster's live stream and returns its edit URL.
+    pub async fn create_clip(&self) -> anyhow::Result<String> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.create_clip(&id).await
+    }
+
+    /// Lists unfulfilled Channel Points reward redemptions for the broadcaster's channel.
+    pub async fn pending_redemptions(
+        &self,
+    ) -> anyhow::Result<Vec<crate::helix::CustomRewardRedemption>> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix.pending_redemptions(&id).await
+    }
+
+    /// Marks a Channel Points redemption `FULFILLED` or `CANCELED` (refund).
+    pub async fn update_redemption_status(
+        &self,
+        reward_id: &str,
+        redemption_id: &str,
+        fulfill: bool,
+    ) -> anyhow::Result<()> {
+        let id = self.helix.own_user_id().to_string();
+        self.helix
+            .update_redemption_status(&id, reward_id, redemption_id, fulfill)
+            .await
     }
 }

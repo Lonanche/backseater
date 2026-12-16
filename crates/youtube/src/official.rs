@@ -742,6 +742,9 @@ fn message(
         first_message: false,
         highlighted: false,
         historical,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     })

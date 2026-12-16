@@ -53,11 +53,18 @@ pub const SCOPE_CHATTERS: &[&str] = &["moderator:read:chatters"];
 pub const SCOPE_MODERATORS: &[&str] = &["channel:manage:moderators"];
 pub const SCOPE_VIPS: &[&str] = &["channel:manage:vips"];
 pub const SCOPE_WARNINGS: &[&str] = &["moderator:manage:warnings"];
+pub const SCOPE_CHAT_COLOR: &[&str] = &["user:manage:chat_color"];
+pub const SCOPE_BLOCKED_USERS: &[&str] = &["user:manage:blocked_users"];
+pub const SCOPE_WHISPERS_READ: &[&str] = &["user:read:whispers"];
+pub const SCOPE_WHISPERS_SEND: &[&str] = &["user:manage:whispers"];
 const SCOPE_CHAT_SETTINGS: &[&str] = &["moderator:manage:chat_settings"];
 const SCOPE_ANNOUNCEMENTS: &[&str] = &["moderator:manage:announcements"];
 const SCOPE_SUSPICIOUS: &[&str] = &["moderator:manage:suspicious_users"];
 const SCOPE_RAIDS: &[&str] = &["channel:manage:raids"];
 const SCOPE_SHOUTOUTS: &[&str] = &["moderator:manage:shoutouts"];
+const SCOPE_BROADCAST: &[&str] = &["channel:manage:broadcast"];
+const SCOPE_COMMERCIAL: &[&str] = &["channel:edit:commercial"];
+const SCOPE_CLIPS: &[&str] = &["clips:edit"];
 
 /// Every built-in command, alphabetical by canonical name (the popup shows them
 /// in this order for an empty stem).
@@ -123,6 +130,16 @@ pub const COMMANDS: &[CommandDef] = &[
         mod_only: true,
     },
     CommandDef {
+        name: "block",
+        twitch_scopes: SCOPE_BLOCKED_USERS,
+        aliases: &[],
+        usage: "/block <user>",
+        description: "Block a user on Twitch (synced with your account)",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: false,
+    },
+    CommandDef {
         name: "chatters",
         twitch_scopes: SCOPE_CHATTERS,
         aliases: &["viewers"],
@@ -140,6 +157,36 @@ pub const COMMANDS: &[CommandDef] = &[
         description: "Clear the chat history",
         platforms: TWITCH,
         broadcaster_only: false,
+        mod_only: true,
+    },
+    CommandDef {
+        name: "clip",
+        twitch_scopes: SCOPE_CLIPS,
+        aliases: &[],
+        usage: "/clip",
+        description: "Create a clip of the live stream (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
+        name: "color",
+        twitch_scopes: SCOPE_CHAT_COLOR,
+        aliases: &[],
+        usage: "/color <color|#RRGGBB>",
+        description: "Change your Twitch chat name color",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: false,
+    },
+    CommandDef {
+        name: "commercial",
+        twitch_scopes: SCOPE_COMMERCIAL,
+        aliases: &[],
+        usage: "/commercial <30|60|90|120|150|180>",
+        description: "Run an ad break on stream (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
         mod_only: true,
     },
     CommandDef {
@@ -195,6 +242,26 @@ pub const COMMANDS: &[CommandDef] = &[
         mod_only: true,
     },
     CommandDef {
+        name: "game",
+        twitch_scopes: SCOPE_BROADCAST,
+        aliases: &["category"],
+        usage: "/game <category>",
+        description: "Change the stream category/game (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
+        name: "marker",
+        twitch_scopes: SCOPE_BROADCAST,
+        aliases: &[],
+        usage: "/marker [description]",
+        description: "Drop a VOD stream marker (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
         name: "me",
         twitch_scopes: NO_SCOPES,
         aliases: &[],
@@ -210,6 +277,16 @@ pub const COMMANDS: &[CommandDef] = &[
         aliases: &[],
         usage: "/mod <user>",
         description: "Grant moderator (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
+        name: "mods",
+        twitch_scopes: SCOPE_MODERATORS,
+        aliases: &[],
+        usage: "/mods",
+        description: "List channel moderators (broadcaster only)",
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
@@ -265,6 +342,16 @@ pub const COMMANDS: &[CommandDef] = &[
         mod_only: true,
     },
     CommandDef {
+        name: "streamtools",
+        twitch_scopes: NO_SCOPES,
+        aliases: &["tools"],
+        usage: "/streamtools",
+        description: "Open broadcaster Stream Tools (Polls, Predictions, Redemptions)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
         name: "subscribers",
         twitch_scopes: SCOPE_CHAT_SETTINGS,
         aliases: &[],
@@ -295,6 +382,16 @@ pub const COMMANDS: &[CommandDef] = &[
         mod_only: true,
     },
     CommandDef {
+        name: "title",
+        twitch_scopes: SCOPE_BROADCAST,
+        aliases: &[],
+        usage: "/title <text>",
+        description: "Update the stream title (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
         name: "unban",
         twitch_scopes: SCOPE_BANNED_USERS,
         aliases: &["untimeout"],
@@ -303,6 +400,16 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK_YOUTUBE,
         broadcaster_only: false,
         mod_only: true,
+    },
+    CommandDef {
+        name: "unblock",
+        twitch_scopes: SCOPE_BLOCKED_USERS,
+        aliases: &[],
+        usage: "/unblock <user>",
+        description: "Unblock a user on Twitch",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: false,
     },
     CommandDef {
         name: "uniquechat",
@@ -384,6 +491,26 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+    },
+    CommandDef {
+        name: "vips",
+        twitch_scopes: SCOPE_VIPS,
+        aliases: &[],
+        usage: "/vips",
+        description: "List channel VIPs (broadcaster only)",
+        platforms: TWITCH,
+        broadcaster_only: true,
+        mod_only: true,
+    },
+    CommandDef {
+        name: "w",
+        twitch_scopes: SCOPE_WHISPERS_SEND,
+        aliases: &["whisper"],
+        usage: "/w <user> <message>",
+        description: "Send a Twitch whisper",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: false,
     },
     CommandDef {
         name: "warn",
@@ -774,7 +901,25 @@ mod tests {
             .filter(|c| c.broadcaster_only)
             .map(|c| c.name)
             .collect();
-        assert_eq!(owner, ["mod", "raid", "unmod", "unraid", "unvip", "vip"]);
+        assert_eq!(
+            owner,
+            [
+                "clip",
+                "commercial",
+                "game",
+                "marker",
+                "mod",
+                "mods",
+                "raid",
+                "streamtools",
+                "title",
+                "unmod",
+                "unraid",
+                "unvip",
+                "vip",
+                "vips"
+            ]
+        );
         // Owner-only implies mod-only (the popup filters compose).
         assert!(
             COMMANDS
@@ -791,7 +936,10 @@ mod tests {
         // by its own scope). A missing entry here would leave the command
         // visible in the popup for a login tier that can't run it.
         for cmd in COMMANDS {
-            if cmd.platforms.contains(&Platform::Twitch) && cmd.mod_only && cmd.name != "usercard" {
+            if cmd.platforms.contains(&Platform::Twitch)
+                && cmd.mod_only
+                && !matches!(cmd.name, "usercard" | "streamtools")
+            {
                 assert!(
                     !cmd.twitch_scopes.is_empty(),
                     "/{} has no twitch_scopes",

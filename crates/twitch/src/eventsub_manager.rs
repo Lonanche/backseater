@@ -34,8 +34,9 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::eventsub::{
-    EVENTSUB_URL, EventsubAuth, Frame, SubResult, delete_subscription, is_transport_limit,
-    notification_events, subscribe,
+    EVENTSUB_URL, EventsubAuth, Frame, SubResult, WhisperEvent, delete_subscription,
+    is_transport_limit, notification_events, parse_whisper_event, subscribe, subscribe_broadcaster,
+    subscribe_user,
 };
 
 /// Commands the socket task reacts to.
@@ -49,6 +50,13 @@ enum Command {
     /// Remove one registration; deletes Twitch subscriptions only when the last
     /// registration for `broadcaster_id` drops.
     Unregister { broadcaster_id: String, id: u64 },
+    /// Subscribe to incoming user whispers on this session.
+    RegisterWhispers {
+        id: u64,
+        sink: mpsc::UnboundedSender<WhisperEvent>,
+    },
+    /// Unregister one whisper receiver.
+    UnregisterWhispers { id: u64 },
 }
 
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
@@ -68,6 +76,18 @@ impl Drop for Registration {
             broadcaster_id: std::mem::take(&mut self.broadcaster_id),
             id: self.id,
         });
+    }
+}
+
+/// Keeps the user's `user.whisper.message` subscription active until dropped.
+pub struct WhisperRegistration {
+    id: u64,
+    tx: mpsc::UnboundedSender<Command>,
+}
+
+impl Drop for WhisperRegistration {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Command::UnregisterWhispers { id: self.id });
     }
 }
 
@@ -110,37 +130,14 @@ pub fn register(
     broadcaster_id: String,
     sink: ChatSink,
 ) -> Option<Registration> {
-    if !auth.feed_available() {
+    if !auth.feed_available() && !auth.wants_own_channel(&broadcaster_id) {
         tracing::info!(
             "twitch token lacks the moderator-feed scopes; log in again with Full \
              moderator permissions to enable rich moderation notices + AutoMod"
         );
         return None;
     }
-    let manager = manager();
-    let key = AuthKey {
-        client_id: auth.client_id.clone(),
-        user_id: auth.user_id.clone(),
-        token: auth.token.clone(),
-    };
-
-    // Bind (or rebind on a login change, or recover if the previous socket_task
-    // stopped cleanly/with error) under the mutexes and clone `tx` before unlocking.
-    let tx = {
-        let mut cur = manager.auth_key.lock().unwrap();
-        let mut tx_slot = manager.tx.lock().unwrap();
-        if cur.as_ref() != Some(&key) || tx_slot.as_ref().is_none_or(|tx| tx.is_closed()) {
-            let (tx, rx) = mpsc::unbounded_channel::<Command>();
-            *tx_slot = Some(tx);
-            *cur = Some(key.clone());
-            let auth = auth.clone();
-            // Runs on the ambient tokio runtime — `register` is always called
-            // from a task on the app's runtime (the bridge's feed spawner).
-            tokio::spawn(async move { socket_task(auth, rx).await });
-        }
-        tx_slot.as_ref().expect("tx bound").clone()
-    };
-
+    let tx = ensure_socket_task(&auth);
     let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
     let _ = tx.send(Command::Register {
         broadcaster_id: broadcaster_id.clone(),
@@ -153,6 +150,45 @@ pub fn register(
         id,
         tx,
     })
+}
+
+/// Registers an incoming-whisper receiver on the shared EventSub socket,
+/// returning a guard and event receiver if the token holds a whisper scope.
+pub fn register_whispers(
+    auth: EventsubAuth,
+) -> Option<(WhisperRegistration, mpsc::UnboundedReceiver<WhisperEvent>)> {
+    if !auth.wants_whispers() {
+        return None;
+    }
+    let tx = ensure_socket_task(&auth);
+    let (sink, rx) = mpsc::unbounded_channel();
+    let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
+    let _ = tx.send(Command::RegisterWhispers { id, sink });
+    Some((WhisperRegistration { id, tx }, rx))
+}
+
+fn ensure_socket_task(auth: &EventsubAuth) -> mpsc::UnboundedSender<Command> {
+    let manager = manager();
+    let key = AuthKey {
+        client_id: auth.client_id.clone(),
+        user_id: auth.user_id.clone(),
+        token: auth.token.clone(),
+    };
+
+    // Bind (or rebind on a login change, or recover if the previous socket_task
+    // stopped cleanly/with error) under the mutexes and clone `tx` before unlocking.
+    let mut cur = manager.auth_key.lock().unwrap();
+    let mut tx_slot = manager.tx.lock().unwrap();
+    if cur.as_ref() != Some(&key) || tx_slot.as_ref().is_none_or(|tx| tx.is_closed()) {
+        let (tx, rx) = mpsc::unbounded_channel::<Command>();
+        *tx_slot = Some(tx);
+        *cur = Some(key);
+        let auth = auth.clone();
+        // Runs on the ambient tokio runtime — `register` is always called
+        // from a task on the app's runtime (the bridge's feed spawner).
+        tokio::spawn(async move { socket_task(auth, rx).await });
+    }
+    tx_slot.as_ref().expect("tx bound").clone()
 }
 
 /// One channel's routing state on the shared socket. Multiple tabs/edits may
@@ -182,17 +218,29 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
     // The set of registered channels survives reconnects; only the per-session
     // subscription ids are rebuilt each time.
     let mut channels: HashMap<String, Channel> = HashMap::new();
+    let mut whisper_sinks: HashMap<u64, mpsc::UnboundedSender<WhisperEvent>> = HashMap::new();
+    let mut whisper_sub_id: Option<String> = None;
     let mut attempt: u32 = 0;
 
     loop {
-        // Never open an EventSub socket with 0 channels: Twitch closes idle
+        // Never open an EventSub socket with 0 registrations: Twitch closes idle
         // sockets with no subscriptions after 10s (close code 4003), causing
         // a pointless connect/disconnect loop when all Twitch tabs are closed.
-        if channels.is_empty() && wait_for_channel(&mut channels, &mut commands).await {
+        if channels.is_empty()
+            && whisper_sinks.is_empty()
+            && wait_for_channel(&mut channels, &mut whisper_sinks, &mut commands).await
+        {
             break;
         }
         let started = std::time::Instant::now();
-        let outcome = run_session(&auth, &mut channels, &mut commands).await;
+        let outcome = run_session(
+            &auth,
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+            &mut commands,
+        )
+        .await;
         // Tell every channel's UI its feed went quiet (a reconnect will re-assert
         // it if the subscription comes back). Keep `sub_ids` intact on Shutdown
         // so the cleanup loop below can actually delete our active subscriptions.
@@ -210,6 +258,9 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                 ch.sub_ids.clear();
             }
         }
+        if !shutting_down {
+            whisper_sub_id = None;
+        }
         match outcome {
             SessionOutcome::Shutdown => break, // command sender dropped — task retired
             SessionOutcome::Unauthorized => {
@@ -225,7 +276,7 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                      waiting for a new channel registration"
                 );
                 attempt = 0;
-                if wait_for_new_channel(&mut channels, &mut commands).await {
+                if wait_for_new_channel(&mut channels, &mut whisper_sinks, &mut commands).await {
                     break;
                 }
             }
@@ -241,6 +292,7 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                 if sleep_or_shutdown(
                     std::time::Duration::from_secs(60),
                     &mut channels,
+                    &mut whisper_sinks,
                     &mut commands,
                 )
                 .await
@@ -257,6 +309,7 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
                 if sleep_or_shutdown(
                     bks_core::reconnect_delay(attempt),
                     &mut channels,
+                    &mut whisper_sinks,
                     &mut commands,
                 )
                 .await
@@ -274,6 +327,9 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
         for id in &ch.sub_ids {
             delete_subscription(&client, &auth, id).await;
         }
+    }
+    if let Some(id) = whisper_sub_id {
+        delete_subscription(&client, &auth, &id).await;
     }
 }
 
@@ -298,20 +354,41 @@ enum ChannelSubOutcome {
     Unauthorized,
 }
 
+enum SubTargetOutcome {
+    Channel(String, anyhow::Result<ChannelSubOutcome>),
+    Whispers(anyhow::Result<SubResult>),
+}
+
 fn spawn_subscribe(
     client: reqwest::Client,
     auth: EventsubAuth,
     session_id: String,
     broadcaster_id: String,
     permits: Arc<Semaphore>,
-    sub_tx: mpsc::UnboundedSender<(String, anyhow::Result<ChannelSubOutcome>)>,
+    sub_tx: mpsc::UnboundedSender<SubTargetOutcome>,
 ) {
     tokio::spawn(async move {
         let Ok(_permit) = permits.acquire().await else {
             return;
         };
         let res = subscribe_channel(&client, &auth, &session_id, &broadcaster_id).await;
-        let _ = sub_tx.send((broadcaster_id, res));
+        let _ = sub_tx.send(SubTargetOutcome::Channel(broadcaster_id, res));
+    });
+}
+
+fn spawn_subscribe_whispers(
+    client: reqwest::Client,
+    auth: EventsubAuth,
+    session_id: String,
+    permits: Arc<Semaphore>,
+    sub_tx: mpsc::UnboundedSender<SubTargetOutcome>,
+) {
+    tokio::spawn(async move {
+        let Ok(_permit) = permits.acquire().await else {
+            return;
+        };
+        let res = subscribe_user(&client, &auth, &session_id, "user.whisper.message", "1").await;
+        let _ = sub_tx.send(SubTargetOutcome::Whispers(res));
     });
 }
 
@@ -327,6 +404,8 @@ enum FrameAction {
 async fn run_session(
     auth: &EventsubAuth,
     channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
+    whisper_sub_id: &mut Option<String>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> SessionOutcome {
     let (ws, _) = match tokio::time::timeout(
@@ -351,6 +430,7 @@ async fn run_session(
     let permits = Arc::new(Semaphore::new(4));
     let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
     let mut pending_subs = 0usize;
+    let mut whisper_sub_pending = false;
 
     // (Re)subscribe every registered channel concurrently while the WebSocket
     // loop immediately begins reading frames and answering pings.
@@ -361,6 +441,17 @@ async fn run_session(
             auth.clone(),
             session_id.clone(),
             broadcaster_id,
+            Arc::clone(&permits),
+            sub_tx.clone(),
+        );
+    }
+    if !whisper_sinks.is_empty() && auth.wants_whispers() {
+        pending_subs += 1;
+        whisper_sub_pending = true;
+        spawn_subscribe_whispers(
+            client.clone(),
+            auth.clone(),
+            session_id.clone(),
             Arc::clone(&permits),
             sub_tx.clone(),
         );
@@ -427,35 +518,85 @@ async fn run_session(
                             });
                         }
                 }
+                Some(Command::RegisterWhispers { id, sink }) => {
+                    whisper_sinks.insert(id, sink);
+                    if whisper_sub_id.is_none() && !whisper_sub_pending && auth.wants_whispers() {
+                        pending_subs += 1;
+                        whisper_sub_pending = true;
+                        spawn_subscribe_whispers(
+                            client.clone(),
+                            auth.clone(),
+                            session_id.clone(),
+                            Arc::clone(&permits),
+                            sub_tx.clone(),
+                        );
+                    }
+                }
+                Some(Command::UnregisterWhispers { id }) => {
+                    whisper_sinks.remove(&id);
+                    if whisper_sinks.is_empty()
+                        && let Some(sub_id) = whisper_sub_id.take()
+                    {
+                        let client = client.clone();
+                        let auth = auth.clone();
+                        tokio::spawn(async move {
+                            delete_subscription(&client, &auth, &sub_id).await;
+                        });
+                    }
+                }
             },
-            Some((broadcaster_id, res)) = sub_rx.recv() => {
+            Some(outcome) = sub_rx.recv() => {
                 pending_subs = pending_subs.saturating_sub(1);
-                match res {
-                    Ok(ChannelSubOutcome::Ok { sub_ids, moderate_active }) => {
-                        if let Some(ch) = channels.get_mut(&broadcaster_id) {
-                            ch.sub_ids = sub_ids;
-                            if moderate_active {
-                                ch.moderate_active = true;
-                                ch.fan_out(ChatEvent::ModFeed {
-                                    platform: Platform::Twitch,
-                                    active: true,
-                                })
-                                .await;
-                            }
-                        } else if !sub_ids.is_empty() {
-                            // Channel unregistered while Helix POSTs were in flight.
-                            let client = client.clone();
-                            let auth = auth.clone();
-                            tokio::spawn(async move {
-                                for sub_id in sub_ids {
-                                    delete_subscription(&client, &auth, &sub_id).await;
+                match outcome {
+                    SubTargetOutcome::Channel(broadcaster_id, res) => match res {
+                        Ok(ChannelSubOutcome::Ok { sub_ids, moderate_active }) => {
+                            if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                                ch.sub_ids = sub_ids;
+                                if moderate_active {
+                                    ch.moderate_active = true;
+                                    ch.fan_out(ChatEvent::ModFeed {
+                                        platform: Platform::Twitch,
+                                        active: true,
+                                    })
+                                    .await;
                                 }
-                            });
+                            } else if !sub_ids.is_empty() {
+                                // Channel unregistered while Helix POSTs were in flight.
+                                let client = client.clone();
+                                let auth = auth.clone();
+                                tokio::spawn(async move {
+                                    for sub_id in sub_ids {
+                                        delete_subscription(&client, &auth, &sub_id).await;
+                                    }
+                                });
+                            }
+                        }
+                        Ok(ChannelSubOutcome::Unauthorized) => return SessionOutcome::Unauthorized,
+                        Err(err) if is_transport_limit(&err) => return SessionOutcome::TransportLimit,
+                        Err(err) => return SessionOutcome::Transient(err),
+                    },
+                    SubTargetOutcome::Whispers(res) => {
+                        whisper_sub_pending = false;
+                        match res {
+                            Ok(SubResult::Created(id)) => {
+                                if whisper_sinks.is_empty() {
+                                    let client = client.clone();
+                                    let auth = auth.clone();
+                                    tokio::spawn(async move {
+                                        delete_subscription(&client, &auth, &id).await;
+                                    });
+                                } else {
+                                    *whisper_sub_id = Some(id);
+                                }
+                            }
+                            Ok(SubResult::Declined) => {}
+                            Ok(SubResult::Unauthorized) => return SessionOutcome::Unauthorized,
+                            Err(err) if is_transport_limit(&err) => {
+                                return SessionOutcome::TransportLimit;
+                            }
+                            Err(err) => return SessionOutcome::Transient(err),
                         }
                     }
-                    Ok(ChannelSubOutcome::Unauthorized) => return SessionOutcome::Unauthorized,
-                    Err(err) if is_transport_limit(&err) => return SessionOutcome::TransportLimit,
-                    Err(err) => return SessionOutcome::Transient(err),
                 }
             }
             _ = tokio::time::sleep_until(frame_deadline) => {
@@ -476,7 +617,7 @@ async fn run_session(
                 };
                 match frame {
                     WsMessage::Text(t) => {
-                        match handle_frame(&t, channels).await {
+                        match handle_frame(&t, channels, whisper_sinks, whisper_sub_id).await {
                             FrameAction::Continue => {}
                             FrameAction::Reconnect(reconnect_url) => {
                                 // Twitch's session_reconnect protocol: connect to
@@ -508,8 +649,9 @@ async fn run_session(
                         let unused = close.as_ref().is_some_and(|c| u16::from(c.code) == 4003);
                         if unused
                             && pending_subs == 0
-                            && !channels.is_empty()
+                            && (!channels.is_empty() || !whisper_sinks.is_empty())
                             && channels.values().all(|ch| ch.sub_ids.is_empty())
+                            && whisper_sub_id.is_none()
                         {
                             return SessionOutcome::AllDeclined;
                         }
@@ -565,7 +707,12 @@ async fn migrate_session(
 
 /// Parses a notification/reconnect/revocation text frame, routing notifications
 /// to the owning channel's sink.
-async fn handle_frame(text: &str, channels: &mut HashMap<String, Channel>) -> FrameAction {
+async fn handle_frame(
+    text: &str,
+    channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
+    whisper_sub_id: &mut Option<String>,
+) -> FrameAction {
     let Ok(frame) = serde_json::from_str::<Frame>(text) else {
         return FrameAction::Continue;
     };
@@ -573,6 +720,12 @@ async fn handle_frame(text: &str, channels: &mut HashMap<String, Channel>) -> Fr
         "notification" => {
             let sub = &frame.payload["subscription"];
             let sub_type = sub["type"].as_str().unwrap_or_default();
+            if sub_type == "user.whisper.message" {
+                if let Some(ev) = parse_whisper_event(&frame.payload["event"], Utc::now()) {
+                    whisper_sinks.retain(|_, sink| sink.send(ev.clone()).is_ok());
+                }
+                return FrameAction::Continue;
+            }
             // Route by the condition's broadcaster (the event object also carries
             // it, but the condition is always present and unambiguous).
             let broadcaster_id = sub["condition"]["broadcaster_user_id"]
@@ -598,6 +751,13 @@ async fn handle_frame(text: &str, channels: &mut HashMap<String, Channel>) -> Fr
             let sub = &frame.payload["subscription"];
             let sub_id = sub["id"].as_str().unwrap_or_default();
             let sub_type = sub["type"].as_str().unwrap_or_default();
+            if sub_type == "user.whisper.message" {
+                if !sub_id.is_empty() && whisper_sub_id.as_deref() == Some(sub_id) {
+                    *whisper_sub_id = None;
+                }
+                tracing::warn!("EventSub whisper subscription revoked");
+                return FrameAction::Continue;
+            }
             let broadcaster_id = sub["condition"]["broadcaster_user_id"]
                 .as_str()
                 .unwrap_or_default();
@@ -678,6 +838,183 @@ async fn subscribe_channel(
             }
         }
     }
+    if auth.wants_warnings() {
+        match subscribe(
+            client,
+            auth,
+            session_id,
+            broadcaster_id,
+            "channel.warning.acknowledge",
+            "1",
+        )
+        .await?
+        {
+            SubResult::Created(id) => sub_ids.push(id),
+            SubResult::Declined => {}
+            SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+        }
+    }
+    if auth.wants_shoutouts() {
+        for sub_type in ["channel.shoutout.create", "channel.shoutout.receive"] {
+            match subscribe(client, auth, session_id, broadcaster_id, sub_type, "1").await? {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_own_channel(broadcaster_id) {
+        for (sub_type, version) in [
+            ("stream.online", "1"),
+            ("stream.offline", "1"),
+            ("channel.update", "2"),
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, version)
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_shared_chat(broadcaster_id) {
+        for sub_type in [
+            "channel.shared_chat.begin",
+            "channel.shared_chat.update",
+            "channel.shared_chat.end",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_hype_train(broadcaster_id) {
+        for sub_type in [
+            "channel.hype_train.begin",
+            "channel.hype_train.progress",
+            "channel.hype_train.end",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "2")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_polls(broadcaster_id) {
+        for sub_type in [
+            "channel.poll.begin",
+            "channel.poll.progress",
+            "channel.poll.end",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_predictions(broadcaster_id) {
+        for sub_type in [
+            "channel.prediction.begin",
+            "channel.prediction.progress",
+            "channel.prediction.lock",
+            "channel.prediction.end",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_ads(broadcaster_id) {
+        match subscribe_broadcaster(
+            client,
+            auth,
+            session_id,
+            broadcaster_id,
+            "channel.ad_break.begin",
+            "1",
+        )
+        .await?
+        {
+            SubResult::Created(id) => sub_ids.push(id),
+            SubResult::Declined => {}
+            SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+        }
+    }
+    if auth.wants_bits(broadcaster_id) {
+        match subscribe_broadcaster(
+            client,
+            auth,
+            session_id,
+            broadcaster_id,
+            "channel.bits.use",
+            "1",
+        )
+        .await?
+        {
+            SubResult::Created(id) => sub_ids.push(id),
+            SubResult::Declined => {}
+            SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+        }
+    }
+    if auth.wants_redemptions(broadcaster_id) {
+        for sub_type in [
+            "channel.channel_points_custom_reward_redemption.add",
+            "channel.channel_points_custom_reward_redemption.update",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_goals(broadcaster_id) {
+        for sub_type in [
+            "channel.goal.begin",
+            "channel.goal.progress",
+            "channel.goal.end",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
+    if auth.wants_charity(broadcaster_id) {
+        for sub_type in [
+            "channel.charity_campaign.start",
+            "channel.charity_campaign.progress",
+            "channel.charity_campaign.stop",
+        ] {
+            match subscribe_broadcaster(client, auth, session_id, broadcaster_id, sub_type, "1")
+                .await?
+            {
+                SubResult::Created(id) => sub_ids.push(id),
+                SubResult::Declined => {}
+                SubResult::Unauthorized => return Ok(ChannelSubOutcome::Unauthorized),
+            }
+        }
+    }
     if !sub_ids.is_empty() {
         tracing::info!(
             "twitch moderator feed active for {broadcaster_id} ({} subscriptions)",
@@ -735,6 +1072,7 @@ where
 /// returning `true` on command-channel shutdown.
 async fn wait_for_new_channel(
     channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
     loop {
@@ -767,16 +1105,27 @@ async fn wait_for_new_channel(
                     }
                 }
             }
+            Some(Command::RegisterWhispers { id, sink }) => {
+                let was_empty = whisper_sinks.is_empty();
+                whisper_sinks.insert(id, sink);
+                if was_empty {
+                    return false;
+                }
+            }
+            Some(Command::UnregisterWhispers { id }) => {
+                whisper_sinks.remove(&id);
+            }
         }
     }
 }
 
-/// Waits until at least one channel is registered, or returns `true` on shutdown.
+/// Waits until at least one channel or whisper sink is registered, or returns `true` on shutdown.
 async fn wait_for_channel(
     channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
-    while channels.is_empty() {
+    while channels.is_empty() && whisper_sinks.is_empty() {
         match commands.recv().await {
             None => return true,
             Some(Command::Register {
@@ -802,6 +1151,12 @@ async fn wait_for_channel(
                     }
                 }
             }
+            Some(Command::RegisterWhispers { id, sink }) => {
+                whisper_sinks.insert(id, sink);
+            }
+            Some(Command::UnregisterWhispers { id }) => {
+                whisper_sinks.remove(&id);
+            }
         }
     }
     false
@@ -814,6 +1169,7 @@ async fn wait_for_channel(
 async fn sleep_or_shutdown(
     dur: std::time::Duration,
     channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + dur;
@@ -843,6 +1199,12 @@ async fn sleep_or_shutdown(
                     if empty {
                         channels.remove(&broadcaster_id);
                     }
+                }
+                Some(Command::RegisterWhispers { id, sink }) => {
+                    whisper_sinks.insert(id, sink);
+                }
+                Some(Command::UnregisterWhispers { id }) => {
+                    whisper_sinks.remove(&id);
                 }
             },
         }
@@ -893,8 +1255,16 @@ mod tests {
             }
         })
         .to_string();
+        let mut whisper_sinks = HashMap::new();
+        let mut whisper_sub_id = None;
         assert!(matches!(
-            handle_frame(&frame, &mut channels).await,
+            handle_frame(
+                &frame,
+                &mut channels,
+                &mut whisper_sinks,
+                &mut whisper_sub_id
+            )
+            .await,
             FrameAction::Continue
         ));
         let ch = channels.get("42").unwrap();
@@ -919,7 +1289,16 @@ mod tests {
             }
         })
         .to_string();
-        match handle_frame(&frame, &mut channels).await {
+        let mut whisper_sinks = HashMap::new();
+        let mut whisper_sub_id = None;
+        match handle_frame(
+            &frame,
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+        )
+        .await
+        {
             FrameAction::Reconnect(url) => {
                 assert_eq!(url, "wss://eventsub.wss.twitch.tv/ws?k=1");
             }

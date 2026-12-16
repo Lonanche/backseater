@@ -15,8 +15,9 @@
 //! falls back to an anonymous read connection (chat still flows, sending is
 //! disabled) until login returns.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use bks_auth::twitch::ScopeChoice;
 use bks_kick::KickActions;
@@ -33,6 +34,145 @@ use crate::source_hub::EventSink as Sink;
 /// threading the session through every call site, same pattern as the
 /// `settings::*` flags. Written only by the session (load/login/logout).
 static TWITCH_SCOPES: RwLock<Option<Arc<Vec<String>>>> = RwLock::new(None);
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct TwitchBlockedUsers {
+    ids: HashSet<String>,
+    logins: HashSet<String>,
+}
+
+impl TwitchBlockedUsers {
+    fn contains(&self, user_id: &str, login: &str) -> bool {
+        (!user_id.is_empty() && self.ids.contains(user_id))
+            || (!login.is_empty() && self.logins.contains(&login.to_ascii_lowercase()))
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.logins.clear();
+    }
+
+    fn replace(&mut self, users: &[bks_twitch::Chatter]) {
+        self.clear();
+        for user in users {
+            self.mark(user.user_id.clone(), user.user_login.clone());
+        }
+    }
+
+    fn mark(&mut self, user_id: String, login: String) {
+        if !user_id.is_empty() {
+            self.ids.insert(user_id);
+        }
+        if !login.is_empty() {
+            self.logins.insert(login.to_ascii_lowercase());
+        }
+    }
+
+    fn unmark(&mut self, user_id: &str, login: &str) {
+        if !user_id.is_empty() {
+            self.ids.remove(user_id);
+        }
+        if !login.is_empty() {
+            self.logins.remove(&login.to_ascii_lowercase());
+        }
+    }
+}
+
+static TWITCH_BLOCKED: RwLock<Option<TwitchBlockedUsers>> = RwLock::new(None);
+static TWITCH_BLOCK_GEN: AtomicU64 = AtomicU64::new(0);
+static TWITCH_BLOCK_WATCH: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+
+fn block_watch_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    TWITCH_BLOCK_WATCH.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Subscribes to Twitch block-list updates (bumped whenever blocked users are
+/// synced, added, removed, or cleared).
+pub fn subscribe_twitch_blocks() -> tokio::sync::watch::Receiver<u64> {
+    block_watch_tx().subscribe()
+}
+
+fn with_blocked_users(f: impl FnOnce(&mut TwitchBlockedUsers)) {
+    let mut guard = TWITCH_BLOCKED.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
+    let before = map.clone();
+    f(map);
+    if *map != before {
+        let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
+        let _ = block_watch_tx().send(next);
+    }
+}
+
+/// Monotonic generation bumped whenever the synced Twitch block list changes.
+pub fn twitch_block_generation() -> u64 {
+    TWITCH_BLOCK_GEN.load(Ordering::Acquire)
+}
+
+/// Whether `user_id` or `login` is currently on the logged-in Twitch user's
+/// synced block list (kept separate from local `IgnoreList` rules).
+pub fn is_twitch_blocked(user_id: &str, login: &str) -> bool {
+    let guard = TWITCH_BLOCKED.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|blocked| blocked.contains(user_id, login))
+}
+
+fn set_twitch_blocked_if_gen(
+    users: &[bks_twitch::Chatter],
+    twitch_gen: &AtomicU64,
+    expected_gen: u64,
+) {
+    let mut guard = TWITCH_BLOCKED.write().unwrap_or_else(|e| e.into_inner());
+    if twitch_gen.load(Ordering::Acquire) != expected_gen {
+        return;
+    }
+    let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
+    let before = map.clone();
+    map.replace(users);
+    if *map != before {
+        let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
+        let _ = block_watch_tx().send(next);
+    }
+}
+
+pub fn mark_twitch_blocked(user_id: String, login: String) {
+    with_blocked_users(|blocked| blocked.mark(user_id, login));
+}
+
+pub fn unmark_twitch_blocked(user_id: &str, login: &str) {
+    with_blocked_users(|blocked| blocked.unmark(user_id, login));
+}
+
+pub fn clear_twitch_blocked() {
+    with_blocked_users(TwitchBlockedUsers::clear);
+}
+
+fn spawn_block_list_sync(
+    rt: &Handle,
+    actions: Arc<TwitchActions>,
+    scopes: &[String],
+    twitch_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) {
+    let can_read = scopes.is_empty()
+        || scopes
+            .iter()
+            .any(|s| s == "user:read:blocked_users" || s == "user:manage:blocked_users");
+    if !can_read {
+        return;
+    }
+    rt.spawn(async move {
+        match actions.blocked_users().await {
+            Ok(users) => {
+                tracing::debug!("synced {} Twitch blocked users", users.len());
+                set_twitch_blocked_if_gen(&users, &twitch_gen, expected_gen);
+            }
+            Err(err) => {
+                tracing::debug!("twitch block-list sync skipped: {err:#}");
+            }
+        }
+    });
+}
 
 fn set_twitch_scopes(scopes: Option<&[String]>) {
     *TWITCH_SCOPES.write().unwrap() = scopes.map(|s| Arc::new(s.to_vec()));
@@ -189,11 +329,19 @@ impl Session {
                 user_id: creds.user_id.clone(),
                 scopes: creds.scopes.clone(),
             });
-            state.twitch_actions = Some(Arc::new(TwitchActions::new(
+            let actions = Arc::new(TwitchActions::new(
                 twitch_client_id.clone(),
                 creds.access_token,
                 creds.user_id,
-            )));
+            ));
+            spawn_block_list_sync(
+                &rt,
+                Arc::clone(&actions),
+                &creds.scopes,
+                Arc::clone(&twitch_gen),
+                1,
+            );
+            state.twitch_actions = Some(actions);
         }
         if let Ok(Some(creds)) = bks_auth::kick::load() {
             state.kick_generation = 1;
@@ -418,6 +566,7 @@ impl Session {
                 // Updated under the state lock so concurrent login/logout
                 // cannot interleave `TWITCH_SCOPES` out of sync with `state`.
                 set_twitch_scopes(None);
+                clear_twitch_blocked();
                 this.publish_locked(&s, "logged out of Twitch");
                 s.twitch_generation
             };
@@ -518,17 +667,25 @@ impl Session {
         let mut s = self.state.lock().await;
         s.twitch_auth = Some(auth);
         s.twitch_eventsub = Some(eventsub);
-        s.twitch_actions = Some(actions);
+        s.twitch_actions = Some(Arc::clone(&actions));
         s.twitch_generation += 1;
-        self.twitch_gen
-            .store(s.twitch_generation, Ordering::Release);
+        let expected_gen = s.twitch_generation;
+        self.twitch_gen.store(expected_gen, Ordering::Release);
         set_twitch_scopes(Some(&scopes));
+        clear_twitch_blocked();
+        spawn_block_list_sync(
+            &self.rt,
+            actions,
+            &scopes,
+            Arc::clone(&self.twitch_gen),
+            expected_gen,
+        );
         this_publish_locked(
             &self.changes,
             &s,
             &format!("logged in to Twitch as {}", creds.login),
         );
-        s.twitch_generation
+        expected_gen
     }
 
     async fn apply_kick(&self, creds: bks_auth::kick::Credentials) -> u64 {
@@ -806,5 +963,26 @@ mod tests {
             "UC123",
             "UC123"
         ));
+    }
+
+    #[test]
+    fn twitch_blocked_cache_tracks_updates() {
+        let mut blocked = TwitchBlockedUsers::default();
+        blocked.replace(&[bks_twitch::Chatter {
+            user_id: "100".into(),
+            user_login: "BadUser".into(),
+            user_name: "BadUser".into(),
+        }]);
+        assert!(blocked.contains("100", ""));
+        assert!(blocked.contains("", "baduser"));
+        assert!(!blocked.contains("200", "other"));
+
+        blocked.mark("200".into(), "Troll".into());
+        assert!(blocked.contains("200", "troll"));
+        blocked.unmark("200", "troll");
+        assert!(!blocked.contains("200", "troll"));
+
+        blocked.clear();
+        assert!(!blocked.contains("100", "baduser"));
     }
 }

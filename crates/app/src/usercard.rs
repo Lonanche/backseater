@@ -394,6 +394,7 @@ mod tests {
             id: id.into(),
             url: String::new(),
             title: None,
+            info: None,
         })
     }
 

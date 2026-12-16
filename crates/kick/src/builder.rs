@@ -290,12 +290,14 @@ pub fn build_badges(
                     .unwrap_or_default()
                     .to_string(),
                 title: Some(title),
+                info: None,
             })
         } else {
             std::sync::Arc::new(Badge {
                 id: b.badge_type.clone(),
                 url: String::new(),
                 title: Some(kick_badge_title(&b.badge_type)),
+                info: None,
             })
         }
     });
@@ -323,6 +325,7 @@ fn v2_badge(b: &KickBadgeV2) -> Option<std::sync::Arc<Badge>> {
         id,
         url: b.image_url.clone(),
         title: Some(title),
+        info: None,
     }))
 }
 
@@ -398,6 +401,9 @@ pub fn build_message(
         first_message: false,
         highlighted: false,
         historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     }

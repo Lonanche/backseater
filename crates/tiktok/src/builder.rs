@@ -58,6 +58,7 @@ fn author(user: &UserIdentity) -> Author {
                 id: id.into(),
                 url: url.into(),
                 title: Some(title.into()),
+                info: None,
             }));
         }
     }
@@ -67,6 +68,7 @@ fn author(user: &UserIdentity) -> Author {
                 id: "tiktok".into(),
                 url: url.into(),
                 title: image.content.as_ref().map(|c| c.name.clone()),
+                info: None,
             }));
         }
     }
@@ -153,6 +155,9 @@ fn message(
         first_message: false,
         highlighted: false,
         historical,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     })

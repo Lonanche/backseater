@@ -51,9 +51,82 @@ fn format_subscriber_title(base_title: &str, tier: Option<u64>) -> String {
     }
 }
 
+/// Formats an enriched hover title from IRC `badge-info` / `source-badge-info`
+/// metadata for subscriber, founder, and prediction badges.
+fn format_badge_info_title(set_id: &str, base_title: &str, info: &str) -> Option<String> {
+    let trimmed = info.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match set_id {
+        "subscriber" => {
+            let months = trimmed.parse::<u64>().ok().filter(|&m| m > 0)?;
+            let base = if base_title.is_empty() {
+                "Subscriber"
+            } else {
+                base_title
+            };
+            Some(format!(
+                "{base} ({months} {})",
+                bks_core::plural(months, "month", "months")
+            ))
+        }
+        "founder" => {
+            let months = trimmed.parse::<u64>().ok().filter(|&m| m > 0)?;
+            let base = if base_title.is_empty() {
+                "Founder"
+            } else {
+                base_title
+            };
+            Some(format!(
+                "{base} ({months} {})",
+                bks_core::plural(months, "month", "months")
+            ))
+        }
+        "predictions" => Some(format!("Predicted: {trimmed}")),
+        _ => None,
+    }
+}
+
 impl BadgeMap {
     pub fn is_empty(&self) -> bool {
         self.defs.is_empty()
+    }
+
+    /// Resolves an IRC badge id like `"subscriber/6"` to a shared [`bks_core::Badge`],
+    /// enriching its hover title with `badge-info` metadata when provided (exact
+    /// subscriber/founder months or prediction outcome labels).
+    pub fn resolve_with_info(
+        &self,
+        set_and_version: &str,
+        info: Option<&str>,
+    ) -> Option<Arc<bks_core::Badge>> {
+        let base = self.resolve(set_and_version)?;
+        let Some(info) = info.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Some(base);
+        };
+        let set_id = set_and_version.split('/').next().unwrap_or("");
+        let Some(title) =
+            format_badge_info_title(set_id, base.title.as_deref().unwrap_or_default(), info)
+        else {
+            return Some(base);
+        };
+        let cache_key = format!("{set_and_version}\0{info}");
+        let mut resolved = self.resolved.lock().unwrap();
+        if let Some(cached) = resolved.get(&cache_key).cloned() {
+            return Some(cached);
+        }
+        if resolved.len() >= 2048 {
+            resolved.clear();
+        }
+        let badge = Arc::new(bks_core::Badge {
+            id: base.id.clone(),
+            url: base.url.clone(),
+            title: Some(title),
+            info: None,
+        });
+        resolved.insert(cache_key, Arc::clone(&badge));
+        Some(badge)
     }
 
     /// Resolves an IRC badge id like `"subscriber/6"` to a shared [`bks_core::Badge`].
@@ -85,6 +158,7 @@ impl BadgeMap {
             id: set_and_version.to_string(),
             url: base.url.clone(),
             title,
+            info: None,
         });
         self.resolved
             .lock()
@@ -178,6 +252,7 @@ impl BadgeMap {
                             id,
                             url: url.to_string(),
                             title: Some(format_subscriber_title(base_title, tier)),
+                            info: None,
                         }),
                     );
                 }
@@ -410,5 +485,57 @@ mod tests {
             Some("6-Month Subscriber · Tier 3")
         );
         assert_eq!(map.title("vip/1"), None);
+    }
+
+    #[test]
+    fn resolve_with_info_enriches_subscriber_founder_and_prediction_titles() {
+        let map = parse(
+            r#"[
+                {"set_id":"founder","versions":[{"id":"0","title":"Founder","image_url_2x":"f"}]},
+                {"set_id":"predictions","versions":[{"id":"blue-1","title":"Predicted Blue","image_url_2x":"p"}]},
+                {"set_id":"subscriber","versions":[
+                    {"id":"0","title":"Subscriber","image_url_2x":"s0"},
+                    {"id":"12","title":"1-Year Subscriber","image_url_2x":"s12"},
+                    {"id":"2000","title":"Subscriber","image_url_2x":"s2000"}
+                ]}
+            ]"#,
+            None,
+        );
+        assert_eq!(
+            map.resolve_with_info("subscriber/12", Some("14"))
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("1-Year Subscriber (14 months)")
+        );
+        assert_eq!(
+            map.resolve_with_info("subscriber/2015", Some("15"))
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("Subscriber · Tier 2 (15 months)")
+        );
+        assert_eq!(
+            map.resolve_with_info("founder/0", Some("8"))
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("Founder (8 months)")
+        );
+        assert_eq!(
+            map.resolve_with_info("predictions/blue-1", Some("Yes"))
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("Predicted: Yes")
+        );
+        assert_eq!(
+            map.resolve_with_info("subscriber/12", None)
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("1-Year Subscriber")
+        );
+        assert_eq!(
+            map.resolve_with_info("subscriber/12", Some(""))
+                .and_then(|b| b.title.clone())
+                .as_deref(),
+            Some("1-Year Subscriber")
+        );
     }
 }

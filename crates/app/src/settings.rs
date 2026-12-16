@@ -104,6 +104,115 @@ impl ChatModesPlacement {
     pub const LABELS: &'static [&'static str] = &["Off", "Top", "Bottom"];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SoundKind {
+    Mention,
+    Event,
+    Whisper,
+    AutoMod,
+}
+
+/// Configurable custom alert audio for one notification kind (`path: None` =
+/// bundled `ping.wav`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoundAlertConfig {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_sound_volume")]
+    pub volume: f32,
+}
+
+impl Default for SoundAlertConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            volume: default_sound_volume(),
+        }
+    }
+}
+
+fn default_sound_volume() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CustomSounds {
+    #[serde(default)]
+    pub mention: SoundAlertConfig,
+    #[serde(default)]
+    pub event: SoundAlertConfig,
+    #[serde(default)]
+    pub whisper: SoundAlertConfig,
+    #[serde(default)]
+    pub automod: SoundAlertConfig,
+}
+
+impl CustomSounds {
+    pub fn get(&self, kind: SoundKind) -> &SoundAlertConfig {
+        match kind {
+            SoundKind::Mention => &self.mention,
+            SoundKind::Event => &self.event,
+            SoundKind::Whisper => &self.whisper,
+            SoundKind::AutoMod => &self.automod,
+        }
+    }
+
+    pub fn get_mut(&mut self, kind: SoundKind) -> &mut SoundAlertConfig {
+        match kind {
+            SoundKind::Mention => &mut self.mention,
+            SoundKind::Event => &mut self.event,
+            SoundKind::Whisper => &mut self.whisper,
+            SoundKind::AutoMod => &mut self.automod,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Mention,
+    GoLive,
+    Whisper,
+    AutoMod,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToastSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub mentions: bool,
+    #[serde(default = "default_true")]
+    pub go_live: bool,
+    #[serde(default = "default_true")]
+    pub whispers: bool,
+    #[serde(default = "default_true")]
+    pub automod: bool,
+}
+
+impl Default for ToastSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mentions: true,
+            go_live: true,
+            whispers: true,
+            automod: true,
+        }
+    }
+}
+
+impl ToastSettings {
+    pub fn allows(&self, kind: ToastKind) -> bool {
+        self.enabled
+            && match kind {
+                ToastKind::Mention => self.mentions,
+                ToastKind::GoLive => self.go_live,
+                ToastKind::Whisper => self.whispers,
+                ToastKind::AutoMod => self.automod,
+            }
+    }
+}
+
 /// How link previews (YouTube videos + Twitch/Kick clips) are shown: not at all,
 /// as a hover tooltip, or as an inline in-chat card under the message.
 /// `Tooltip` by default.
@@ -337,6 +446,27 @@ pub struct Settings {
     /// yet, so an intentionally emptied list stays empty on later launches.
     #[serde(default)]
     pub mod_buttons_seeded: bool,
+    /// Whether the global Whispers tab appears in the tab strip when authorized
+    /// (session-only inbox; on by default when Twitch whispers scopes are granted).
+    #[serde(default = "default_true")]
+    pub whispers_tab: bool,
+    /// Whether incoming whispers play an alert sound. On by default.
+    #[serde(default = "default_true")]
+    pub whisper_sound: bool,
+    /// Whether AutoMod holds play an alert sound. Off by default.
+    #[serde(default)]
+    pub automod_sound: bool,
+    /// Per-category custom sound file + volume overrides.
+    #[serde(default)]
+    pub custom_sounds: CustomSounds,
+    /// Windows desktop toast notification preferences (only when unfocused and
+    /// never while Streamer Mode is active).
+    #[serde(default)]
+    pub desktop_toasts: ToastSettings,
+    /// Whether new Hype Train / Poll / Prediction activity cards expand
+    /// automatically instead of staying collapsed in the pill strip.
+    #[serde(default)]
+    pub auto_expand_activity_cards: bool,
     /// The scope tier the last Twitch login requested (Account → the login
     /// permissions chooser). `None` = never chosen — the chooser then defaults
     /// to chat-only, the least scary consent screen.
@@ -391,6 +521,12 @@ impl Default for Settings {
             mod_button_mode: ModButtonMode::default(),
             mod_buttons: default_mod_buttons(),
             mod_buttons_seeded: true,
+            whispers_tab: true,
+            whisper_sound: true,
+            automod_sound: false,
+            custom_sounds: CustomSounds::default(),
+            desktop_toasts: ToastSettings::default(),
+            auto_expand_activity_cards: false,
             twitch_login_scopes: None,
         }
     }
@@ -477,8 +613,13 @@ struct RuntimeSettings {
     mod_button_mode: ModButtonMode,
     mod_buttons: Arc<Vec<ModButton>>,
     mention_sound: bool,
+    whisper_sound: bool,
+    automod_sound: bool,
+    custom_sounds: CustomSounds,
+    desktop_toasts: ToastSettings,
     streamer_mute_sounds: bool,
     suppressed_opacity: f32,
+    font_size: f32,
     show_pinned_twitch: bool,
     show_pinned_kick: bool,
     show_status_bar: bool,
@@ -488,6 +629,7 @@ struct RuntimeSettings {
     show_timestamps_mentions: bool,
     pause_chat_on_hover: bool,
     compact_chat: bool,
+    auto_expand_activity_cards: bool,
     link_preview_mode: LinkPreviewMode,
     streamer_hide_thumbnails: bool,
     show_7tv_emote_notices: bool,
@@ -500,8 +642,13 @@ impl Default for RuntimeSettings {
             mod_button_mode: ModButtonMode::Always,
             mod_buttons: Arc::new(Vec::new()),
             mention_sound: false,
+            whisper_sound: true,
+            automod_sound: false,
+            custom_sounds: CustomSounds::default(),
+            desktop_toasts: ToastSettings::default(),
             streamer_mute_sounds: true,
             suppressed_opacity: DEFAULT_SUPPRESSED_OPACITY,
+            font_size: DEFAULT_FONT_SIZE,
             show_pinned_twitch: true,
             show_pinned_kick: true,
             show_status_bar: true,
@@ -511,6 +658,7 @@ impl Default for RuntimeSettings {
             show_timestamps_mentions: true,
             pause_chat_on_hover: false,
             compact_chat: false,
+            auto_expand_activity_cards: false,
             link_preview_mode: LinkPreviewMode::Tooltip,
             streamer_hide_thumbnails: true,
             show_7tv_emote_notices: true,
@@ -530,9 +678,11 @@ impl RuntimeSettings {
         self.show_timestamps_mentions = settings.show_timestamps_mentions;
         self.pause_chat_on_hover = settings.pause_chat_on_hover;
         self.compact_chat = settings.compact_chat;
+        self.auto_expand_activity_cards = settings.auto_expand_activity_cards;
         self.link_preview_mode = settings.link_preview_mode;
         self.streamer_hide_thumbnails = settings.streamer_hide_thumbnails;
         self.show_7tv_emote_notices = settings.show_7tv_emote_notices;
+        self.font_size = settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.suppressed_opacity = settings.suppressed_opacity.clamp(
             *SUPPRESSED_OPACITY_RANGE.start(),
             *SUPPRESSED_OPACITY_RANGE.end(),
@@ -541,6 +691,10 @@ impl RuntimeSettings {
 
     fn apply_sound(&mut self, settings: &Settings) {
         self.mention_sound = settings.mention_sound;
+        self.whisper_sound = settings.whisper_sound;
+        self.automod_sound = settings.automod_sound;
+        self.custom_sounds = settings.custom_sounds.clone();
+        self.desktop_toasts = settings.desktop_toasts.clone();
         self.streamer_mute_sounds = settings.streamer_mute_sounds;
     }
 
@@ -571,6 +725,22 @@ pub fn mention_sound_enabled() -> bool {
     runtime().read().unwrap().mention_sound
 }
 
+pub fn whisper_sound_enabled() -> bool {
+    runtime().read().unwrap().whisper_sound
+}
+
+pub fn automod_sound_enabled() -> bool {
+    runtime().read().unwrap().automod_sound
+}
+
+pub fn sound_config(kind: SoundKind) -> SoundAlertConfig {
+    runtime().read().unwrap().custom_sounds.get(kind).clone()
+}
+
+pub fn toast_enabled_for(kind: ToastKind) -> bool {
+    runtime().read().unwrap().desktop_toasts.allows(kind)
+}
+
 /// Whether active streamer mode should silence mention pings.
 pub fn streamer_mute_sounds() -> bool {
     runtime().read().unwrap().streamer_mute_sounds
@@ -578,6 +748,10 @@ pub fn streamer_mute_sounds() -> bool {
 
 /// The opacity a suppressed message renders at (process-wide, like the theme
 /// flag). Read per row by `render::render_message`.
+pub fn chat_font_size() -> f32 {
+    runtime().read().unwrap().font_size
+}
+
 pub fn suppressed_opacity() -> f32 {
     runtime().read().unwrap().suppressed_opacity
 }
@@ -603,6 +777,12 @@ pub fn pause_chat_on_hover() -> bool {
 /// persisted, process-wide). Read per row by `render::render_message`.
 pub fn compact_chat() -> bool {
     runtime().read().unwrap().compact_chat
+}
+
+/// Whether new Hype Train / Poll / Prediction activity cards expand
+/// automatically when they start (persisted, process-wide).
+pub fn auto_expand_activity_cards() -> bool {
+    runtime().read().unwrap().auto_expand_activity_cards
 }
 
 /// Whether the live status bar (viewer counts) is enabled (a persisted,

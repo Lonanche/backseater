@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bks_core::{Badge, Emote, Message, NamePaint, Platform};
+use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 pub use tokio::sync::mpsc::error::TrySendError;
 
@@ -123,6 +124,9 @@ pub struct EventDetails {
     /// event happened before this session. Lives here (not on
     /// [`ChatEvent::Event`]) so live construction sites stay untouched.
     pub historical: bool,
+    /// Shared-chat source channel id when a public event was relayed from
+    /// another channel in a shared-chat session.
+    pub source: Option<bks_core::MessageSource>,
 }
 
 /// A channel's active chat-restriction modes, platform-agnostic. Always a
@@ -199,6 +203,13 @@ pub struct AutoModHeldEvent {
 }
 
 #[derive(Clone, Debug)]
+pub struct ActionError {
+    pub text: String,
+    pub action_label: String,
+    pub action_url: String,
+}
+
+#[derive(Clone, Debug)]
 pub enum ChatEvent {
     /// A chat message (`Arc` so multi-tab fan-out shares one allocation).
     Message(Arc<Message>),
@@ -210,6 +221,9 @@ pub enum ChatEvent {
     /// Shown in the chat log as a distinct, selectable, copyable row — the kind of
     /// message a user would want to paste when reporting a problem.
     Error(String),
+    /// A user-facing error with a contextual clickable action link (e.g.
+    /// "Open on Twitch ↗" to verify or accept chat rules).
+    ActionError(Box<ActionError>),
     /// A user-visible informational notice — moderation outcomes the user should
     /// see in chat ("mod timed out user for 10m", "mod deleted a message by user",
     /// ...). Shown as a muted system row, unlike [`ChatEvent::System`] (status
@@ -289,6 +303,11 @@ pub enum ChatEvent {
     },
     /// A stream went live or offline. Boxed to keep `ChatEvent` compact.
     Live(Box<LiveEvent>),
+    /// Hint from a push transport (Hermes `stream-up` or EventSub
+    /// `stream.online`/`stream.offline`/`channel.update`) that live status
+    /// changed and the poller should refresh immediately instead of waiting for
+    /// the 30s tick.
+    LiveRefresh { platform: Platform },
     /// The channel's chat-restriction modes changed on `platform`.
     ChatModes {
         platform: Platform,
@@ -299,6 +318,200 @@ pub enum ChatEvent {
         platform: Platform,
         count: Option<u64>,
     },
+    /// Stream-level live activity (Shared Chat, Hype Train, Polls, Predictions,
+    /// Goals, Charity). Boxed to keep `ChatEvent` compact.
+    Activity(Box<ActivityUpdate>),
+    /// Channel Points custom reward redemption added/updated — notifies the
+    /// Stream Tools fulfillment queue to refresh.
+    RedemptionsChanged { platform: Platform },
+}
+
+/// Which activity slot an update targets (at most one active entry per
+/// `(Platform, ActivitySlot)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ActivitySlot {
+    SharedChat,
+    HypeTrain,
+    Poll,
+    Prediction,
+    Goal,
+    Charity,
+}
+
+/// Live activity payload routed from a platform feed to [`ChatEvent::Activity`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivityUpdate {
+    pub platform: Platform,
+    pub slot: ActivitySlot,
+    /// `None` clears the slot (e.g. session ended / finalized and dismissed).
+    pub activity: Option<StreamActivity>,
+}
+
+/// A participating channel in a Twitch Shared Chat session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedChatParticipant {
+    pub broadcaster_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub is_host: bool,
+}
+
+/// Active Shared Chat session state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedChatActivity {
+    pub session_id: String,
+    pub host_broadcaster_id: String,
+    pub participants: Vec<SharedChatParticipant>,
+}
+
+/// One option on a Twitch Poll.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollChoice {
+    pub id: String,
+    pub title: String,
+    pub votes: u64,
+    pub channel_points_votes: u64,
+    pub bits_votes: u64,
+}
+
+/// Lifecycle state of a Twitch Poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollStatus {
+    Active,
+    Completed,
+    Terminated,
+    Archived,
+    Moderated,
+    Invalid,
+}
+
+/// Active or recently ended Poll state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollActivity {
+    pub id: String,
+    pub broadcaster_id: String,
+    pub title: String,
+    pub choices: Vec<PollChoice>,
+    pub status: PollStatus,
+    pub channel_points_voting_enabled: bool,
+    pub channel_points_per_vote: u64,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<DateTime<Utc>>,
+}
+
+/// One outcome of a Twitch Prediction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictionOutcome {
+    pub id: String,
+    pub title: String,
+    /// `"BLUE"` or `"PINK"` (or fallback index color).
+    pub color: String,
+    pub users: u64,
+    pub channel_points: u64,
+}
+
+/// Lifecycle state of a Twitch Prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PredictionStatus {
+    Active,
+    Locked,
+    Resolved,
+    Canceled,
+}
+
+/// Active or recently ended Prediction state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PredictionActivity {
+    pub id: String,
+    pub broadcaster_id: String,
+    pub title: String,
+    pub outcomes: Vec<PredictionOutcome>,
+    pub winning_outcome_id: Option<String>,
+    pub status: PredictionStatus,
+    pub locks_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Top contributor on a Hype Train.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypeContributor {
+    pub user_name: String,
+    pub total: u64,
+    pub kind: String,
+}
+
+/// Active or cooling-down Hype Train state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HypeTrainActivity {
+    pub id: String,
+    pub level: u32,
+    pub total: u64,
+    pub progress: u64,
+    pub goal: u64,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub cooldown_ends_at: Option<DateTime<Utc>>,
+    pub top_contributions: Vec<HypeContributor>,
+    pub is_golden_kappa: bool,
+    pub is_treasure: bool,
+    pub ended: bool,
+}
+
+/// Active creator goal (Followers / Subscriptions).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalActivity {
+    pub id: String,
+    pub kind: String,
+    pub description: String,
+    pub current_amount: u64,
+    pub target_amount: u64,
+}
+
+/// Active charity fundraising campaign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CharityActivity {
+    pub id: String,
+    pub charity_name: String,
+    pub description: String,
+    pub current_value: u64,
+    pub decimal_places: u32,
+    pub currency: String,
+    pub target_value: Option<u64>,
+}
+
+/// Current state of one activity slot for a channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StreamActivity {
+    SharedChat(SharedChatActivity),
+    Poll(PollActivity),
+    Prediction(PredictionActivity),
+    HypeTrain(HypeTrainActivity),
+    Goal(GoalActivity),
+    Charity(CharityActivity),
+}
+
+impl StreamActivity {
+    pub fn slot(&self) -> ActivitySlot {
+        match self {
+            Self::SharedChat(_) => ActivitySlot::SharedChat,
+            Self::Poll(_) => ActivitySlot::Poll,
+            Self::Prediction(_) => ActivitySlot::Prediction,
+            Self::HypeTrain(_) => ActivitySlot::HypeTrain,
+            Self::Goal(_) => ActivitySlot::Goal,
+            Self::Charity(_) => ActivitySlot::Charity,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::SharedChat(s) => &s.session_id,
+            Self::Poll(p) => &p.id,
+            Self::Prediction(p) => &p.id,
+            Self::HypeTrain(h) => &h.id,
+            Self::Goal(g) => &g.id,
+            Self::Charity(c) => &c.id,
+        }
+    }
 }
 
 /// The treatment level of a platform's suspicious-user marking (Twitch's "Low

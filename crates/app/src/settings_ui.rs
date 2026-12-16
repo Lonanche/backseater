@@ -12,6 +12,7 @@ use gpui_component::searchable_list::SearchableVec;
 mod account;
 mod appearance;
 mod mod_buttons;
+mod notifications;
 mod tab_settings;
 mod terms;
 mod themes;
@@ -910,6 +911,9 @@ impl SettingsView {
                 .gap_5()
                 .child(self.term_list_section(TermList::global(TermKind::Mentions), cx))
                 .child(self.mentions_tab_section(cx))
+                .child(self.whispers_tab_section(cx))
+                .child(self.desktop_toasts_section(cx))
+                .child(self.custom_sounds_section(cx))
                 .child(self.term_list_section(TermList::global(TermKind::Ignore), cx))
                 .child(self.term_list_section(TermList::global(TermKind::Suppress), cx))
                 .child(self.suppressed_opacity_section(cx)),

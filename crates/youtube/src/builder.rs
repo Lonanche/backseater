@@ -94,6 +94,9 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
         first_message: false,
         highlighted: false,
         historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
         source: None,
     }))
@@ -170,6 +173,9 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
             first_message: false,
             highlighted: false,
             historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
             reward_id: None,
             source: None,
         }))
@@ -417,6 +423,7 @@ fn author_badges(r: &Value) -> Vec<AuthorBadge> {
                     id: format!("member/{tooltip}"),
                     url,
                     title: (!tooltip.is_empty()).then(|| tooltip.clone()),
+                    info: None,
                 })
             });
             Some(AuthorBadge { badge, membership })

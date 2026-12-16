@@ -157,9 +157,12 @@ mod tests {
             elements: vec![],
             reply: None,
             first_message: false,
+            returning_chatter: false,
+            is_action: false,
             highlighted: false,
             historical: false,
             reward_id: None,
+            effect: None,
             source: None,
         })
     }
@@ -290,6 +293,7 @@ mod tests {
             message: Some(msg.clone()),
             accent: None,
             actor: None,
+            source: None,
             historical: false,
         }]);
         for include_events in [false, true] {

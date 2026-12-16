@@ -112,15 +112,27 @@ fn parse_history_line(channel: &str, line: &str, historical: bool) -> Option<Cha
     let shared = crate::shared_chat::SharedChatTags {
         room_id: irc.tag("source-room-id"),
         badges: irc.tag("source-badges"),
+        badge_info: irc.tag("source-badge-info"),
     };
     match tmi::Message::from_irc(irc.clone()).ok()? {
         tmi::Message::Privmsg(pm) => {
-            // Historical messages don't carry the live "first message" highlight.
+            // Historical messages don't carry the live "first message" or
+            // "returning chatter" highlights.
             // The "Highlight My Message" tint (set from the msg-id tag inside
             // privmsg_to_message) is kept, though: unlike an ephemeral event row,
             // a highlighted message is a real chat line that stays highlighted in
             // scrollback (Twitch web keeps it too).
-            let mut msg = privmsg_to_message(channel, &pm, false, raw_gifs, shared);
+            let mut msg = privmsg_to_message(
+                channel,
+                &pm,
+                crate::connector::PrivmsgExtras {
+                    raw_gifs,
+                    badge_info: irc.tag("badge-info"),
+                    animation_id: irc.tag("animation-id"),
+                    shared,
+                    ..Default::default()
+                },
+            );
             msg.historical = historical;
             Some(crate::cheers::privmsg_event(msg, irc.tag("bits")))
         }

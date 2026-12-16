@@ -112,8 +112,11 @@ pub(crate) enum Row {
     System(String),
     /// A user-facing error (login/send/moderation failure, a bad command, ...),
     /// shown as a distinct, selectable, copyable row so it can be pasted into a bug
-    /// report. Carries the full error text.
-    Error(String),
+    /// report. Carries the full error text and an optional `(label, url)` button.
+    Error {
+        text: String,
+        action: Option<(String, String)>,
+    },
     /// A public channel event (sub/gift/raid), shown as a highlighted row. The
     /// `kind` lets the events panel filter which kinds it lists. `message` is the
     /// chatter's attached sub message as a full message (author + badges + body),
@@ -132,6 +135,9 @@ pub(crate) enum Row {
         /// connector supplied one, so the log can make the leading name (e.g.
         /// the person redeeming / subscribing) clickable to open their usercard.
         actor: Option<String>,
+        /// Shared-chat source channel id when the public event was relayed from
+        /// another channel in a shared-chat session.
+        source: Option<bks_core::MessageSource>,
         /// Replayed from the join backlog (`EventDetails::historical`): sorted
         /// into the log by timestamp, rendered faded, never flashes the tab —
         /// like [`Message::historical`].
@@ -348,6 +354,8 @@ pub(super) enum PopupItem {
     /// A slash command under one spelling (aliases are their own rows), its
     /// row showing usage + description; inserted as `/name `.
     Command(crate::commands::CommandMatch),
+    /// A named Twitch `/color` candidate with its RGB swatch preview.
+    Color(&'static str, u32),
 }
 
 impl PopupItem {
@@ -357,6 +365,7 @@ impl PopupItem {
             PopupItem::Mention(name) => format!("@{name}"),
             PopupItem::Emote(e) => e.name.clone(),
             PopupItem::Command(m) => format!("/{}", m.name),
+            PopupItem::Color(name, _) => (*name).to_string(),
         }
     }
 }

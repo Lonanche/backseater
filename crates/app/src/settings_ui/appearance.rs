@@ -182,6 +182,23 @@ impl SettingsView {
                                 });
                             }))
                             .into_any_element(),
+                    ))
+                    .child(card_divider())
+                    .child(setting_row(
+                        "Auto-expand live activity cards",
+                        Some(
+                            "Automatically expand Hype Train, Poll, or Prediction cards when \
+                             they go live instead of keeping them collapsed in the pill strip.",
+                        ),
+                        Switch::new("auto-expand-activity-cards")
+                            .small()
+                            .checked(self.settings.auto_expand_activity_cards)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.with_app(cx, |app, cx| {
+                                    app.set_auto_expand_activity_cards(*checked, cx)
+                                });
+                            }))
+                            .into_any_element(),
                     )),
             )
             .child(div().h_1())

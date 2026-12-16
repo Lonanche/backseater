@@ -23,11 +23,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(300);
 /// Bounds one lookup so a stalled request can't pin a channel as "loading".
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The raw shared-chat IRC tags of a PRIVMSG (both absent for normal chat).
+/// The raw shared-chat IRC tags of a PRIVMSG/USERNOTICE (absent for normal chat).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SharedChatTags<'a> {
     pub room_id: Option<&'a str>,
     pub badges: Option<&'a str>,
+    pub badge_info: Option<&'a str>,
 }
 
 /// A resolved shared-chat source channel: what the UI draws for its relayed
@@ -48,7 +49,10 @@ impl SharedSource {
     pub fn resolve_badges(&self, badges: &[Arc<Badge>]) -> Vec<Arc<Badge>> {
         badges
             .iter()
-            .filter_map(|badge| self.badges.resolve(&badge.id))
+            .filter_map(|badge| {
+                self.badges
+                    .resolve_with_info(&badge.id, badge.info.as_deref())
+            })
             .collect()
     }
 }
@@ -72,9 +76,46 @@ pub(crate) fn source_from_tags(
     })
 }
 
+/// Parses a `badge-info` or `source-badge-info` tag into `(set_id, value)`
+/// pairs, unescaping IRC tag escapes (`\s` → space, etc.).
+pub(crate) fn parse_badge_info(raw: Option<&str>) -> Vec<(&str, String)> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|entry| {
+            let (set, val) = entry.split_once('/')?;
+            if set.is_empty() || val.is_empty() {
+                return None;
+            }
+            let val = tmi::maybe_unescape(val).into_owned();
+            (!val.is_empty()).then_some((set, val))
+        })
+        .collect()
+}
+
+/// Finds the matching `badge-info` value for a `set/version` badge id.
+pub(crate) fn info_for_badge<'a>(
+    pairs: &'a [(&str, String)],
+    set_and_version: &str,
+) -> Option<&'a str> {
+    let set = set_and_version.split('/').next()?;
+    pairs
+        .iter()
+        .find(|(k, _)| *k == set)
+        .map(|(_, v)| v.as_str())
+}
+
 /// Parses a `source-badges` tag (`subscriber/12,moderator/1`, same shape as
-/// `badges`) into unresolved `set/version` badges.
+/// `badges`) into unresolved `set/version` badges, attaching any matching
+/// `badge-info` / `source-badge-info` values.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn badges_from_tag(raw: &str) -> Vec<Arc<Badge>> {
+    badges_from_tag_with_info(raw, None)
+}
+
+pub(crate) fn badges_from_tag_with_info(raw: &str, raw_info: Option<&str>) -> Vec<Arc<Badge>> {
+    let info_pairs = parse_badge_info(raw_info);
     raw.split(',')
         .filter(|b| b.contains('/'))
         .map(|id| {
@@ -82,6 +123,7 @@ pub(crate) fn badges_from_tag(raw: &str) -> Vec<Arc<Badge>> {
                 id: id.to_string(),
                 url: String::new(),
                 title: None,
+                info: info_for_badge(&info_pairs, id).map(str::to_string),
             })
         })
         .collect()
@@ -226,16 +268,27 @@ mod tests {
     #[test]
     fn relayed_message_uses_source_badges() {
         use tmi::{FromIrc, IrcMessageRef};
-        let raw = "@badges=subscriber/3;source-badges=subscriber/24,vip/1;room-id=1;source-room-id=2;id=a;user-id=9;display-name=U;tmi-sent-ts=1 :u!u@u.tmi.twitch.tv PRIVMSG #one :hi";
+        let raw = "@badge-info=subscriber/3;badges=subscriber/3;source-badge-info=predictions/Believe\\sIt,subscriber/24;source-badges=predictions/blue-1,subscriber/12,vip/1;room-id=1;source-room-id=2;id=a;user-id=9;display-name=U;tmi-sent-ts=1 :u!u@u.tmi.twitch.tv PRIVMSG #one :hi";
         let irc = IrcMessageRef::parse(raw).unwrap();
         let shared = SharedChatTags {
             room_id: irc.tag("source-room-id"),
             badges: irc.tag("source-badges"),
+            badge_info: irc.tag("source-badge-info"),
         };
         let pm = tmi::msg::Privmsg::from_irc(irc.clone()).unwrap();
-        let msg = crate::connector::privmsg_to_message("#one", &pm, false, "", shared);
+        let msg = crate::connector::privmsg_to_message(
+            "#one",
+            &pm,
+            crate::connector::PrivmsgExtras {
+                shared,
+                ..Default::default()
+            },
+        );
         assert_eq!(msg.source.unwrap().id, "2");
         let ids: Vec<&str> = msg.author.badges.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["subscriber/24", "vip/1"]);
+        assert_eq!(ids, ["predictions/blue-1", "subscriber/12", "vip/1"]);
+        assert_eq!(msg.author.badges[0].info.as_deref(), Some("Believe It"));
+        assert_eq!(msg.author.badges[1].info.as_deref(), Some("24"));
+        assert_eq!(msg.author.badges[2].info, None);
     }
 }

@@ -263,7 +263,12 @@ fn start_source(session: Session, key: SourceKey) -> Arc<SharedSource> {
             controller.start();
             spawn_connection(
                 &tx,
-                poll_twitch_live(key.channel.clone(), tx.clone(), session.clone()),
+                poll_twitch_live(
+                    key.channel.clone(),
+                    tx.clone(),
+                    session.clone(),
+                    Arc::clone(&source.hub),
+                ),
             );
         }
         Platform::Kick => {
@@ -372,12 +377,13 @@ type LiveSnapshot = (
 /// Polls Twitch live status (via IVR, anonymous) and emits a `Live` event on
 /// every transition — including the first observation if the channel is live, so
 /// opening a tab on an already-live stream still shows the notice.
-async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
+async fn poll_twitch_live(channel: String, tx: Sink, session: Session, hub: Arc<SourceHub>) {
     let mut previous: Option<LiveSnapshot> = None;
     let mut last_cache: Option<Option<LastStream>> = None;
     let mut last_cache_authed = false;
     let mut seeded = false;
     let mut live_seen = false;
+    let mut triggered_by_push = false;
     while !tx.is_closed() {
         let snapshot: anyhow::Result<LiveSnapshot> = async {
             let status = bks_twitch::fetch_live_status(&channel).await?;
@@ -452,7 +458,7 @@ async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
             ))
         }
         .await;
-        match snapshot {
+        let retry_fast = match snapshot {
             Ok(snapshot) if previous.as_ref() != Some(&snapshot) => {
                 let (live, title, game, started_at, last_stream) = snapshot.clone();
                 previous = Some(snapshot);
@@ -472,11 +478,24 @@ async fn poll_twitch_live(channel: String, tx: Sink, session: Session) {
                 {
                     break;
                 }
+                false
             }
-            Ok(_) => {}
-            Err(err) => tracing::warn!("live-status check failed for Twitch: {err:#}"),
+            Ok(_) => triggered_by_push,
+            Err(err) => {
+                tracing::warn!("live-status check failed for Twitch: {err:#}");
+                false
+            }
+        };
+        let delay = std::time::Duration::from_secs(if retry_fast { 4 } else { LIVE_POLL_SECS });
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {
+                triggered_by_push = false;
+            }
+            _ = hub.wait_live_refresh() => {
+                triggered_by_push = true;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_secs(LIVE_POLL_SECS)).await;
     }
 }
 
@@ -709,6 +728,101 @@ pub async fn run_twitch(
                                     tracing::debug!("twitch pinned-message seed skipped: {err:#}")
                                 }
                             }
+                            match bks_twitch::fetch_shared_chat_session(&auth, &channel_id).await {
+                                Ok(opt) => {
+                                    let _ = tx
+                                        .send(ChatEvent::Activity(Box::new(
+                                            bks_platform::ActivityUpdate {
+                                                platform: bks_core::Platform::Twitch,
+                                                slot: bks_platform::ActivitySlot::SharedChat,
+                                                activity: opt
+                                                    .map(bks_platform::StreamActivity::SharedChat),
+                                            },
+                                        )))
+                                        .await;
+                                }
+                                Err(err) => {
+                                    tracing::debug!("twitch shared-chat seed skipped: {err:#}")
+                                }
+                            }
+                            if auth.wants_polls(&channel_id) {
+                                match bks_twitch::fetch_active_poll(&auth, &channel_id).await {
+                                    Ok(opt) => {
+                                        let _ = tx
+                                            .send(ChatEvent::Activity(Box::new(
+                                                bks_platform::ActivityUpdate {
+                                                    platform: bks_core::Platform::Twitch,
+                                                    slot: bks_platform::ActivitySlot::Poll,
+                                                    activity: opt
+                                                        .map(bks_platform::StreamActivity::Poll),
+                                                },
+                                            )))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!("twitch poll seed skipped: {err:#}")
+                                    }
+                                }
+                            }
+                            if auth.wants_predictions(&channel_id) {
+                                match bks_twitch::fetch_active_prediction(&auth, &channel_id).await
+                                {
+                                    Ok(opt) => {
+                                        let _ = tx
+                                            .send(ChatEvent::Activity(Box::new(
+                                                bks_platform::ActivityUpdate {
+                                                    platform: bks_core::Platform::Twitch,
+                                                    slot: bks_platform::ActivitySlot::Prediction,
+                                                    activity: opt.map(
+                                                        bks_platform::StreamActivity::Prediction,
+                                                    ),
+                                                },
+                                            )))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!("twitch prediction seed skipped: {err:#}")
+                                    }
+                                }
+                            }
+                            if auth.wants_goals(&channel_id) {
+                                match bks_twitch::fetch_creator_goal(&auth, &channel_id).await {
+                                    Ok(opt) => {
+                                        let _ = tx
+                                            .send(ChatEvent::Activity(Box::new(
+                                                bks_platform::ActivityUpdate {
+                                                    platform: bks_core::Platform::Twitch,
+                                                    slot: bks_platform::ActivitySlot::Goal,
+                                                    activity: opt
+                                                        .map(bks_platform::StreamActivity::Goal),
+                                                },
+                                            )))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!("twitch goal seed skipped: {err:#}")
+                                    }
+                                }
+                            }
+                            if auth.wants_charity(&channel_id) {
+                                match bks_twitch::fetch_charity_campaign(&auth, &channel_id).await {
+                                    Ok(opt) => {
+                                        let _ = tx
+                                            .send(ChatEvent::Activity(Box::new(
+                                                bks_platform::ActivityUpdate {
+                                                    platform: bks_core::Platform::Twitch,
+                                                    slot: bks_platform::ActivitySlot::Charity,
+                                                    activity: opt
+                                                        .map(bks_platform::StreamActivity::Charity),
+                                                },
+                                            )))
+                                            .await;
+                                    }
+                                    Err(err) => {
+                                        tracing::debug!("twitch charity seed skipped: {err:#}")
+                                    }
+                                }
+                            }
                         }));
                     }
                 }
@@ -801,6 +915,18 @@ pub async fn run_twitch(
                 sources.enqueue(&msg);
                 cosmetics.enqueue(&msg.author.user_id, msg.platform);
                 ChatEvent::Message(msg)
+            }
+            ChatEvent::Event(ev) => {
+                let resolved = resolve_chat_event(&registry, &badges, ChatEvent::Event(ev));
+                if let ChatEvent::Event(ev) = &resolved {
+                    if let Some(source) = &ev.details.source {
+                        sources.enqueue_id(ev.platform, &source.id);
+                    }
+                    if let Some(msg) = &ev.message {
+                        sources.enqueue(msg);
+                    }
+                }
+                resolved
             }
             // A sub/resub's attached message (and everything else) is resolved the
             // same way as the history backlog.
@@ -973,23 +1099,25 @@ impl SourceQueue {
     }
 
     fn enqueue(&mut self, msg: &bks_core::Message) {
-        let Some(source) = &msg.source else {
-            return;
-        };
-        if bks_twitch::shared_source(&source.id).is_some() {
+        if let Some(source) = &msg.source {
+            self.enqueue_id(msg.platform, &source.id);
+        }
+    }
+
+    fn enqueue_id(&mut self, platform: bks_core::Platform, source_id: &str) {
+        if source_id.is_empty() || bks_twitch::shared_source(source_id).is_some() {
             return;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if !pending.insert(source.id.clone()) {
+        if !pending.insert(source_id.to_string()) {
             return;
         }
         drop(pending);
         self.tasks.retain(|task| !task.is_finished());
-        let (sink, pending, id, platform) = (
+        let (sink, pending, id) = (
             self.sink.clone(),
             self.pending.clone(),
-            source.id.clone(),
-            msg.platform,
+            source_id.to_string(),
         );
         self.tasks.push(runtime().spawn(async move {
             let loaded = bks_twitch::load_shared_source(&id).await;
@@ -1062,6 +1190,13 @@ async fn emit_history(
         if let ChatEvent::Message(msg) = &event {
             cosmetics.enqueue(&msg.author.user_id, msg.platform);
             sources.enqueue(msg);
+        } else if let ChatEvent::Event(ev) = &event {
+            if let Some(source) = &ev.details.source {
+                sources.enqueue_id(ev.platform, &source.id);
+            }
+            if let Some(msg) = &ev.message {
+                sources.enqueue(msg);
+            }
         }
         if tx.send(event).await.is_err() {
             break; // UI side dropped the receiver.
@@ -1147,7 +1282,7 @@ fn resolve_badges(msg: &mut bks_core::Message, badges: &BadgeMap) {
         .author
         .badges
         .iter()
-        .filter_map(|badge| badges.resolve(&badge.id))
+        .filter_map(|badge| badges.resolve_with_info(&badge.id, badge.info.as_deref()))
         .collect();
 }
 
@@ -1823,6 +1958,7 @@ fn resolve_kick_badges(msg: &mut bks_core::Message) {
                 id: badge.id.clone(),
                 url: path.to_string(),
                 title: badge.title.clone(),
+                info: None,
             })
         });
         if entry.title == badge.title {
@@ -1832,6 +1968,7 @@ fn resolve_kick_badges(msg: &mut bks_core::Message) {
                 id: badge.id.clone(),
                 url: path.to_string(),
                 title: badge.title.clone(),
+                info: None,
             }));
         }
     }
@@ -2201,6 +2338,9 @@ mod shared_source_tests {
             first_message: false,
             highlighted: false,
             historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
             reward_id: None,
             source: None,
         }))

@@ -200,6 +200,8 @@ pub enum ChannelEvent {
     RowsChanged(RowChange),
     Repaint,
     PinsChanged,
+    ActivityChanged,
+    RedemptionsChanged,
     EmotesChanged,
     StatusChanged,
     /// A viewer count changed. Split from [`RowsChanged`](Self::RowsChanged) because it
@@ -239,6 +241,19 @@ impl RowChange {
         }
         if let Row::AutoMod { message_id, .. } = row {
             return matches!(self, Self::Message(Platform::Twitch, id) if id == message_id);
+        }
+        if let (
+            Self::Source(platform, id),
+            Row::Event {
+                platform: ev_platform,
+                source: Some(src),
+                ..
+            },
+        ) = (self, row)
+            && *platform == *ev_platform
+            && src.id == *id
+        {
+            return true;
         }
         let Some(msg) = borrowed_message(row) else {
             return false;
@@ -326,6 +341,8 @@ pub struct ChannelModel {
     retention_tick: u8,
     /// Active pinned message per platform (shown as a banner).
     pub pins: HashMap<Platform, ActivePin>,
+    /// Live activity slots per platform (Shared Chat, Hype Train, Polls, Predictions, Goals, Charity).
+    pub activities: HashMap<(Platform, bks_platform::ActivitySlot), bks_platform::StreamActivity>,
     /// Latest live status per platform (for the tab strip's hover tooltip).
     pub live_status: HashMap<Platform, LiveInfo>,
     /// Latest concurrent viewer count per platform (for the status bar), fed by
@@ -827,6 +844,7 @@ impl ChannelModel {
         }
         let accent = details.accent;
         let actor = details.actor.clone();
+        let source = details.source.clone();
         self.events.push_back(RetainedEvent {
             platform,
             kind,
@@ -858,6 +876,7 @@ impl ChannelModel {
                 message,
                 accent,
                 actor,
+                source,
                 historical: false,
             },
             cx,
@@ -983,7 +1002,14 @@ impl ChannelModel {
             }
             ChatEvent::System(text) => tracing::info!("{text}"),
             ChatEvent::Notice(text) => self.row_push_back(Row::System(text), cx),
-            ChatEvent::Error(text) => self.row_push_back(Row::Error(text), cx),
+            ChatEvent::Error(text) => self.row_push_back(Row::Error { text, action: None }, cx),
+            ChatEvent::ActionError(err) => self.row_push_back(
+                Row::Error {
+                    text: err.text,
+                    action: Some((err.action_label, err.action_url)),
+                },
+                cx,
+            ),
             ChatEvent::Event(ev) => {
                 let bks_platform::EventPayload {
                     platform,
@@ -1018,6 +1044,7 @@ impl ChannelModel {
                         message,
                         accent: details.accent,
                         actor: details.actor,
+                        source: details.source,
                         historical: true,
                     };
                     match self.historical_insert_ix(timestamp) {
@@ -1067,9 +1094,17 @@ impl ChannelModel {
                     reason,
                     ..
                 } = *ev;
+                let is_hist = seed_historical || historical;
+                if !is_hist {
+                    if crate::settings::automod_sound_enabled() {
+                        crate::sound::play(crate::settings::SoundKind::AutoMod);
+                    }
+                    let title = format!("AutoMod held a message from {user}");
+                    crate::toast::notify(crate::settings::ToastKind::AutoMod, &title, &text);
+                }
                 self.row_push_back(
                     Row::AutoMod {
-                        historical: seed_historical || historical,
+                        historical: is_hist,
                         message_id,
                         user,
                         text,
@@ -1251,6 +1286,7 @@ impl ChannelModel {
                     cx.emit(ChannelEvent::ViewersChanged);
                 }
             }
+            ChatEvent::LiveRefresh { .. } => {}
             ChatEvent::ChatModes { platform, modes } => {
                 // Deduped: a reconnect's first ROOMSTATE re-emits the snapshot
                 // unconditionally (so a mode toggled while disconnected can't
@@ -1293,6 +1329,43 @@ impl ChannelModel {
                 cx.emit(ChannelEvent::RowsChanged(RowChange::Source(
                     platform, source_id,
                 )));
+            }
+            ChatEvent::Activity(ev) => {
+                let bks_platform::ActivityUpdate {
+                    platform,
+                    slot,
+                    activity,
+                } = *ev;
+                let key = (platform, slot);
+                let changed = match activity {
+                    Some(mut act) => {
+                        if let bks_platform::StreamActivity::SharedChat(ref mut sc) = act
+                            && let Some(bks_platform::StreamActivity::SharedChat(prev)) =
+                                self.activities.get(&key)
+                        {
+                            for p in &mut sc.participants {
+                                if p.avatar_url.is_none()
+                                    && let Some(old) = prev
+                                        .participants
+                                        .iter()
+                                        .find(|o| o.broadcaster_id == p.broadcaster_id)
+                                {
+                                    p.avatar_url = old.avatar_url.clone();
+                                }
+                            }
+                        }
+                        self.activities.insert(key, act.clone()).as_ref() != Some(&act)
+                    }
+                    None => self.activities.remove(&key).is_some(),
+                };
+                if changed {
+                    cx.emit(ChannelEvent::ActivityChanged);
+                }
+            }
+            ChatEvent::RedemptionsChanged { .. } => {
+                if !seed_historical {
+                    cx.emit(ChannelEvent::RedemptionsChanged);
+                }
             }
             ChatEvent::Channel(_) => {}
         }
@@ -1515,6 +1588,7 @@ fn model_from_connection(
             cosmetics: HashMap::new(),
             retention_tick: 0,
             pins: HashMap::new(),
+            activities: HashMap::new(),
             live_status: HashMap::new(),
             viewer_counts: HashMap::new(),
             chat_modes: HashMap::new(),

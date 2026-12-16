@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use bks_core::{Author, Badge, Color, Message, MessageElement, Platform, ReplyParent, plural};
+use bks_core::{
+    Author, Badge, Color, Message, MessageAnimation, MessageEffect, MessageElement, Platform,
+    ReplyParent, plural,
+};
 use bks_platform::{ChannelMeta, ChatEvent, ChatSource, ChatStream, EventDetails, EventKind};
 use std::sync::Mutex;
 
@@ -159,6 +162,48 @@ pub(crate) fn usernotice_event(
     un: &tmi::msg::UserNotice<'_>,
     irc: &tmi::IrcMessageRef<'_>,
 ) -> Option<ChatEvent> {
+    // Shared Chat relays wrap the originating event type inside `source-msg-id`
+    // while setting `msg-id=sharedchatnotice`. Rewrite the tag in-place before
+    // typed parsing so subs, gifts, raids, announcements, and attached messages
+    // parse with their true event kind while keeping all source origin tags.
+    if un.event_id() == "sharedchatnotice"
+        && let Some(orig_msg_id) = irc.tag("source-msg-id").filter(|s| !s.is_empty())
+        && let Some(patched_raw) = rewrite_shared_chat_msg_id(irc.raw(), orig_msg_id)
+        && let Some(patched_irc) = tmi::IrcMessageRef::parse(&patched_raw)
+        && let Ok(patched_un) =
+            <tmi::msg::UserNotice<'_> as tmi::FromIrc>::from_irc(patched_irc.clone())
+    {
+        return usernotice_event_inner(&patched_un, &patched_irc);
+    }
+    usernotice_event_inner(un, irc)
+}
+
+fn rewrite_shared_chat_msg_id(raw: &str, orig_msg_id: &str) -> Option<String> {
+    let tags = raw.strip_prefix('@')?;
+    let (tag_str, rest) = tags.split_once(' ')?;
+    let mut replaced = false;
+    let updated: Vec<String> = tag_str
+        .split(';')
+        .map(|kv| {
+            if kv == "msg-id=sharedchatnotice" {
+                replaced = true;
+                format!("msg-id={orig_msg_id}")
+            } else {
+                kv.to_string()
+            }
+        })
+        .collect();
+    replaced.then(|| format!("@{} {rest}", updated.join(";")))
+}
+
+fn usernotice_event_inner(
+    un: &tmi::msg::UserNotice<'_>,
+    irc: &tmi::IrcMessageRef<'_>,
+) -> Option<ChatEvent> {
+    let source = crate::shared_chat::source_from_tags(
+        irc.tag("room-id").unwrap_or_default(),
+        irc.tag("source-room-id"),
+    );
     // An announcement (`/announce`) ships NO system-msg — the announcement IS
     // the chatter's message, decorated with `msg-param-color` — so it must be
     // handled before the system-msg bail below (which silently dropped them).
@@ -170,11 +215,12 @@ pub(crate) fn usernotice_event(
             timestamp: un.timestamp(),
             // No text = nothing to announce (shouldn't happen, but an empty
             // highlighted row would just be noise).
-            message: Some(usernotice_message(un, None)?),
+            message: Some(usernotice_message(un, irc, None, source.clone())?),
             details: EventDetails {
                 actor: sender_display_name(un),
                 compact: Some("made an announcement".to_string()),
                 accent: announcement_accent(a.highlight_color()),
+                source,
                 ..Default::default()
             },
         })));
@@ -186,6 +232,7 @@ pub(crate) fn usernotice_event(
         .map(|((login, name), id)| (login, name, id));
     let mut text = un.system_message()?.to_string();
     let mut details = usernotice_details(un, irc);
+    details.source = source.clone();
     if let tmi::msg::user_notice::Event::SubOrResub(sub) = un.event() {
         if let Some(advance_months) = multimonth_advance(irc)
             && !text.to_ascii_lowercase().contains("in advance")
@@ -212,7 +259,7 @@ pub(crate) fn usernotice_event(
         kind: usernotice_kind(un),
         text,
         timestamp: un.timestamp(),
-        message: usernotice_message(un, milestone_sender),
+        message: usernotice_message(un, irc, milestone_sender, source),
         details,
     })))
 }
@@ -224,7 +271,9 @@ pub(crate) fn usernotice_event(
 /// so it's passed un-trimmed (trimming would shift those positions).
 fn usernotice_message(
     un: &tmi::msg::UserNotice<'_>,
+    irc: &tmi::IrcMessageRef<'_>,
     milestone_sender: Option<(&str, &str, &str)>,
+    source: Option<bks_core::MessageSource>,
 ) -> Option<std::sync::Arc<Message>> {
     let user_msg = un.text().filter(|s| !s.trim().is_empty())?;
     // tmi treats unknown event types as anonymous, including viewermilestone.
@@ -237,6 +286,17 @@ fn usernotice_message(
     } else {
         return None;
     };
+    let badges = match (&source, irc.tag("source-badges")) {
+        (Some(_), Some(raw)) => {
+            crate::shared_chat::badges_from_tag_with_info(raw, irc.tag("source-badge-info"))
+        }
+        _ => {
+            let info_pairs = crate::shared_chat::parse_badge_info(irc.tag("badge-info"));
+            un.badges()
+                .map(|b| badge_from_irc_with_info(b, &info_pairs))
+                .collect()
+        }
+    };
     Some(std::sync::Arc::new(Message {
         id: un.message_id().to_string(),
         platform: Platform::Twitch,
@@ -246,7 +306,7 @@ fn usernotice_message(
             login: login.to_string(),
             display_name: display_name.to_string(),
             color: un.color().and_then(Color::from_hex),
-            badges: un.badges().map(badge_from_irc).collect(),
+            badges,
             user_id: user_id.to_string(),
         },
         elements: build_privmsg_elements(user_msg, un.raw_emotes(), None),
@@ -255,8 +315,11 @@ fn usernotice_message(
         first_message: false,
         highlighted: false,
         historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
         reward_id: None,
-        source: None,
+        source,
     }))
 }
 
@@ -522,12 +585,43 @@ fn usernotice_kind(un: &tmi::msg::UserNotice<'_>) -> EventKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PrivmsgExtras<'a> {
+    pub first_message: bool,
+    pub returning_chatter: bool,
+    pub raw_gifs: &'a str,
+    pub badge_info: Option<&'a str>,
+    pub animation_id: Option<&'a str>,
+    pub shared: crate::shared_chat::SharedChatTags<'a>,
+}
+
+fn parse_animation_id(id: Option<&str>) -> MessageAnimation {
+    match id {
+        Some("simmer") => MessageAnimation::Simmer,
+        Some("rainbow-eclipse") => MessageAnimation::RainbowEclipse,
+        Some("cosmic-abyss") => MessageAnimation::CosmicAbyss,
+        _ => MessageAnimation::Other,
+    }
+}
+
+fn upgrade_gigantified_emote(elements: &mut [MessageElement]) {
+    if let Some(MessageElement::Emote(emote)) = elements
+        .iter_mut()
+        .rfind(|el| matches!(el, MessageElement::Emote(_)))
+        && emote
+            .url
+            .starts_with("https://static-cdn.jtvnw.net/emoticons/v2/")
+        && emote.url.ends_with("/2.0")
+    {
+        let upgraded = format!("{}/3.0", emote.url.trim_end_matches("/2.0"));
+        std::sync::Arc::make_mut(emote).url = upgraded;
+    }
+}
+
 pub(crate) fn privmsg_to_message(
     channel: &str,
     pm: &tmi::msg::Privmsg<'_>,
-    first_message: bool,
-    raw_gifs: &str,
-    shared: crate::shared_chat::SharedChatTags<'_>,
+    extras: PrivmsgExtras<'_>,
 ) -> Message {
     let color = pm.color().and_then(Color::from_hex);
 
@@ -537,10 +631,17 @@ pub(crate) fn privmsg_to_message(
     // A message relayed from another shared-chat channel shows the chatter's
     // badges in *that* channel (`source-badges`), resolved later against the
     // source channel's badge set.
-    let source = crate::shared_chat::source_from_tags(pm.channel_id(), shared.room_id);
-    let badges = match (&source, shared.badges) {
-        (Some(_), Some(raw)) => crate::shared_chat::badges_from_tag(raw),
-        _ => pm.badges().map(badge_from_irc).collect(),
+    let source = crate::shared_chat::source_from_tags(pm.channel_id(), extras.shared.room_id);
+    let badges = match (&source, extras.shared.badges) {
+        (Some(_), Some(raw)) => {
+            crate::shared_chat::badges_from_tag_with_info(raw, extras.shared.badge_info)
+        }
+        _ => {
+            let info_pairs = crate::shared_chat::parse_badge_info(extras.badge_info);
+            pm.badges()
+                .map(|b| badge_from_irc_with_info(b, &info_pairs))
+                .collect()
+        }
     };
 
     let author = Author {
@@ -569,12 +670,24 @@ pub(crate) fn privmsg_to_message(
     // tag positions are indexed against the full text *including* that prefix, so
     // stripping it here would misalign every emote range. The reply context above
     // it is the cue; the leading mention is harmless.
-    let elements: Vec<MessageElement> = crate::builder::build_privmsg_elements_with_gifs(
+    let mut elements: Vec<MessageElement> = crate::builder::build_privmsg_elements_with_gifs(
         pm.text(),
         pm.raw_emotes(),
-        raw_gifs,
+        extras.raw_gifs,
         None,
     );
+
+    let msg_id = pm.msg_id();
+    let effect = match msg_id {
+        Some("gigantified-emote-message") => {
+            upgrade_gigantified_emote(&mut elements);
+            Some(MessageEffect::GigantifiedEmote)
+        }
+        Some("animated-message") => Some(MessageEffect::Animated(parse_animation_id(
+            extras.animation_id,
+        ))),
+        _ => None,
+    };
 
     Message {
         id: pm.id().to_string(),
@@ -587,12 +700,15 @@ pub(crate) fn privmsg_to_message(
         elements,
         raw_text: pm.text().to_string(),
         reply,
-        first_message,
+        first_message: extras.first_message,
         // Twitch's built-in "Highlight My Message" reward marks the PRIVMSG with
         // `msg-id=highlighted-message` (unlike text-input custom rewards, which
         // instead carry a `custom-reward-id`); the UI highlights the row for it.
-        highlighted: pm.msg_id() == Some("highlighted-message"),
+        highlighted: msg_id == Some("highlighted-message"),
         historical: false,
+        is_action: pm.is_action(),
+        returning_chatter: extras.returning_chatter,
+        effect,
         // A non-empty `custom-reward-id` marks a message sent by redeeming a
         // text-requiring channel-point reward; the UI pairs it with the pubsub
         // "X redeemed …" event and shows it under that header.
@@ -637,16 +753,27 @@ impl SelfState {
     }
 }
 
+fn badge_from_irc_with_info(
+    b: &tmi::Badge<'_>,
+    info_pairs: &[(&str, String)],
+) -> std::sync::Arc<Badge> {
+    let data = b.as_badge_data();
+    let id = format!("{}/{}", data.name(), data.version());
+    let info = crate::shared_chat::info_for_badge(info_pairs, &id).map(str::to_string);
+    std::sync::Arc::new(Badge {
+        id,
+        url: String::new(),
+        title: None,
+        info,
+    })
+}
+
 /// Converts one tmi badge into our `set-id/version` keyed [`Badge`] (url filled
 /// in later). Kept separate so the id format can be unit-tested against the
 /// badge map's keys.
+#[cfg_attr(not(test), allow(dead_code))]
 fn badge_from_irc(b: &tmi::Badge<'_>) -> std::sync::Arc<Badge> {
-    let data = b.as_badge_data();
-    std::sync::Arc::new(Badge {
-        id: format!("{}/{}", data.name(), data.version()),
-        url: String::new(),
-        title: None,
-    })
+    badge_from_irc_with_info(b, &[])
 }
 
 #[cfg(test)]
@@ -676,8 +803,15 @@ mod tests {
                    :chatter!chatter@chatter.tmi.twitch.tv PRIVMSG #test :\x01ACTION [Hi] Kappa\x01";
         let irc = IrcMessageRef::parse(raw).unwrap();
         let gifs = irc.tag("gifs").unwrap();
-        let message =
-            privmsg_to_message("test", &parse_privmsg(raw), false, gifs, Default::default());
+        let message = privmsg_to_message(
+            "test",
+            &parse_privmsg(raw),
+            PrivmsgExtras {
+                raw_gifs: gifs,
+                ..Default::default()
+            },
+        );
+        assert!(message.is_action);
         assert_eq!(message.raw_text, "[Hi] Kappa");
         assert!(matches!(&message.elements[..], [
             MessageElement::Gif(gif), MessageElement::Text { .. }, MessageElement::Emote(emote)
@@ -698,7 +832,7 @@ mod tests {
                    room-id=37940952;subscriber=0;tmi-sent-ts=1673925983585;turbo=0;\
                    user-id=133651738;user-type= \
                    :qaixx!qaixx@qaixx.tmi.twitch.tv PRIVMSG #posty :@Posty yes";
-        let msg = privmsg_to_message("#posty", &parse_privmsg(raw), false, "", Default::default());
+        let msg = privmsg_to_message("#posty", &parse_privmsg(raw), PrivmsgExtras::default());
         let reply = msg.reply.expect("reply parent");
         assert_eq!(reply.author, "Posty");
         assert_eq!(reply.text, "hello");
@@ -720,13 +854,7 @@ mod tests {
                    room-id=164774298;subscriber=0;tmi-sent-ts=1709298826724;\
                    turbo=0;user-id=164774298;user-type= \
                    :vesdeg!vesdeg@vesdeg.tmi.twitch.tv PRIVMSG #vesdeg :my message";
-        let msg = privmsg_to_message(
-            "#vesdeg",
-            &parse_privmsg(raw),
-            false,
-            "",
-            Default::default(),
-        );
+        let msg = privmsg_to_message("#vesdeg", &parse_privmsg(raw), PrivmsgExtras::default());
         assert_eq!(
             msg.reward_id.as_deref(),
             Some("be22f712-8fd9-426a-90df-c13eae6cc6dc")
@@ -740,13 +868,7 @@ mod tests {
                    room-id=164774298;subscriber=0;tmi-sent-ts=1709298826724;\
                    turbo=0;user-id=164774298;user-type= \
                    :vesdeg!vesdeg@vesdeg.tmi.twitch.tv PRIVMSG #vesdeg :look at me";
-        let msg = privmsg_to_message(
-            "#vesdeg",
-            &parse_privmsg(raw),
-            false,
-            "",
-            Default::default(),
-        );
+        let msg = privmsg_to_message("#vesdeg", &parse_privmsg(raw), PrivmsgExtras::default());
         assert!(msg.highlighted);
         assert!(msg.reward_id.is_none());
     }
@@ -758,14 +880,8 @@ mod tests {
                    turbo=0;user-id=40286300;user-type= \
                    :qaixx!qaixx@qaixx.tmi.twitch.tv PRIVMSG #lonanche :hi";
         assert!(
-            !privmsg_to_message(
-                "#lonanche",
-                &parse_privmsg(raw),
-                false,
-                "",
-                Default::default()
-            )
-            .highlighted
+            !privmsg_to_message("#lonanche", &parse_privmsg(raw), PrivmsgExtras::default())
+                .highlighted
         );
     }
 
@@ -775,13 +891,7 @@ mod tests {
                    mod=0;room-id=11148817;subscriber=0;tmi-sent-ts=1594555275886;\
                    turbo=0;user-id=40286300;user-type= \
                    :qaixx!qaixx@qaixx.tmi.twitch.tv PRIVMSG #lonanche :hi";
-        let msg = privmsg_to_message(
-            "#lonanche",
-            &parse_privmsg(raw),
-            false,
-            "",
-            Default::default(),
-        );
+        let msg = privmsg_to_message("#lonanche", &parse_privmsg(raw), PrivmsgExtras::default());
         assert!(msg.reward_id.is_none());
     }
 
@@ -791,13 +901,7 @@ mod tests {
                    id=abc;mod=0;room-id=11148817;subscriber=0;\
                    tmi-sent-ts=1594555275886;turbo=0;user-id=40286300;user-type= \
                    :qaixx!qaixx@qaixx.tmi.twitch.tv PRIVMSG #lonanche :just chatting";
-        let msg = privmsg_to_message(
-            "#lonanche",
-            &parse_privmsg(raw),
-            false,
-            "",
-            Default::default(),
-        );
+        let msg = privmsg_to_message("#lonanche", &parse_privmsg(raw), PrivmsgExtras::default());
         assert!(msg.reply.is_none());
     }
 
@@ -838,6 +942,7 @@ mod tests {
                         id: id.to_string(),
                         url: String::new(),
                         title: None,
+                        info: None,
                     })
                 })
                 .collect(),
@@ -1337,5 +1442,179 @@ mod tests {
         assert_eq!(details.gifter.as_deref(), Some("rich"));
         assert_eq!(details.recipient.as_deref(), Some("Lucky"));
         assert_eq!(details.gift_count, None);
+    }
+
+    #[test]
+    fn action_and_returning_chatter_flags_are_captured() {
+        let raw = "@badge-info=;badges=;color=#FF0000;display-name=Chatter;emotes=;\
+                   first-msg=0;id=act1;mod=0;returning-chatter=1;room-id=1;subscriber=0;\
+                   tmi-sent-ts=1783632907018;user-id=2 \
+                   :chatter!chatter@chatter.tmi.twitch.tv PRIVMSG #test :\x01ACTION waves hello\x01";
+        let irc = IrcMessageRef::parse(raw).unwrap();
+        let pm = tmi::msg::Privmsg::from_irc(irc.clone()).unwrap();
+        let msg = privmsg_to_message(
+            "#test",
+            &pm,
+            PrivmsgExtras {
+                returning_chatter: irc.tag("returning-chatter") == Some("1"),
+                ..Default::default()
+            },
+        );
+        assert!(msg.is_action);
+        assert!(msg.returning_chatter);
+        assert_eq!(msg.raw_text, "waves hello");
+
+        let normal_raw = raw
+            .replace("returning-chatter=1", "returning-chatter=0")
+            .replace("\x01ACTION waves hello\x01", "waves hello");
+        let normal_irc = IrcMessageRef::parse(&normal_raw).unwrap();
+        let normal_pm = tmi::msg::Privmsg::from_irc(normal_irc.clone()).unwrap();
+        let normal = privmsg_to_message(
+            "#test",
+            &normal_pm,
+            PrivmsgExtras {
+                returning_chatter: normal_irc.tag("returning-chatter") == Some("1"),
+                ..Default::default()
+            },
+        );
+        assert!(!normal.is_action);
+        assert!(!normal.returning_chatter);
+    }
+
+    #[test]
+    fn gigantified_emote_power_up_upgrades_only_last_emote_to_3x() {
+        let raw = "@badge-info=;badges=;color=;display-name=Viewer;\
+                   emotes=25:0-4,11-15;id=gig1;msg-id=gigantified-emote-message;\
+                   room-id=1;tmi-sent-ts=1783632907018;user-id=2 \
+                   :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #test :Kappa hey Kappa";
+        let msg = privmsg_to_message("#test", &parse_privmsg(raw), PrivmsgExtras::default());
+        assert_eq!(msg.effect, Some(MessageEffect::GigantifiedEmote));
+        let emote_urls: Vec<&str> = msg
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                MessageElement::Emote(e) => Some(e.url.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emote_urls.len(), 2);
+        assert!(emote_urls[0].ends_with("/2.0"));
+        assert!(emote_urls[1].ends_with("/3.0"));
+    }
+
+    #[test]
+    fn animated_message_power_up_parses_animation_id() {
+        let raw = "@animation-id=rainbow-eclipse;badge-info=;badges=;color=;\
+                   display-name=Viewer;emotes=;id=anim1;msg-id=animated-message;\
+                   room-id=1;tmi-sent-ts=1783632907018;user-id=2 \
+                   :viewer!viewer@viewer.tmi.twitch.tv PRIVMSG #test :shiny message";
+        let irc = IrcMessageRef::parse(raw).unwrap();
+        let pm = tmi::msg::Privmsg::from_irc(irc.clone()).unwrap();
+        let msg = privmsg_to_message(
+            "#test",
+            &pm,
+            PrivmsgExtras {
+                animation_id: irc.tag("animation-id"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            msg.effect,
+            Some(MessageEffect::Animated(MessageAnimation::RainbowEclipse))
+        );
+
+        let unknown_raw = raw.replace("rainbow-eclipse", "future-sparkle");
+        let unknown_irc = IrcMessageRef::parse(&unknown_raw).unwrap();
+        let unknown_pm = tmi::msg::Privmsg::from_irc(unknown_irc.clone()).unwrap();
+        let unknown_msg = privmsg_to_message(
+            "#test",
+            &unknown_pm,
+            PrivmsgExtras {
+                animation_id: unknown_irc.tag("animation-id"),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            unknown_msg.effect,
+            Some(MessageEffect::Animated(MessageAnimation::Other))
+        );
+    }
+
+    #[test]
+    fn relayed_usernotice_preserves_source_origin_and_badges() {
+        let resub_raw = "@badge-info=subscriber/3;badges=subscriber/3;color=#0000FF;\
+                         display-name=Oilrats;emotes=;flags=;id=abc;login=oilrats;mod=0;\
+                         msg-id=resub;msg-param-cumulative-months=12;\
+                         msg-param-should-share-streak=1;msg-param-streak-months=2;\
+                         msg-param-sub-plan-name=Channel;msg-param-sub-plan=1000;\
+                         room-id=100;source-room-id=200;\
+                         source-badges=subscriber/12,vip/1;source-badge-info=subscriber/14;\
+                         subscriber=1;system-msg=resub;tmi-sent-ts=1581713640019;user-id=21156217 \
+                         :tmi.twitch.tv USERNOTICE #target :hello shared chat";
+        let Some(ChatEvent::Event(ev)) = usernotice_event_raw(resub_raw) else {
+            panic!("expected relayed resub event");
+        };
+        assert_eq!(
+            ev.details.source.as_ref().map(|s| s.id.as_str()),
+            Some("200")
+        );
+        let msg = ev.message.expect("resub attached message");
+        assert_eq!(msg.source.as_ref().map(|s| s.id.as_str()), Some("200"));
+        assert_eq!(msg.author.badges[0].id, "subscriber/12");
+        assert_eq!(msg.author.badges[0].info.as_deref(), Some("14"));
+        assert_eq!(msg.author.badges[1].id, "vip/1");
+
+        let ann_raw = "@badge-info=;badges=moderator/1;color=#1E90FF;display-name=qaixx;\
+                       emotes=;flags=;id=ann1;login=qaixx;mod=1;msg-id=announcement;\
+                       msg-param-color=BLUE;room-id=100;source-room-id=200;\
+                       source-badges=moderator/1;subscriber=0;system-msg=;\
+                       tmi-sent-ts=1738762344755;user-id=955666532 \
+                       :tmi.twitch.tv USERNOTICE #target :shared announcement";
+        let Some(ChatEvent::Event(ann)) = usernotice_event_raw(ann_raw) else {
+            panic!("expected relayed announcement event");
+        };
+        assert_eq!(
+            ann.details.source.as_ref().map(|s| s.id.as_str()),
+            Some("200")
+        );
+        let ann_msg = ann.message.expect("announcement attached message");
+        assert_eq!(ann_msg.source.as_ref().map(|s| s.id.as_str()), Some("200"));
+        assert_eq!(ann_msg.author.badges[0].id, "moderator/1");
+
+        // Real Twitch Shared Chat IRC wire format: msg-id=sharedchatnotice + source-msg-id.
+        let shared_resub_raw = "@badge-info=;badges=;color=#0000FF;\
+                                display-name=Oilrats;emotes=;flags=;id=sc1;login=oilrats;mod=0;\
+                                msg-id=sharedchatnotice;source-msg-id=resub;\
+                                msg-param-cumulative-months=12;\
+                                msg-param-should-share-streak=1;msg-param-streak-months=2;\
+                                msg-param-sub-plan-name=Channel;msg-param-sub-plan=1000;\
+                                room-id=100;source-room-id=200;\
+                                source-badges=subscriber/12;source-badge-info=subscriber/14;\
+                                subscriber=0;system-msg=Oilrats\\ssubscribed;tmi-sent-ts=1581713640019;user-id=21156217 \
+                                :tmi.twitch.tv USERNOTICE #target :hello shared chat";
+        let Some(ChatEvent::Event(sc_resub)) = usernotice_event_raw(shared_resub_raw) else {
+            panic!("expected sharedchatnotice resub event");
+        };
+        assert_eq!(sc_resub.kind, EventKind::Sub);
+        let sc_msg = sc_resub.message.expect("sharedchatnotice resub message");
+        assert_eq!(sc_msg.raw_text, "hello shared chat");
+        assert_eq!(sc_msg.author.badges[0].id, "subscriber/12");
+        assert_eq!(sc_msg.author.badges[0].info.as_deref(), Some("14"));
+
+        let shared_ann_raw = "@badge-info=;badges=;color=#1E90FF;display-name=qaixx;\
+                              emotes=;flags=;id=sc2;login=qaixx;mod=0;\
+                              msg-id=sharedchatnotice;source-msg-id=announcement;\
+                              msg-param-color=BLUE;room-id=100;source-room-id=200;\
+                              source-badges=moderator/1;subscriber=0;system-msg=;\
+                              tmi-sent-ts=1738762344755;user-id=955666532 \
+                              :tmi.twitch.tv USERNOTICE #target :shared notice announcement";
+        let Some(ChatEvent::Event(sc_ann)) = usernotice_event_raw(shared_ann_raw) else {
+            panic!("expected sharedchatnotice announcement event");
+        };
+        assert_eq!(sc_ann.kind, EventKind::Announcement);
+        assert_eq!(
+            sc_ann.message.expect("shared announcement msg").raw_text,
+            "shared notice announcement"
+        );
     }
 }

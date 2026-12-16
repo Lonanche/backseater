@@ -449,6 +449,50 @@ impl UserCardView {
         cx.notify();
     }
 
+    fn usercard_account_actions(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let card = &self.card;
+        if card.platform != Platform::Twitch
+            || crate::session::twitch_scope_missing(commands::SCOPE_BLOCKED_USERS)
+        {
+            return None;
+        }
+        let logged_in = self.controller.twitch_logged_in_as()?;
+        if card.login.is_empty() || logged_in.eq_ignore_ascii_case(&card.login) {
+            return None;
+        }
+        let blocked = crate::session::is_twitch_blocked(&card.user_id, &card.login);
+        let login = card.login.clone();
+        let button = if blocked {
+            Button::new("usercard-unblock")
+                .label("Unblock on Twitch")
+                .outline()
+                .xsmall()
+                .compact()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.unblock_twitch(login.clone());
+                    cx.notify();
+                }))
+        } else {
+            Button::new("usercard-block")
+                .label("Block on Twitch")
+                .danger()
+                .xsmall()
+                .compact()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.controller.block_twitch(login.clone());
+                    cx.notify();
+                }))
+        };
+        Some(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1()
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
     fn usercard_actions(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let card = &self.card;
         let platform = card.platform;
@@ -899,6 +943,7 @@ impl Render for UserCardView {
             cx.notify();
         });
         let header = self.card.header(reveal, cx);
+        let account_actions = self.usercard_account_actions(cx);
         let actions = self.usercard_actions(cx);
         let messages = self.message_list(cx);
         // `size_full` on the cache wrapper too: without it the column below
@@ -914,6 +959,7 @@ impl Render for UserCardView {
                     .bg(gpui::rgb(render::panel_bg()))
                     .text_color(cx.theme().foreground)
                     .child(header)
+                    .when_some(account_actions, |col, row| col.child(row))
                     .child(actions)
                     .child(messages),
             )
@@ -1030,9 +1076,12 @@ mod tests {
             elements: Vec::new(),
             reply: None,
             first_message: false,
+            returning_chatter: false,
+            is_action: false,
             highlighted: false,
             historical,
             reward_id: None,
+            effect: None,
             source: None,
         })
     }

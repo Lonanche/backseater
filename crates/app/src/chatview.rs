@@ -6,6 +6,7 @@
 //! Split out of `main.rs`; the shared row types live here too since only this
 //! view uses them.
 
+mod activity;
 mod bars;
 mod card;
 mod composer;
@@ -16,6 +17,7 @@ mod picker;
 mod popups;
 mod reply_thread;
 mod search_view;
+mod stream_tools;
 mod types;
 mod viewers;
 
@@ -132,6 +134,9 @@ pub(crate) struct ChatView {
     search_window: Option<gpui::AnyWindowHandle>,
     search_view: Option<gpui::WeakEntity<search_view::SearchView>>,
     search_opening: bool,
+    stream_tools_window: Option<gpui::AnyWindowHandle>,
+    stream_tools_view: Option<gpui::WeakEntity<stream_tools::StreamToolsView>>,
+    stream_tools_opening: bool,
     /// The main window this tab renders in — the usercard window positions
     /// itself near it.
     parent_window: gpui::AnyWindowHandle,
@@ -318,6 +323,16 @@ pub(crate) struct ChatView {
     /// dirtied), but the heavy log subtree reuses its cached prepaint/paint
     /// unless *it* was notified. Everything that changes log content must go
     /// through [`refresh_log`](Self::refresh_log).
+    /// Which live activity card (Shared Chat, Hype Train, Poll, Prediction, …)
+    /// is currently expanded under the activity strip.
+    expanded_activity: Option<(bks_core::Platform, bks_platform::ActivitySlot)>,
+    /// Dismissed `(platform, slot) -> id` so dismissing a poll/hype train
+    /// hides that event without hiding the next one with a fresh id.
+    dismissed_activities: HashMap<(bks_core::Platform, bks_platform::ActivitySlot), String>,
+    /// Last seen id per `(platform, slot)` for optional auto-expand on new events.
+    seen_activity_ids: HashMap<(bks_core::Platform, bks_platform::ActivitySlot), String>,
+    /// Whether the 1s activity countdown timer is armed.
+    activity_timer_pending: bool,
     log_view: Entity<LogView>,
     _input_sub: gpui::Subscription,
     _picker_search_sub: gpui::Subscription,
@@ -436,6 +451,9 @@ impl ChatView {
             if let Some(handle) = this.search_window.take() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
             }
+            if let Some(handle) = this.stream_tools_window.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
         })
         .detach();
 
@@ -474,6 +492,9 @@ impl ChatView {
             search_window: None,
             search_view: None,
             search_opening: false,
+            stream_tools_window: None,
+            stream_tools_view: None,
+            stream_tools_opening: false,
             parent_window: window.window_handle(),
             emote_popup: None,
             link_preview: None,
@@ -524,6 +545,10 @@ impl ChatView {
             history_draft: String::new(),
             history_setting: false,
             image_cache,
+            expanded_activity: None,
+            dismissed_activities: HashMap::new(),
+            seen_activity_ids: HashMap::new(),
+            activity_timer_pending: false,
             log_view,
             _input_sub,
             _picker_search_sub,
@@ -532,6 +557,7 @@ impl ChatView {
         // before tabs are built) so autocomplete has cross-channel sub emotes
         // from the start, not on the first `:`/picker open.
         this.ensure_personal_emotes(cx);
+        this.init_activity_state(false, cx);
         this
     }
 
@@ -567,7 +593,15 @@ impl ChatView {
         }
         self.mentions_panel
             .apply(event, &self.mentions_list_state, |_, historical, msg| {
-                !historical && !msg.historical && self.mentions.matches(&msg.raw_text)
+                !historical
+                    && !msg.historical
+                    && self.mentions.matches(&msg.raw_text)
+                    && !self.ignore.matches_message(msg)
+                    && !(msg.platform == bks_core::Platform::Twitch
+                        && crate::session::is_twitch_blocked(
+                            &msg.author.user_id,
+                            &msg.author.login,
+                        ))
             });
         match event {
             ChannelEvent::Appended {
@@ -626,6 +660,11 @@ impl ChatView {
                     if !*historical
                         && !self.list_state.is_following_tail()
                         && !self.ignore.matches_message(m)
+                        && !(m.platform == bks_core::Platform::Twitch
+                            && crate::session::is_twitch_blocked(
+                                &m.author.user_id,
+                                &m.author.login,
+                            ))
                     {
                         self.unseen_messages.set(self.unseen_messages.get() + 1);
                     }
@@ -711,7 +750,7 @@ impl ChatView {
                     }
                 };
                 if sound {
-                    crate::sound::play_ping();
+                    crate::sound::play(crate::settings::SoundKind::Event);
                 }
                 if passes {
                     let ix = self.events_shown.len();
@@ -767,6 +806,14 @@ impl ChatView {
             // cached log, repaint only.
             ChannelEvent::ChatModesChanged => {
                 cx.notify();
+                return;
+            }
+            ChannelEvent::ActivityChanged => {
+                self.on_activity_changed(cx);
+                return;
+            }
+            ChannelEvent::RedemptionsChanged => {
+                self.refresh_stream_tools_redemptions(cx);
                 return;
             }
             // A channel went live: the `Row::Live` push already arrived via
@@ -832,7 +879,13 @@ impl ChatView {
         // The join backlog stays out of the mentions panel and the all-tabs
         // feed, so it must not light the unread indicator either — it used to,
         // leaving a lit dot over an empty panel on every launch.
-        if historical || msg.historical || !self.mentions.matches(&msg.raw_text) {
+        if historical
+            || msg.historical
+            || !self.mentions.matches(&msg.raw_text)
+            || self.ignore.matches_message(msg)
+            || (msg.platform == bks_core::Platform::Twitch
+                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
+        {
             return;
         }
         let sound = self.mentions.sound_for(&msg.raw_text);
@@ -882,6 +935,7 @@ impl ChatView {
         self._channel_sub = cx.subscribe(&channel, Self::on_channel_event);
         self.channel_key = key;
         self.channel = channel;
+        self.init_activity_state(true, cx);
         if let Some(card) = self
             .usercard_view
             .as_ref()
@@ -889,6 +943,31 @@ impl ChatView {
         {
             card.update(cx, |card, cx| {
                 card.reconnect(self.channel.clone(), self.font_size, cx)
+            });
+        }
+        if self.config.twitch_channel.is_empty()
+            || !self
+                .channel
+                .read(cx)
+                .is_broadcaster(bks_core::Platform::Twitch)
+        {
+            if let Some(handle) = self.stream_tools_window.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            self.stream_tools_view = None;
+        } else if let Some(tools) = self
+            .stream_tools_view
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+        {
+            if let Some(handle) = self.stream_tools_window {
+                let title = format!("Stream Tools - {}", self.config.twitch_channel);
+                let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
+            }
+            let channel_model = self.channel.clone();
+            let controller = self.controller.clone();
+            tools.update(cx, |view, cx| {
+                view.reconnect(&self.config.twitch_channel, channel_model, controller, cx);
             });
         }
         if self.config.twitch_channel.is_empty() {
@@ -1093,6 +1172,14 @@ impl ChatView {
     /// engages the pause when eligible; leaving resumes — back to the newest
     /// message if the view was still following the tail, staying put if the
     /// user scrolled up themselves in the meantime.
+    pub(crate) fn live_title(&self, platform: bks_core::Platform, cx: &App) -> Option<String> {
+        self.channel
+            .read(cx)
+            .live_status
+            .get(&platform)
+            .map(|info| info.title.clone())
+    }
+
     fn set_log_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.log_hovered == hovered {
             return;
@@ -1187,8 +1274,17 @@ impl ChatView {
         self.paused_needs_reset = false;
         self.resync_log_to_model(cx);
         self.events_list_state.reset(self.events_shown.len());
-        self.mentions_list_state.remeasure();
+        self.mentions_panel.invalidate();
+        self.mentions_list_state.reset(0);
         self.mentions_feed.remeasure();
+        if let Some(card) = self
+            .usercard_view
+            .as_ref()
+            .and_then(gpui::WeakEntity::upgrade)
+        {
+            card.update(cx, |_, cx| cx.notify());
+        }
+        self.update_search_options(true, cx);
         self.refresh_log(cx);
         cx.notify();
     }
@@ -1511,6 +1607,7 @@ impl Render for ChatView {
             // float *inside* the chat log (see `render_pin_overlay`) and the
             // composer sits inside the chat panel (see `render_composer`).
             .children(self.render_status_bar(cx))
+            .children(self.render_activity_strip(cx))
             .child(layout_grid)
             .children(emote_popup_overlay)
             // Always-on probe keeps the preview offset warm so the first tooltip
@@ -1551,6 +1648,9 @@ mod tests {
                 first_message: false,
                 highlighted: false,
                 historical,
+                is_action: false,
+                returning_chatter: false,
+                effect: None,
                 reward_id: None,
                 source: None,
             }),
@@ -1613,6 +1713,7 @@ mod tests {
             message: None,
             accent: None,
             actor: None,
+            source: None,
             historical,
         }
     }

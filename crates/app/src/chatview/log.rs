@@ -183,14 +183,17 @@ struct CachedFilterFlags {
 #[derive(Default)]
 struct RowFilterCache {
     generation: u64,
+    block_generation: u64,
     entries: std::collections::HashMap<(usize, i64), CachedFilterFlags>,
 }
 
 impl RowFilterCache {
     fn get_or_eval(&mut self, this: &ChatView, msg: &std::sync::Arc<Message>) -> CachedFilterFlags {
-        if self.generation != this.filter_generation {
+        let block_gen = crate::session::twitch_block_generation();
+        if self.generation != this.filter_generation || self.block_generation != block_gen {
             self.entries.clear();
             self.generation = this.filter_generation;
+            self.block_generation = block_gen;
         } else if self.entries.len() >= 2048 {
             self.entries.clear();
         }
@@ -201,7 +204,9 @@ impl RowFilterCache {
         if let Some(&flags) = self.entries.get(&key) {
             return flags;
         }
-        let ignored = this.ignore.matches_message(msg);
+        let ignored = this.ignore.matches_message(msg)
+            || (msg.platform == bks_core::Platform::Twitch
+                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login));
         let flags = if ignored {
             CachedFilterFlags {
                 ignored: true,
@@ -438,16 +443,24 @@ impl Render for LogView {
                         restricted: m.status == bks_platform::SuspiciousStatus::Restricted,
                         detail: m.detail.clone(),
                     });
+                    let can_moderate = model.can_moderate(msg.platform);
+                    let show_returning = can_moderate && msg.returning_chatter;
+                    let animated_effect = match msg.effect {
+                        Some(bks_core::MessageEffect::Animated(anim)) => Some(anim),
+                        _ => None,
+                    };
                     highlight = if suspicious.is_some() {
                         Some(pal.highlight_suspicious())
                     } else if mentioned {
                         Some(pal.highlight_mention())
                     } else if msg.first_message {
                         Some(pal.highlight_first_message())
+                    } else if show_returning {
+                        Some(pal.highlight_returning_chatter())
                     } else if msg.highlighted {
                         Some(pal.highlight_highlighted())
                     } else {
-                        None
+                        animated_effect.map(|anim| pal.highlight_effect(anim))
                     };
                     row_menu_click = Some(row_menu_click_for(&render_entity, msg));
                     let name_click = name_click_for(&render_entity, msg);
@@ -467,7 +480,6 @@ impl Render for LogView {
                     // moderate that carry a real platform message id (not a
                     // local echo) — pinning is Helix-only; Kick's site API
                     // rejects third-party tokens.
-                    let can_moderate = model.can_moderate(msg.platform);
                     let pin_click = (msg.platform == bks_core::Platform::Twitch
                         && can_moderate
                         && !msg.id.starts_with("echo-"))
@@ -516,6 +528,7 @@ impl Render for LogView {
                             suppressed: cached_filters.suppressed,
                             suspicious,
                             historical: *historical,
+                            show_returning_chatter: can_moderate,
                             palette: Some(pal),
                         },
                         font_size,
@@ -539,10 +552,18 @@ impl Render for LogView {
                     .into_any_element()
                 }
                 Row::System(text) => render::render_system(text, font_size).into_any_element(),
-                Row::Error(text) => {
+                Row::Error { text, action } => {
                     highlight = Some(pal.highlight_error());
-                    render::render_error(text, font_size, &this.selection, &mut ordinal)
-                        .into_any_element()
+                    render::render_error(
+                        text,
+                        action
+                            .as_ref()
+                            .map(|(label, url)| (label.as_str(), url.as_str())),
+                        font_size,
+                        &this.selection,
+                        &mut ordinal,
+                    )
+                    .into_any_element()
                 }
                 Row::Event { .. } if hide_events_in_log => {
                     return divider_only(&divider, &trailing);
@@ -555,6 +576,7 @@ impl Render for LogView {
                     message,
                     accent,
                     actor,
+                    source,
                     ..
                 } => {
                     highlight = Some(pal.highlight_event(*kind, *accent));
@@ -572,6 +594,7 @@ impl Render for LogView {
                         ev_cosmetics,
                         *accent,
                         actor.as_deref(),
+                        source.as_ref(),
                         Some(&mention_click),
                         font_size,
                         false,

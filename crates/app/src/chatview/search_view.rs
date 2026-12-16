@@ -14,6 +14,7 @@ pub(super) struct SearchView {
     ignore: bks_core::IgnoreList,
     suppress: bks_core::SuppressList,
     image_cache: Entity<LruImageCache>,
+    block_generation: u64,
     _input_sub: gpui::Subscription,
     _channel_sub: gpui::Subscription,
 }
@@ -48,6 +49,7 @@ impl SearchView {
             ignore: owner.ignore.clone(),
             suppress: owner.suppress.clone(),
             image_cache: owner.image_cache.clone(),
+            block_generation: crate::session::twitch_block_generation(),
             _input_sub: input_sub,
             _channel_sub: cx.subscribe(&channel, Self::on_channel_event),
         };
@@ -56,13 +58,21 @@ impl SearchView {
     }
 
     fn rebuild(&mut self, cx: &App) {
+        self.block_generation = crate::session::twitch_block_generation();
         let model = self.channel.read(cx);
         self.results.rebuild(
             &model.rows,
             model.rows_generation(),
             &self.list,
             |plain, _, msg| {
-                plain && search::matches(msg, &self.query) && !self.ignore.matches_message(msg)
+                plain
+                    && search::matches(msg, &self.query)
+                    && !self.ignore.matches_message(msg)
+                    && !(msg.platform == bks_core::Platform::Twitch
+                        && crate::session::is_twitch_blocked(
+                            &msg.author.user_id,
+                            &msg.author.login,
+                        ))
             },
         );
     }
@@ -73,8 +83,17 @@ impl SearchView {
         event: &ChannelEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.block_generation != crate::session::twitch_block_generation() {
+            self.rebuild(cx);
+            cx.notify();
+            return;
+        }
         let changed = self.results.apply(event, &self.list, |plain, _, msg| {
-            plain && search::matches(msg, &self.query) && !self.ignore.matches_message(msg)
+            plain
+                && search::matches(msg, &self.query)
+                && !self.ignore.matches_message(msg)
+                && !(msg.platform == bks_core::Platform::Twitch
+                    && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
         });
         if matches!(event, ChannelEvent::RowsChanged(_)) {
             self.list.remeasure();
@@ -95,7 +114,10 @@ impl SearchView {
             self.channel = owner.channel.clone();
             self._channel_sub = cx.subscribe(&self.channel, Self::on_channel_event);
         }
-        if channel_changed || refilter {
+        if channel_changed
+            || refilter
+            || self.block_generation != crate::session::twitch_block_generation()
+        {
             self.rebuild(cx);
         } else {
             self.list.remeasure();
@@ -245,6 +267,9 @@ impl ChatView {
 
 impl SearchView {
     fn search_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.block_generation != crate::session::twitch_block_generation() {
+            self.rebuild(cx);
+        }
         let total = self.results.rows.len();
         let unit = bks_core::plural(total as u64, "message", "messages");
         let header_text = if self.query.is_empty() {

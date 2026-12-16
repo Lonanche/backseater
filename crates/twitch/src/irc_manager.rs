@@ -720,14 +720,21 @@ async fn handle_read(
                 ch.channel_id = Some(pm.channel_id().to_string());
                 send_pending_meta(ch, pm.channel()).await;
                 let first_message = msg.tag(tmi::Tag::FirstMsg) == Some("1");
+                let returning_chatter = msg.tag("returning-chatter") == Some("1");
                 let message = privmsg_to_message(
                     pm.channel(),
                     &pm,
-                    first_message,
-                    msg.tag("gifs").unwrap_or_default(),
-                    crate::shared_chat::SharedChatTags {
-                        room_id: msg.tag("source-room-id"),
-                        badges: msg.tag("source-badges"),
+                    crate::connector::PrivmsgExtras {
+                        first_message,
+                        returning_chatter,
+                        raw_gifs: msg.tag("gifs").unwrap_or_default(),
+                        badge_info: msg.tag("badge-info"),
+                        animation_id: msg.tag("animation-id"),
+                        shared: crate::shared_chat::SharedChatTags {
+                            room_id: msg.tag("source-room-id"),
+                            badges: msg.tag("source-badges"),
+                            badge_info: msg.tag("source-badge-info"),
+                        },
                     },
                 );
                 fan_out(ch, crate::cheers::privmsg_event(message, msg.tag("bits"))).await;
@@ -820,6 +827,39 @@ async fn handle_write(
     Ok(())
 }
 
+fn rejection_action_url(
+    notice_id: Option<&str>,
+    notice_text: &str,
+    channel: Option<&str>,
+) -> Option<String> {
+    let channel = channel.filter(|c| !c.trim().is_empty())?;
+    let actionable_id = notice_id.is_some_and(|id| {
+        matches!(
+            id,
+            "msg_requires_verified_phone_number"
+                | "msg_verified_email"
+                | "msg_requires_verified_account"
+                | "msg_followersonly"
+                | "msg_followersonly_followed"
+                | "msg_followersonly_zero"
+                | "msg_subsonly"
+                | "msg_chat_rules"
+                | "msg_warned"
+                | "msg_chat_warning"
+        ) || id.contains("verified")
+            || id.contains("warning")
+            || id.contains("warned")
+            || id.contains("rules")
+    });
+    let lower = notice_text.to_ascii_lowercase();
+    let actionable_text = lower.contains("chat rules")
+        || lower.contains("acknowledge")
+        || lower.contains("verified phone")
+        || lower.contains("verified email");
+    (actionable_id || actionable_text)
+        .then(|| Platform::Twitch.channel_url(&bks_core::channel_login(channel)))
+}
+
 async fn handle_notice(notice: &tmi::Notice<'_>, channels: &HashMap<String, Channel>) {
     // msg_* notices explain rejected/held messages. Mode changes already arrive
     // through ROOMSTATE/EventSub; don't repeat those as errors. Untagged notices
@@ -830,7 +870,15 @@ async fn handle_notice(notice: &tmi::Notice<'_>, channels: &HashMap<String, Chan
     {
         return;
     }
-    let event = ChatEvent::Error(format!("Twitch: {}", notice.text()));
+    let text = format!("Twitch: {}", notice.text());
+    let event = match rejection_action_url(notice.id(), notice.text(), notice.channel()) {
+        Some(url) => ChatEvent::ActionError(Box::new(bks_platform::ActionError {
+            text,
+            action_label: "Open on Twitch ↗".to_string(),
+            action_url: url,
+        })),
+        None => ChatEvent::Error(text),
+    };
     if let Some(channel) = notice.channel() {
         if let Some(ch) = channels.get(&channel_key(channel)) {
             fan_out(ch, event).await;
@@ -986,25 +1034,57 @@ mod tests {
         add_sink(&mut channels, "#chan".into(), 2, tx_mirror);
         add_sink(&mut channels, "#other".into(), 3, tx_other);
 
-        for (id, reason) in [
-            ("msg_slowmode", "Wait 7 seconds before sending again."),
-            ("msg_subsonly", "A subscription is required."),
-            ("msg_followersonly", "Follow this channel to chat."),
+        for (id, reason, expect_action) in [
+            (
+                "msg_slowmode",
+                "Wait 7 seconds before sending again.",
+                false,
+            ),
+            ("msg_subsonly", "A subscription is required.", true),
+            ("msg_followersonly", "Follow this channel to chat.", true),
             (
                 "msg_requires_verified_phone_number",
                 "Verify your phone number.",
+                true,
             ),
-            ("msg_verified_email", "Verify your email address."),
-            ("msg_timedout", "Your timeout has 42 seconds remaining."),
-            ("msg_banned", "You are banned in this channel."),
-            ("msg_ratelimit", "You are sending too quickly."),
-            ("msg_duplicate", "This repeats your previous message."),
-            ("msg_rejected", "Your message is awaiting moderator review."),
+            ("msg_verified_email", "Verify your email address.", true),
+            (
+                "msg_chat_rules",
+                "You must accept chat rules before chatting.",
+                true,
+            ),
+            (
+                "msg_warned",
+                "You must acknowledge a warning before chatting.",
+                true,
+            ),
+            (
+                "msg_timedout",
+                "Your timeout has 42 seconds remaining.",
+                false,
+            ),
+            ("msg_banned", "You are banned in this channel.", false),
+            ("msg_ratelimit", "You are sending too quickly.", false),
+            (
+                "msg_duplicate",
+                "This repeats your previous message.",
+                false,
+            ),
+            (
+                "msg_rejected",
+                "Your message is awaiting moderator review.",
+                false,
+            ),
             (
                 "msg_rejected_mandatory",
                 "This message is blocked by moderation settings.",
+                false,
             ),
-            ("msg_new_restriction", "A new chat requirement applies."),
+            (
+                "msg_new_restriction",
+                "A new chat requirement applies.",
+                false,
+            ),
         ] {
             receive_notice(
                 &format!("@msg-id={id} :tmi.twitch.tv NOTICE #ChAn :{reason}"),
@@ -1012,9 +1092,16 @@ mod tests {
             )
             .await;
             for receiver in [&mut rx, &mut rx_mirror] {
-                match receiver.try_recv() {
-                    Ok(ChatEvent::Error(text)) => assert_eq!(text, format!("Twitch: {reason}")),
-                    other => panic!("expected visible error for {id}, got {other:?}"),
+                match (expect_action, receiver.try_recv()) {
+                    (false, Ok(ChatEvent::Error(text))) => {
+                        assert_eq!(text, format!("Twitch: {reason}"));
+                    }
+                    (true, Ok(ChatEvent::ActionError(err))) => {
+                        assert_eq!(err.text, format!("Twitch: {reason}"));
+                        assert_eq!(err.action_label, "Open on Twitch ↗");
+                        assert_eq!(err.action_url, "https://www.twitch.tv/chan");
+                    }
+                    other => panic!("unexpected visible error for {id}: {other:?}"),
                 }
                 assert!(receiver.try_recv().is_err());
             }
