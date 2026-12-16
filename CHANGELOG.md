@@ -3,6 +3,26 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.9.0
+
+**TL;DR:** Big Twitch upgrade — two-way Whispers, live Polls/Predictions/Hype Trains/Shared Chat cards, broadcaster Stream Tools, custom alert sounds, Windows desktop notifications, and Kick mod commands that work even on quiet users.
+
+### New
+
+- **Twitch Whispers:** Send and receive Twitch DMs in a dedicated Whispers tab (or with `/w`) after opting in on Twitch login. Kept in memory for the current session only.
+- **Live Twitch activity cards:** Compact cards above chat show active Shared Chat sessions, Hype Trains, Polls, Predictions, Goals, and Charity drives with live countdowns.
+- **Broadcaster Stream Tools & commands:** Streamers can open Stream Tools to run Polls, Predictions, and approve/refund Channel Points redemptions, or use `/title`, `/game`, `/marker`, `/commercial`, and `/clip` right from chat.
+- **Twitch chat extras:** Support for gigantified emotes, animated message effects, `/color` autocomplete, and `/block` & `/unblock` synced with your Twitch block list.
+- **Custom alert sounds & desktop popups:** Pick your own `.wav`/`.mp3`/`.ogg` sounds with separate volume sliders, and get Windows toast notifications when Backseater is in the background (paused in Streamer Mode).
+
+### Improvements
+
+- **Kick moderation works on anyone:** `/ban`, `/timeout`, and `/unban` on Kick now automatically look up a chatter's account ID even if they haven't typed in chat yet.
+
+### Fixes
+
+- **Twitch & UI polish:** Fixed shared-chat notice parsing and multi-tab EventSub limits, `/me` spacing, live block-list filtering across chat/search/mentions, and refreshed the new panels to match the rest of the app.
+
 ## v0.8.5
 
 **TL;DR:** Live 7TV emote updates right in chat, multi-month Twitch sub notices,
