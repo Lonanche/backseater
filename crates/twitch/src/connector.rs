@@ -140,22 +140,24 @@ pub(crate) fn clearchat_event(cc: &tmi::msg::ClearChat<'_>, historical: bool) ->
 
 /// Converts a USERNOTICE (sub/resub/gift/raid/announcement) into a highlighted
 /// [`ChatEvent::Event`]. Twitch ships a ready-made `system-msg` (the exact text
-/// twitch.tv shows); it's public, so we surface it as the event's `text`. On a
-/// sub/resub or watch streak the chatter can attach a chat message — that becomes a full
-/// [`Message`] (author, badges, timestamp, elements built through the same path
-/// as a PRIVMSG, so its native emotes render inline) shown under the system text
-/// like a normal chat line. `None` when there's no system-msg (nothing to show).
-/// Shared by the live loop and history backfill.
-/// `milestone_value` is the raw `msg-param-value` tag (the authoritative
-/// watch-streak length) — it can't be recovered from the parsed `UserNotice`
-/// because tmi drops it (`viewermilestone` parses as `Event::Unknown`), so the
-/// caller reads it off the raw IRC message and hands it in.
-/// `milestone_sender` preserves the raw login, display name, and user ID,
-/// which tmi also drops for these unknown events.
+/// twitch.tv shows); it's public, so we surface it as the event's `text`. For
+/// multi-month advance subs/resubs (`msg-param-multimonth-tenure=0` and
+/// `msg-param-multimonth-duration > 1`), Twitch omits the upfront duration from
+/// `system-msg`, so we format the notice from the IRC tags to include
+/// "for X months in advance". On a sub/resub or watch streak the chatter can
+/// attach a chat message — that becomes a full [`Message`] (author, badges,
+/// timestamp, elements built through the same path as a PRIVMSG, so its native
+/// emotes render inline) shown under the system text like a normal chat line.
+/// `None` when there's no system-msg (nothing to show). Shared by the live loop
+/// and history backfill.
+///
+/// `irc` supplies raw tags that `tmi` drops during typed parsing (such as
+/// `msg-param-multimonth-duration`/`msg-param-multimonth-tenure`,
+/// `msg-param-should-share-streak`, `msg-param-value`, and raw sender tags on
+/// `Event::Unknown` notices like `viewermilestone`/`modiversary`).
 pub(crate) fn usernotice_event(
     un: &tmi::msg::UserNotice<'_>,
-    milestone_value: Option<u64>,
-    milestone_sender: Option<(&str, &str, &str)>,
+    irc: &tmi::IrcMessageRef<'_>,
 ) -> Option<ChatEvent> {
     // An announcement (`/announce`) ships NO system-msg — the announcement IS
     // the chatter's message, decorated with `msg-param-color` — so it must be
@@ -170,16 +172,29 @@ pub(crate) fn usernotice_event(
             // highlighted row would just be noise).
             message: Some(usernotice_message(un, None)?),
             details: EventDetails {
-                actor: un.sender().map(|s| s.name().to_string()),
+                actor: sender_display_name(un),
                 compact: Some("made an announcement".to_string()),
                 accent: announcement_accent(a.highlight_color()),
                 ..Default::default()
             },
         });
     }
+    let milestone_sender = irc
+        .tag("login")
+        .zip(irc.tag("display-name"))
+        .zip(irc.tag("user-id"))
+        .map(|((login, name), id)| (login, name, id));
     let mut text = un.system_message()?.to_string();
-    let mut details = usernotice_details(un, milestone_value);
-    if un.event_id() == "modiversary" {
+    let mut details = usernotice_details(un, irc);
+    if let tmi::msg::user_notice::Event::SubOrResub(sub) = un.event() {
+        if let Some(advance_months) = multimonth_advance(irc) {
+            if !text.to_ascii_lowercase().contains("in advance") {
+                if let Some(formatted) = format_multimonth_sub_text(un, sub, irc, advance_months) {
+                    text = formatted;
+                }
+            }
+        }
+    } else if un.event_id() == "modiversary" {
         // Unlike most USERNOTICEs, the modiversary system text omits the name.
         // tmi also drops the sender for this unknown event type.
         if let Some((login, name, _)) = milestone_sender {
@@ -264,24 +279,104 @@ fn announcement_accent(color: &str) -> Option<u32> {
 /// announcement and its per-recipient events still group together.
 const ANON_GIFTER: &str = "ananonymousgifter";
 
+/// Display name of a USERNOTICE sender, falling back to their login if
+/// `display-name` is empty.
+fn sender_display_name(un: &tmi::msg::UserNotice<'_>) -> Option<String> {
+    let sender = un.sender()?;
+    let name = sender.name();
+    if name.is_empty() {
+        Some(sender.login().to_string())
+    } else {
+        Some(name.into_owned())
+    }
+}
+
+/// Returns the number of months purchased in advance for a multi-month
+/// `sub`/`resub` USERNOTICE (e.g. 3, 6, 12), or `None` for single-month subs,
+/// subsequent months of an already-running multi-month/continuing sub, or
+/// gifted subs.
+///
+/// Twitch omits the upfront duration from `system-msg`, carrying it only in
+/// `msg-param-multimonth-duration` + `msg-param-multimonth-tenure`. On later
+/// months of a continuing or multi-month sub Twitch sends `tenure > 0` (e.g.
+/// `duration=33;tenure=32` or `duration=6;tenure=5`), so `tenure == 0` is
+/// required to identify a new multi-month advance purchase.
+fn multimonth_advance(irc: &tmi::IrcMessageRef<'_>) -> Option<u64> {
+    if irc.tag("msg-param-was-gifted") == Some("true") {
+        return None;
+    }
+    let tenure: u64 = irc.tag("msg-param-multimonth-tenure")?.parse().ok()?;
+    if tenure != 0 {
+        return None;
+    }
+    let duration: u64 = irc.tag("msg-param-multimonth-duration")?.parse().ok()?;
+    (duration > 1).then_some(duration)
+}
+
+/// " at Tier N" / " with Twitch Prime" for a `msg-param-sub-plan` value, empty
+/// when unrecognized.
+fn plan_phrase(plan: &str) -> &'static str {
+    match plan {
+        "1000" => " at Tier 1",
+        "2000" => " at Tier 2",
+        "3000" => " at Tier 3",
+        "Prime" => " with Twitch Prime",
+        _ => "",
+    }
+}
+
+/// Builds the full notice text for a multi-month advance `sub` or `resub`,
+/// matching Twitch's native wording while adding `for N months in advance!`
+/// and preserving cumulative months + shared streak.
+fn format_multimonth_sub_text(
+    un: &tmi::msg::UserNotice<'_>,
+    sub: &tmi::msg::user_notice::SubOrResub<'_>,
+    irc: &tmi::IrcMessageRef<'_>,
+    advance_months: u64,
+) -> Option<String> {
+    let name = sender_display_name(un)?;
+    let plan = plan_phrase(sub.sub_plan());
+    let mut out = format!(
+        "{name} subscribed{plan} for {advance_months} {} in advance!",
+        plural(advance_months, "month", "months")
+    );
+    if sub.is_resub() {
+        let cumulative = sub.cumulative_months().max(1);
+        out.push_str(&format!(
+            " They've subscribed for {cumulative} {}",
+            plural(cumulative, "month", "months")
+        ));
+        let shared_streak = (irc.tag("msg-param-should-share-streak") == Some("1"))
+            .then(|| sub.streak_months())
+            .flatten();
+        if let Some(streak) = shared_streak {
+            out.push_str(&format!(", currently on a {streak} month streak"));
+        }
+        out.push('!');
+    }
+    Some(out)
+}
+
 /// Builds the structured [`EventDetails`] for a USERNOTICE from tmi's parsed
 /// event data: a condensed line for the events panel ("resubbed · 12 mo ·
 /// Tier 1") plus the gifter/recipient/count fields that let the store tie a
 /// mass gift's individual events to their announcement. Events without
 /// structured data (announcements, rituals, …) get only the actor — the panel
 /// falls back to the full `system-msg` text.
-fn usernotice_details(un: &tmi::msg::UserNotice<'_>, milestone_value: Option<u64>) -> EventDetails {
+fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_>) -> EventDetails {
     use tmi::msg::user_notice::Event;
-    let actor = un.sender().map(|s| s.name().to_string());
+    let actor = sender_display_name(un);
     if un.event_id() == "viewermilestone" {
         // tmi has no structured watch-streak variant (it parses as
         // `Event::Unknown`, which tmi treats as anonymous — `sender()` is
-        // None), so the streak length comes from the raw `msg-param-value` tag
-        // (the caller reads it off the raw message). Parsing "the first number"
-        // out of the system text was wrong — for a chatter like `user67` it
-        // grabbed the digits in the name, not the streak (80 → 67). The chatter
-        // name is the leading token of the system text. No value → the panel
-        // falls back to the full text.
+        // None), so the streak length comes from the raw `msg-param-value` tag.
+        // Parsing "the first number" out of the system text was wrong — for a
+        // chatter like `user67` it grabbed the digits in the name, not the
+        // streak (80 → 67). The chatter name is the leading token of the system
+        // text. No value → the panel falls back to the full text.
+        let milestone_value: Option<u64> = irc
+            .tag(tmi::Tag::from("msg-param-value"))
+            .and_then(|v| v.parse().ok());
         let sys = un.system_message().unwrap_or_default();
         let compact = milestone_value
             .map(|n| format!("watch streak · {n} {}", plural(n, "stream", "streams")));
@@ -304,14 +399,17 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, milestone_value: Option<u64
     };
     match un.event() {
         Event::SubOrResub(sub) => {
+            let advance = multimonth_advance(irc)
+                .map(|m| format!(" · {m} mo in advance"))
+                .unwrap_or_default();
             let compact = if sub.is_resub() {
                 format!(
-                    "resubbed · {} mo{}",
+                    "resubbed · {} mo{advance}{}",
                     sub.cumulative_months().max(1),
                     tier_suffix(sub.sub_plan())
                 )
             } else {
-                format!("subscribed{}", tier_suffix(sub.sub_plan()))
+                format!("subscribed{advance}{}", tier_suffix(sub.sub_plan()))
             };
             EventDetails {
                 actor,
@@ -764,29 +862,18 @@ mod tests {
         tmi::msg::UserNotice::from_irc(irc).unwrap()
     }
 
-    /// The `msg-param-value` tag off a raw USERNOTICE (mirrors what the live
-    /// loop reads and hands to `usernotice_event`/`usernotice_details`).
-    fn milestone_value(raw: &str) -> Option<u64> {
-        IrcMessageRef::parse(raw)
-            .unwrap()
-            .tag(tmi::Tag::from("msg-param-value"))
-            .and_then(|v| v.parse().ok())
-    }
-
     /// `usernotice_event` driven from a raw line the way the live loop does.
     fn usernotice_event_raw(raw: &str) -> Option<ChatEvent> {
         let irc = IrcMessageRef::parse(raw)?;
-        let sender = irc
-            .tag("login")
-            .zip(irc.tag("display-name"))
-            .zip(irc.tag("user-id"))
-            .map(|((login, name), id)| (login, name, id));
-        usernotice_event(&parse_usernotice(raw), milestone_value(raw), sender)
+        let un = tmi::msg::UserNotice::from_irc(irc.clone()).ok()?;
+        usernotice_event(&un, &irc)
     }
 
     /// `usernotice_details` driven from a raw line the way the live loop does.
     fn usernotice_details_raw(raw: &str) -> EventDetails {
-        usernotice_details(&parse_usernotice(raw), milestone_value(raw))
+        let irc = IrcMessageRef::parse(raw).unwrap();
+        let un = tmi::msg::UserNotice::from_irc(irc.clone()).unwrap();
+        usernotice_details(&un, &irc)
     }
 
     #[test]
@@ -1024,6 +1111,205 @@ mod tests {
         );
         assert_eq!(details.gift_count, None);
         assert_eq!(details.gifter, None);
+    }
+
+    #[test]
+    fn multimonth_advance_resub_adds_advance_months_to_text_and_compact() {
+        let raw = "@badge-info=subscriber/12;badges=subscriber/12;color=#0000FF;\
+                   display-name=Oilrats;emotes=;flags=;id=abc;login=oilrats;mod=0;\
+                   msg-id=resub;msg-param-cumulative-months=12;msg-param-months=0;\
+                   msg-param-multimonth-duration=6;msg-param-multimonth-tenure=0;\
+                   msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                   msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                   room-id=71092938;subscriber=1;\
+                   system-msg=Oilrats\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s12\\smonths!;\
+                   tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
+                   :tmi.twitch.tv USERNOTICE #qaixx :peepoEvil";
+        let Some(ChatEvent::Event {
+            kind,
+            text,
+            details,
+            message: Some(msg),
+            ..
+        }) = usernotice_event_raw(raw)
+        else {
+            panic!("expected multimonth resub event with message");
+        };
+        assert_eq!(kind, EventKind::Sub);
+        assert_eq!(
+            text,
+            "Oilrats subscribed at Tier 1 for 6 months in advance! They've subscribed for 12 months!"
+        );
+        assert_eq!(details.actor.as_deref(), Some("Oilrats"));
+        assert_eq!(
+            details.compact.as_deref(),
+            Some("resubbed · 12 mo · 6 mo in advance · Tier 1")
+        );
+        assert_eq!(msg.raw_text, "peepoEvil");
+    }
+
+    #[test]
+    fn multimonth_advance_resub_preserves_shared_streak_only_when_shared() {
+        let shared = "@badge-info=subscriber/18;badges=subscriber/18;color=#8A2BE2;\
+                      display-name=cohnrrrr;emotes=;flags=;id=abc;login=cohnrrrr;mod=0;\
+                      msg-id=resub;msg-param-cumulative-months=18;msg-param-months=0;\
+                      msg-param-multimonth-duration=3;msg-param-multimonth-tenure=0;\
+                      msg-param-should-share-streak=1;msg-param-streak-months=9;\
+                      msg-param-sub-plan-name=Channel;msg-param-sub-plan=2000;\
+                      msg-param-was-gifted=false;room-id=411377640;subscriber=1;\
+                      system-msg=cohnrrrr\\ssubscribed\\sat\\sTier\\s2.\\sThey've\\ssubscribed\\sfor\\s18\\smonths,\\scurrently\\son\\sa\\s9\\smonth\\sstreak!;\
+                      tmi-sent-ts=1797382535850;user-id=1035159010;user-type= \
+                      :tmi.twitch.tv USERNOTICE #jynxzi";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(shared) else {
+            panic!("expected multimonth resub event");
+        };
+        assert_eq!(
+            text,
+            "cohnrrrr subscribed at Tier 2 for 3 months in advance! They've subscribed for 18 months, currently on a 9 month streak!"
+        );
+        assert_eq!(
+            details.compact.as_deref(),
+            Some("resubbed · 18 mo · 3 mo in advance · Tier 2")
+        );
+
+        let hidden = shared.replace(
+            "msg-param-should-share-streak=1",
+            "msg-param-should-share-streak=0",
+        );
+        let Some(ChatEvent::Event { text, .. }) = usernotice_event_raw(&hidden) else {
+            panic!("expected multimonth resub event");
+        };
+        assert_eq!(
+            text,
+            "cohnrrrr subscribed at Tier 2 for 3 months in advance! They've subscribed for 18 months!"
+        );
+    }
+
+    #[test]
+    fn multimonth_advance_new_sub_adds_advance_months_to_text_and_compact() {
+        let raw = "@badge-info=subscriber/0;badges=subscriber/0;color=#0000FF;\
+                   display-name=dmabot;emotes=;flags=;id=abc;login=dmabot;mod=0;\
+                   msg-id=sub;msg-param-cumulative-months=1;msg-param-months=0;\
+                   msg-param-multimonth-duration=3;msg-param-multimonth-tenure=0;\
+                   msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                   msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                   room-id=217476645;subscriber=1;\
+                   system-msg=dmabot\\ssubscribed\\sat\\sTier\\s1.;\
+                   tmi-sent-ts=1601676954267;user-id=421031430;user-type= \
+                   :tmi.twitch.tv USERNOTICE #dmatech";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(raw) else {
+            panic!("expected multimonth sub event");
+        };
+        assert_eq!(text, "dmabot subscribed at Tier 1 for 3 months in advance!");
+        assert_eq!(
+            details.compact.as_deref(),
+            Some("subscribed · 3 mo in advance · Tier 1")
+        );
+    }
+
+    #[test]
+    fn continuing_sub_with_nonzero_multimonth_tenure_is_not_labeled_in_advance() {
+        // Real Twitch shape on ongoing monthly/multi-month renewals: duration=33,
+        // tenure=32 (or duration=3, tenure=1). Only tenure=0 is a new advance buy.
+        let raw = "@badge-info=subscriber/151;badges=subscriber/150;color=#631313;\
+                   display-name=K0rK3n1;emotes=;flags=;id=abc;login=k0rk3n1;mod=0;\
+                   msg-id=resub;msg-param-cumulative-months=151;msg-param-months=0;\
+                   msg-param-multimonth-duration=33;msg-param-multimonth-tenure=32;\
+                   msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                   msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                   room-id=26490481;subscriber=1;\
+                   system-msg=K0rK3n1\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s151\\smonths!;\
+                   tmi-sent-ts=1797411474316;user-id=58218376;user-type= \
+                   :tmi.twitch.tv USERNOTICE #summit1g";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(raw) else {
+            panic!("expected resub event");
+        };
+        assert_eq!(
+            text,
+            "K0rK3n1 subscribed at Tier 1. They've subscribed for 151 months!"
+        );
+        assert_eq!(
+            details.compact.as_deref(),
+            Some("resubbed · 151 mo · Tier 1")
+        );
+    }
+
+    #[test]
+    fn single_month_and_gifted_resubs_are_not_labeled_in_advance() {
+        let one_month = "@badge-info=subscriber/1;badges=subscriber/0;color=;\
+                         display-name=swailogic2;emotes=;flags=;id=abc;login=swailogic2;mod=0;\
+                         msg-id=sub;msg-param-cumulative-months=1;msg-param-months=0;\
+                         msg-param-multimonth-duration=1;msg-param-multimonth-tenure=0;\
+                         msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                         msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                         room-id=71092938;subscriber=1;\
+                         system-msg=swailogic2\\ssubscribed\\sat\\sTier\\s1.;\
+                         tmi-sent-ts=1797412049137;user-id=1150771273;user-type= \
+                         :tmi.twitch.tv USERNOTICE #xqc";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(one_month) else {
+            panic!("expected sub event");
+        };
+        assert_eq!(text, "swailogic2 subscribed at Tier 1.");
+        assert_eq!(details.compact.as_deref(), Some("subscribed · Tier 1"));
+
+        let gifted = "@badge-info=subscriber/3;badges=subscriber/3;color=;\
+                      display-name=Lucky;emotes=;flags=;id=abc;login=lucky;mod=0;\
+                      msg-id=resub;msg-param-cumulative-months=3;msg-param-months=0;\
+                      msg-param-multimonth-duration=3;msg-param-multimonth-tenure=0;\
+                      msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                      msg-param-sub-plan=1000;msg-param-was-gifted=true;\
+                      room-id=71092938;subscriber=1;\
+                      system-msg=Lucky\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s3\\smonths!;\
+                      tmi-sent-ts=1797412049137;user-id=1150771273;user-type= \
+                      :tmi.twitch.tv USERNOTICE #xqc";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(gifted) else {
+            panic!("expected gifted resub event");
+        };
+        assert_eq!(
+            text,
+            "Lucky subscribed at Tier 1. They've subscribed for 3 months!"
+        );
+        assert_eq!(details.compact.as_deref(), Some("resubbed · 3 mo · Tier 1"));
+    }
+
+    #[test]
+    fn multimonth_advance_preserves_existing_in_advance_system_msg_and_handles_empty_display_name()
+    {
+        let already = "@badge-info=subscriber/6;badges=subscriber/6;color=;\
+                       display-name=;emotes=;flags=;id=abc;login=oilrats;mod=0;\
+                       msg-id=resub;msg-param-cumulative-months=6;msg-param-months=0;\
+                       msg-param-multimonth-duration=3;msg-param-multimonth-tenure=0;\
+                       msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                       msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                       room-id=71092938;subscriber=1;\
+                       system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1\\sfor\\s3\\smonths\\sin\\sadvance!;\
+                       tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
+                       :tmi.twitch.tv USERNOTICE #qaixx";
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(already) else {
+            panic!("expected resub event");
+        };
+        assert_eq!(
+            text,
+            "oilrats subscribed at Tier 1 for 3 months in advance!"
+        );
+        assert_eq!(details.actor.as_deref(), Some("oilrats"));
+        assert_eq!(
+            details.compact.as_deref(),
+            Some("resubbed · 6 mo · 3 mo in advance · Tier 1")
+        );
+
+        let fallback = already.replace(
+            "system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1\\sfor\\s3\\smonths\\sin\\sadvance!;",
+            "system-msg=oilrats\\ssubscribed\\sat\\sTier\\s1.;",
+        );
+        let Some(ChatEvent::Event { text, details, .. }) = usernotice_event_raw(&fallback) else {
+            panic!("expected resub event");
+        };
+        assert_eq!(
+            text,
+            "oilrats subscribed at Tier 1 for 3 months in advance! They've subscribed for 6 months!"
+        );
+        assert_eq!(details.actor.as_deref(), Some("oilrats"));
     }
 
     #[test]

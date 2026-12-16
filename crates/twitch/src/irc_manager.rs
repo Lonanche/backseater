@@ -710,19 +710,7 @@ async fn handle_read(
         }
         tmi::Message::UserNotice(un) => {
             if let Some(ch) = channels.get(&channel_key(un.channel())) {
-                // `msg-param-value` (the authoritative watch-streak length) is
-                // dropped by tmi's parse, so read it off the raw message here.
-                let milestone_value = msg
-                    .tag(tmi::Tag::from("msg-param-value"))
-                    .and_then(|v| v.parse().ok());
-                if let Some(event) = usernotice_event(
-                    &un,
-                    milestone_value,
-                    msg.tag("login")
-                        .zip(msg.tag("display-name"))
-                        .zip(msg.tag("user-id"))
-                        .map(|((login, name), id)| (login, name, id)),
-                ) {
+                if let Some(event) = usernotice_event(&un, &msg.as_ref()) {
                     fan_out(ch, event).await;
                 }
             }

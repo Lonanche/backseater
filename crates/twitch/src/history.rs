@@ -113,17 +113,6 @@ fn parse_history_line(channel: &str, line: &str, historical: bool) -> Option<Cha
         room_id: irc.tag("source-room-id"),
         badges: irc.tag("source-badges"),
     };
-    // `msg-param-value` (the watch-streak length) is dropped by tmi's parse, so
-    // read it off the raw line before `from_irc` consumes it — same value the
-    // live loop reads.
-    let milestone_value = irc
-        .tag(tmi::Tag::from("msg-param-value"))
-        .and_then(|v| v.parse().ok());
-    let milestone_sender = irc
-        .tag("login")
-        .zip(irc.tag("display-name"))
-        .zip(irc.tag("user-id"))
-        .map(|((login, name), id)| (login, name, id));
     match tmi::Message::from_irc(irc.clone()).ok()? {
         tmi::Message::Privmsg(pm) => {
             // Historical messages don't carry the live "first message" highlight.
@@ -136,7 +125,7 @@ fn parse_history_line(channel: &str, line: &str, historical: bool) -> Option<Cha
             Some(crate::cheers::privmsg_event(msg, irc.tag("bits")))
         }
         tmi::Message::UserNotice(un) => {
-            let mut event = usernotice_event(&un, milestone_value, milestone_sender)?;
+            let mut event = usernotice_event(&un, &irc)?;
             if historical {
                 if let ChatEvent::Event {
                     details, message, ..
@@ -296,6 +285,41 @@ mod tests {
                 assert!(!message.expect("resub carries its chat line").historical);
             }
             other => panic!("expected a live event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn multimonth_advance_resub_survives_history_and_gap_fill() {
+        let raw = "@badge-info=subscriber/12;badges=subscriber/12;color=#0000FF;\
+                   display-name=Oilrats;emotes=;flags=;id=abc;login=oilrats;mod=0;\
+                   msg-id=resub;msg-param-cumulative-months=12;msg-param-months=0;\
+                   msg-param-multimonth-duration=6;msg-param-multimonth-tenure=0;\
+                   msg-param-should-share-streak=0;msg-param-sub-plan-name=Channel;\
+                   msg-param-sub-plan=1000;msg-param-was-gifted=false;\
+                   room-id=71092938;subscriber=1;\
+                   system-msg=Oilrats\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s12\\smonths!;\
+                   tmi-sent-ts=1581713640019;user-id=21156217;user-type= \
+                   :tmi.twitch.tv USERNOTICE #trausi :postySmash";
+        for historical in [true, false] {
+            let Some(ChatEvent::Event {
+                text,
+                details,
+                message: Some(msg),
+                ..
+            }) = parse_history_line("#trausi", raw, historical)
+            else {
+                panic!("expected multimonth resub event");
+            };
+            assert_eq!(
+                text,
+                "Oilrats subscribed at Tier 1 for 6 months in advance! They've subscribed for 12 months!"
+            );
+            assert_eq!(
+                details.compact.as_deref(),
+                Some("resubbed · 12 mo · 6 mo in advance · Tier 1")
+            );
+            assert_eq!(details.historical, historical);
+            assert_eq!(msg.historical, historical);
         }
     }
 
