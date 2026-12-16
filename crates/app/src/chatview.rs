@@ -626,6 +626,9 @@ pub(crate) struct ChatView {
     /// opacity) instead of hidden. Refreshed by the app when the suppress settings
     /// change.
     suppress: bks_core::SuppressList,
+    /// Monotonically incremented whenever `mentions`, `ignore`, or `suppress` changes
+    /// so `LogView`'s per-row filter cache invalidates cleanly.
+    filter_generation: u64,
     /// Pins the user dismissed with the banner's ✕, keyed by `(platform,
     /// message id)` — dismissing hides *that one pin* for this session; the next
     /// pinned message shows again.
@@ -980,6 +983,7 @@ impl ChatView {
             _mention_sub,
             ignore,
             suppress,
+            filter_generation: 0,
             dismissed_pins: std::collections::HashSet::new(),
             expanded_gifts: std::collections::HashSet::new(),
             viewer_anims: HashMap::new(),
@@ -1452,6 +1456,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.mentions = mentions;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
         // The mentions panel's cached matches were computed with the old terms.
         self.mentions_panel.invalidate();
         self.mentions_list_state.reset(0);
@@ -1465,6 +1470,7 @@ impl ChatView {
     /// hidden. The caller still repaints the log afterward.
     pub(crate) fn set_ignore(&mut self, ignore: bks_core::IgnoreList, cx: &mut Context<Self>) {
         self.ignore = ignore;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
         // The search window's result membership is filtered by this list, but
         // An ignore edit changes membership independently of incoming rows.
         self.update_search_options(true, cx);
@@ -1486,6 +1492,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.suppress = suppress;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
         self.update_search_options(false, cx);
     }
 

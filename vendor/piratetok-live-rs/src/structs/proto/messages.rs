@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use super::gift_types::{
-    GiftDetails, GiftIMPriority, GiftMonitorInfo, GiftTrayInfo, InteractiveGiftInfo,
-    LynxGiftExtra, MatchInfo, SponsorshipInfo, TextEffect,
+    GiftDetails, GiftIMPriority, GiftMonitorInfo, GiftTrayInfo, InteractiveGiftInfo, LynxGiftExtra,
+    MatchInfo, SponsorshipInfo, TextEffect,
 };
 use super::linker::{BattleUserArmies, BattleUserInfo};
 use super::types::{

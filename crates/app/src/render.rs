@@ -23,7 +23,7 @@ use crate::selectable::{SelectableImage, SelectableText, Selection};
 #[derive(Clone, Copy)]
 pub(crate) struct Palette {
     /// The chat-log surface (also the reference the name contrast-fix uses).
-    chat_bg: u32,
+    pub(crate) chat_bg: u32,
     /// Link text.
     link: u32,
     /// Timestamp / secondary text.
@@ -355,10 +355,9 @@ pub fn panel_bg() -> u32 {
 /// tints and panel border ask this per visible row per frame, and `luminance`'s
 /// three `powf`s are the expensive part. The packed color and verdict share one
 /// atomic so a theme change atomically re-keys the cache.
-fn chat_bg_is_dark() -> bool {
+pub(crate) fn chat_bg_is_dark_for(bg: u32) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CACHE: AtomicU64 = AtomicU64::new(u64::MAX);
-    let bg = chat_bg();
     let cached = CACHE.load(Ordering::Relaxed);
     if cached != u64::MAX && (cached >> 32) as u32 == bg {
         return cached & 1 == 1;
@@ -368,25 +367,93 @@ fn chat_bg_is_dark() -> bool {
     dark
 }
 
+fn chat_bg_is_dark() -> bool {
+    chat_bg_is_dark_for(chat_bg())
+}
+
+impl Palette {
+    pub(crate) fn row_hover(&self) -> gpui::Hsla {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            gpui::white().opacity(0.04)
+        } else {
+            gpui::black().opacity(0.04)
+        }
+    }
+
+    pub(crate) fn chrome_hover(&self) -> gpui::Hsla {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            gpui::white().opacity(0.07)
+        } else {
+            gpui::black().opacity(0.06)
+        }
+    }
+
+    pub(crate) fn panel_border(&self) -> u32 {
+        let toward = if chat_bg_is_dark_for(self.chat_bg) {
+            0xffffff
+        } else {
+            0x000000
+        };
+        blend(self.panel_bg, toward, 0.14)
+    }
+
+    pub(crate) fn highlight_mention(&self) -> (u32, u32) {
+        (self.mention_bg, self.mention_accent)
+    }
+
+    pub(crate) fn flash_over(&self, base: u32, strength: f32) -> u32 {
+        let t = strength.clamp(0.0, 1.0) * 0.55;
+        blend(base, self.mention_accent, t)
+    }
+
+    pub(crate) fn highlight_first_message(&self) -> (u32, u32) {
+        (self.first_message_bg, self.first_message_label)
+    }
+
+    pub(crate) fn highlight_highlighted(&self) -> (u32, u32) {
+        (self.highlighted_bg, self.highlighted_label)
+    }
+
+    pub(crate) fn highlight_event(&self, kind: EventKind, accent: Option<u32>) -> (u32, u32) {
+        let (bg, fg) = match kind {
+            EventKind::WatchStreak => (self.streak_bg, self.streak_text),
+            _ => (self.event_bg, self.event_text),
+        };
+        (bg, accent.unwrap_or(fg))
+    }
+
+    pub(crate) fn highlight_live(&self, live: bool) -> (u32, u32) {
+        if live {
+            (self.live_bg, self.live_text)
+        } else {
+            (self.offline_bg, self.offline_text)
+        }
+    }
+
+    pub(crate) fn highlight_error(&self) -> (u32, u32) {
+        (self.error_bg, self.error_text)
+    }
+
+    pub(crate) fn highlight_automod(&self) -> (u32, u32) {
+        (self.automod_bg, self.automod_text)
+    }
+
+    pub(crate) fn highlight_suspicious(&self) -> (u32, u32) {
+        (self.suspicious_bg, self.suspicious_label)
+    }
+}
+
 /// The subtle full-width tint a chat row gets while hovered. A translucent
 /// overlay (not a palette field) so it adapts to any custom theme: a touch of
 /// white on a dark log, a touch of black on a light one.
 pub(crate) fn row_hover() -> gpui::Hsla {
-    if chat_bg_is_dark() {
-        gpui::white().opacity(0.04)
-    } else {
-        gpui::black().opacity(0.04)
-    }
+    palette().row_hover()
 }
 
 /// A hover tint for chrome (tab chips, small buttons) — like [`row_hover`] but a
 /// step stronger so it reads on the already-lifted chrome surfaces.
 pub fn chrome_hover() -> gpui::Hsla {
-    if chat_bg_is_dark() {
-        gpui::white().opacity(0.07)
-    } else {
-        gpui::black().opacity(0.06)
-    }
+    palette().chrome_hover()
 }
 
 /// An opaque hover tone for chrome floating over the log (the collapsed-pin
@@ -429,85 +496,19 @@ pub fn primary_colors() -> (u32, u32, u32, u32) {
     )
 }
 
-/// The `(background tint, accent bar)` color pairs for the log's highlighted
-/// rows. The chat log paints these on its full-width row wrapper (so the tint
-/// bleeds edge-to-edge); panel contexts use the same pairs for their
-/// self-contained pills.
-pub(crate) fn highlight_mention() -> (u32, u32) {
-    let p = palette();
-    (p.mention_bg, p.mention_accent)
-}
-
-/// The background of a briefly-flashed (jumped-to) row: the flash tone blended
-/// over the row's `base` background at `strength` (1.0 = full flash, fading to
-/// the base as it eases to 0). The flash tone is the mention accent, so the
-/// jumped-to row lights up in the same family as a live mention.
-pub(crate) fn flash_over(base: u32, strength: f32) -> u32 {
-    let t = strength.clamp(0.0, 1.0) * 0.55;
-    blend(base, palette().mention_accent, t)
-}
-
-pub(crate) fn highlight_first_message() -> (u32, u32) {
-    let p = palette();
-    (p.first_message_bg, p.first_message_label)
-}
-
-/// The `(background tint, accent bar/label)` for a "Highlight My Message"
-/// channel-point redemption.
-pub(crate) fn highlight_highlighted() -> (u32, u32) {
-    let p = palette();
-    (p.highlighted_bg, p.highlighted_label)
-}
-
-/// `accent` (a platform-assigned row color — Twitch announcement colors)
-/// overrides the kind's accent-bar/label tone; the background tint stays the
-/// kind's own so the row still reads as an event on both themes.
-pub(crate) fn highlight_event(kind: EventKind, accent: Option<u32>) -> (u32, u32) {
-    let p = palette();
-    let (bg, fg) = match kind {
-        EventKind::WatchStreak => (p.streak_bg, p.streak_text),
-        _ => (p.event_bg, p.event_text),
-    };
-    (bg, accent.unwrap_or(fg))
-}
-
 pub(crate) fn highlight_live(live: bool) -> (u32, u32) {
-    let p = palette();
-    if live {
-        (p.live_bg, p.live_text)
-    } else {
-        (p.offline_bg, p.offline_text)
-    }
+    palette().highlight_live(live)
 }
 
 pub(crate) fn highlight_error() -> (u32, u32) {
-    let p = palette();
-    (p.error_bg, p.error_text)
-}
-
-pub(crate) fn highlight_automod() -> (u32, u32) {
-    let p = palette();
-    (p.automod_bg, p.automod_text)
-}
-
-/// The `(background tint, accent bar/label)` for a suspicious-user
-/// (monitored/restricted) message — one pair for both statuses; the corner
-/// pill's text tells them apart.
-pub(crate) fn highlight_suspicious() -> (u32, u32) {
-    let p = palette();
-    (p.suspicious_bg, p.suspicious_label)
+    palette().highlight_error()
 }
 
 /// A hairline border tone for floating chrome (hover-action pill, overlays):
 /// the panel surface nudged toward the foreground so the edge reads on both
 /// dark and light themes.
 pub(crate) fn panel_border() -> u32 {
-    let toward = if chat_bg_is_dark() {
-        0xffffff
-    } else {
-        0x000000
-    };
-    blend(palette().panel_bg, toward, 0.14)
+    palette().panel_border()
 }
 
 /// Minimum contrast ratio (WCAG-style, 1..21) a username must clear against the
@@ -591,24 +592,77 @@ fn fallback_name_color(author: &bks_core::Author) -> u32 {
     TWITCH_NAME_COLORS[(seed % TWITCH_NAME_COLORS.len() as u64) as usize]
 }
 
-/// Returns `color` adjusted just enough to clear [`MIN_NAME_CONTRAST`] against the
-/// chat background, so usernames stay readable while keeping their hue (BTTV
-/// "Readable Colors"). On a dark background a too-dark name is lightened toward
-/// white; on a light background a too-bright name is darkened toward black. Colors
-/// that already pass are returned unchanged.
-fn readable_color(color: u32) -> u32 {
-    readable_color_on(color, chat_bg())
+/// The display color for an author's name: their set color (or the stable
+/// per-user fallback), contrast-fixed against `bg`.
+fn author_name_color_on(author: &bks_core::Author, bg: u32) -> u32 {
+    readable_color_on(
+        author
+            .color
+            .map(Color::to_u32)
+            .unwrap_or_else(|| fallback_name_color(author)),
+        bg,
+    )
 }
 
 /// The display color for an author's name: their set color (or the stable
 /// per-user fallback), contrast-fixed against the chat background.
 pub(crate) fn author_name_color(author: &bks_core::Author) -> u32 {
-    readable_color(
-        author
-            .color
-            .map(Color::to_u32)
-            .unwrap_or_else(|| fallback_name_color(author)),
-    )
+    author_name_color_on(author, chat_bg())
+}
+
+/// Per-minute local calendar date + `%H:%M` label cache. Hundreds of visible
+/// messages in a chat log fall into a handful of UTC minutes, so caching avoids
+/// repeated `tzset`/local-time lookups and `String` formatting on 50fps ticks.
+pub(crate) fn local_date_and_hhmm(
+    ts: chrono::DateTime<chrono::Utc>,
+) -> (chrono::NaiveDate, SharedString) {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    struct MinuteCache {
+        entries: HashMap<i64, (chrono::NaiveDate, SharedString)>,
+        last_offset_check: Instant,
+        last_offset_secs: i32,
+    }
+
+    thread_local! {
+        static CACHE: RefCell<MinuteCache> = RefCell::new(MinuteCache {
+            entries: HashMap::new(),
+            last_offset_check: Instant::now(),
+            last_offset_secs: chrono::Local::now().offset().local_minus_utc(),
+        });
+    }
+
+    let minute = ts.timestamp().div_euclid(60);
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.last_offset_check.elapsed() >= Duration::from_secs(30) {
+            cache.last_offset_check = Instant::now();
+            let offset_secs = chrono::Local::now().offset().local_minus_utc();
+            if offset_secs != cache.last_offset_secs {
+                cache.last_offset_secs = offset_secs;
+                cache.entries.clear();
+            }
+        }
+        if let Some(hit) = cache.entries.get(&minute) {
+            return hit.clone();
+        }
+        if cache.entries.len() >= 512 {
+            cache.entries.clear();
+        }
+        let local = ts.with_timezone(&chrono::Local);
+        let val = (
+            local.date_naive(),
+            SharedString::from(local.format("%H:%M").to_string()),
+        );
+        cache.entries.insert(minute, val.clone());
+        val
+    })
+}
+
+pub(crate) fn format_local_hhmm(ts: chrono::DateTime<chrono::Utc>) -> SharedString {
+    local_date_and_hhmm(ts).1
 }
 
 /// [`readable_color`] against an explicit background, so the algorithm is testable
@@ -815,6 +869,7 @@ fn source_badge(
     source: Option<&bks_twitch::SharedSource>,
     row_id: &str,
     scale: Scale,
+    p: Palette,
 ) -> gpui::AnyElement {
     let size = px(scale.badge);
     let icon_url = source.map_or("", |s| s.icon_url.as_str());
@@ -823,7 +878,7 @@ fn source_badge(
         div()
             .size(size)
             .rounded_full()
-            .bg(rgb(palette().timestamp))
+            .bg(rgb(p.timestamp))
             .into_any_element()
     } else {
         img(SharedString::from(icon_url.to_string()))
@@ -854,14 +909,18 @@ const TOOLTIP_BADGE_PREVIEW_HEIGHT: f32 = 36.0;
 /// Emote", then "By: <author>" when known. Lines are omitted when their fact is
 /// missing (e.g. native emotes have no author).
 fn emote_tooltip_text(emote: &Emote) -> String {
-    let mut lines = vec![emote.name.clone()];
+    use std::fmt::Write;
+    let extra = usize::from(!emote.tooltip.provider.is_empty()) * 16
+        + emote.tooltip.author.as_ref().map_or(0, |a| a.len() + 6);
+    let mut out = String::with_capacity(emote.name.len() + extra);
+    out.push_str(&emote.name);
     if !emote.tooltip.provider.is_empty() {
-        lines.push(format!("{} Emote", emote.tooltip.provider));
+        let _ = write!(out, "\n{} Emote", emote.tooltip.provider);
     }
     if let Some(author) = &emote.tooltip.author {
-        lines.push(format!("By: {author}"));
+        let _ = write!(out, "\nBy: {author}");
     }
-    lines.join("\n")
+    out
 }
 
 /// Builds a hover tooltip view: a large preview image of `image_url` above
@@ -1003,6 +1062,7 @@ impl RowIds {
 struct RenderCtx<'a> {
     ids: &'a RowIds,
     selection: &'a Selection,
+    palette: Palette,
 }
 
 /// Weight for author names and @mentions. Chatterino's default username weight
@@ -1198,7 +1258,7 @@ fn seventv_link_token(
     let sel = ctx.selection.clone();
     div()
         .id(ctx.ids.token(ord))
-        .text_color(rgb(palette().link))
+        .text_color(rgb(ctx.palette.link))
         .cursor_pointer()
         .hover(|s| s.underline())
         .on_mouse_up(
@@ -1499,7 +1559,7 @@ fn push_link(
         tokens.push(
             div()
                 .id(ctx.ids.token(ord))
-                .text_color(rgb(palette().link))
+                .text_color(rgb(ctx.palette.link))
                 .cursor_pointer()
                 .when(hovered, |s| s.underline())
                 .on_hover(move |entered, window, cx| {
@@ -1657,6 +1717,8 @@ pub struct RowFlags<'a> {
     /// gets the suspicious tint + a corner pill naming the status. Takes
     /// precedence over the first-message/highlighted pills.
     pub suspicious: Option<SuspiciousTag>,
+    /// Active palette hoisted once per frame by callers in hot list loops.
+    pub(crate) palette: Option<Palette>,
 }
 
 /// A resolved paint overrides the stored paint only when present, matching the
@@ -1729,19 +1791,18 @@ pub fn render_message(
         hide_timestamp,
         suppressed,
         suspicious,
+        palette: flag_palette,
     } = flags;
+    let p = flag_palette.unwrap_or_else(palette);
     let scale = Scale::new(font_size);
-    let name_color = author_name_color(&msg.author);
+    let name_color = author_name_color_on(&msg.author, p.chat_bg);
     // Show the time in the user's local timezone (the stored timestamp is UTC).
-    let time = msg
-        .timestamp
-        .with_timezone(&chrono::Local)
-        .format("%H:%M")
-        .to_string();
+    let time = format_local_hhmm(msg.timestamp);
     let ids = RowIds::new(msg.id.clone());
     let ctx = RenderCtx {
         ids: &ids,
         selection,
+        palette: p,
     };
 
     let mut tokens: Vec<gpui::AnyElement> = Vec::new();
@@ -2001,14 +2062,14 @@ pub fn render_message(
             row.child(
                 line_box(scale)
                     .mr_1()
-                    .text_color(rgb(palette().timestamp))
+                    .text_color(rgb(p.timestamp))
                     .child(time),
             )
         })
         .children(
             msg.source
                 .as_ref()
-                .map(|_| source_badge(shared_source.as_deref(), &msg.id, scale)),
+                .map(|_| source_badge(shared_source.as_deref(), &msg.id, scale, p)),
         )
         .children(author_badges)
         .children(tokens);
@@ -2029,11 +2090,11 @@ pub fn render_message(
         } else {
             format!("{status} · {}", tag.detail)
         };
-        Some((text.into(), palette().suspicious_label))
+        Some((text.into(), p.suspicious_label))
     } else if msg.first_message {
-        Some(("FIRST MESSAGE".into(), palette().first_message_label))
+        Some(("FIRST MESSAGE".into(), p.first_message_label))
     } else if msg.highlighted {
-        Some(("HIGHLIGHTED".into(), palette().highlighted_label))
+        Some(("HIGHLIGHTED".into(), p.highlighted_label))
     } else {
         None
     };
@@ -2079,9 +2140,9 @@ pub fn render_message(
             .gap_0p5()
             .px_0p5()
             .py_0p5()
-            .bg(rgb(palette().panel_bg))
+            .bg(rgb(p.panel_bg))
             .border_1()
-            .border_color(rgb(panel_border()))
+            .border_color(rgb(p.panel_border()))
             .rounded_md()
             .shadow_sm();
         if let Some(cb) = pin_click {
@@ -2090,11 +2151,12 @@ pub fn render_message(
                 Some("icons/pin.svg"),
                 "pin",
                 scale,
+                p,
                 cb,
             ));
         }
         if let Some(cb) = reply_click {
-            chips = chips.child(hover_action(ids.reply(), None, "↩ reply", scale, cb));
+            chips = chips.child(hover_action(ids.reply(), None, "↩ reply", scale, p, cb));
         }
         // The chip pill sits in a full-height right-edge strip that centers it
         // vertically on the row; the strip itself carries no listeners, so it
@@ -2128,13 +2190,13 @@ pub fn render_message(
     let row_accent = if external_highlight {
         None
     } else if is_suspicious {
-        Some(highlight_suspicious())
+        Some(p.highlight_suspicious())
     } else if mentioned {
-        Some(highlight_mention())
+        Some(p.highlight_mention())
     } else if msg.first_message {
-        Some(highlight_first_message())
+        Some(p.highlight_first_message())
     } else if msg.highlighted {
-        Some(highlight_highlighted())
+        Some(p.highlight_highlighted())
     } else {
         None
     };
@@ -2183,7 +2245,7 @@ pub fn render_message(
                 msg.id.hash(&mut h);
                 h.finish()
             };
-            col.child(reply_line(reply, scale, thread_click.clone(), id_seed))
+            col.child(reply_line(reply, scale, p, thread_click.clone(), id_seed))
         })
         .child(body)
         // The inline link-preview card (when enabled + the message has a
@@ -2216,14 +2278,15 @@ pub const INLINE_PREVIEW_H: f32 = 72.;
 /// height ([`INLINE_PREVIEW_H`]) so it reserves its space up front (skeleton
 /// while loading, filled in on load — no layout jump). A plain click opens the
 /// link through the usual confirm dialog.
-pub fn inline_preview_card(
+pub(crate) fn inline_preview_card_with_palette(
     preview: InlinePreview,
     row_id: &str,
     font_size: f32,
+    p: Palette,
 ) -> gpui::AnyElement {
     let scale = Scale::new(font_size);
     let thumb_w = INLINE_PREVIEW_H * 16. / 9.;
-    let border = rgb(panel_border());
+    let border = rgb(p.panel_border());
     let mut card = h_flex()
         // Keyed by the message id, not the URL: the same clip posted several times
         // renders several cards, and a shared id would collide (only the first
@@ -2234,7 +2297,7 @@ pub fn inline_preview_card(
         .my_1()
         .overflow_hidden()
         .items_stretch()
-        .bg(rgb(panel_bg()))
+        .bg(rgb(p.panel_bg))
         .border_1()
         .border_color(border)
         .rounded_md()
@@ -2246,7 +2309,7 @@ pub fn inline_preview_card(
         .flex_none()
         .w(px(thumb_w))
         .h_full()
-        .bg(rgb(panel_bg()));
+        .bg(rgb(p.panel_bg));
     card = card.child(match &preview.thumbnail_url {
         Some(url) => thumb
             .child(
@@ -2260,7 +2323,7 @@ pub fn inline_preview_card(
             .flex()
             .items_center()
             .justify_center()
-            .text_color(rgb(palette().timestamp))
+            .text_color(rgb(p.timestamp))
             .child("🕶")
             .into_any_element(),
         None => thumb.into_any_element(),
@@ -2286,7 +2349,7 @@ pub fn inline_preview_card(
             c.child(
                 div()
                     .text_size(px(scale.small * 0.92))
-                    .text_color(rgb(palette().timestamp))
+                    .text_color(rgb(p.timestamp))
                     .overflow_hidden()
                     .truncate()
                     .child(preview.meta),
@@ -2454,8 +2517,10 @@ fn hover_action(
     icon: Option<&'static str>,
     label: &'static str,
     scale: Scale,
+    p: Palette,
     cb: RowAction,
 ) -> gpui::AnyElement {
+    let hover_bg = p.chrome_hover();
     no_strike(
         div()
             .id(id)
@@ -2467,15 +2532,15 @@ fn hover_action(
             .rounded_sm()
             .cursor_pointer()
             .text_size(px(scale.small))
-            .text_color(rgb(palette().timestamp))
-            .hover(|s| s.bg(chrome_hover()).text_color(rgb(palette().default_name)))
+            .text_color(rgb(p.timestamp))
+            .hover(move |s| s.bg(hover_bg).text_color(rgb(p.default_name)))
             .when_some(icon, |chip, path| {
                 chip.child(
                     gpui::svg()
                         .path(path)
                         .size(px(scale.small))
                         .flex_none()
-                        .text_color(rgb(palette().timestamp)),
+                        .text_color(rgb(p.timestamp)),
                 )
             })
             .child(SharedString::from(label)),
@@ -2518,6 +2583,7 @@ fn strip_reply_prefix(text: &str, author: Option<&str>) -> String {
 fn reply_line(
     reply: &ReplyParent,
     scale: Scale,
+    p: Palette,
     thread_click: Option<ThreadClick>,
     id_seed: u64,
 ) -> impl IntoElement {
@@ -2526,9 +2592,7 @@ fn reply_line(
         preview.push('…');
     }
     let text = SharedString::from(format!("↪ replying to @{}: {preview}", reply.author));
-    let base = div()
-        .text_size(px(scale.small))
-        .text_color(rgb(palette().reply));
+    let base = div().text_size(px(scale.small)).text_color(rgb(p.reply));
     match thread_click {
         Some(cb) => base
             .id(("reply-thread-line", id_seed as usize))
@@ -2607,6 +2671,7 @@ pub fn render_error(
     let ctx = RenderCtx {
         ids: &ids,
         selection,
+        palette: p,
     };
 
     // The error text as selectable per-word tokens. The first token starts a row so
@@ -2708,6 +2773,7 @@ pub fn render_automod(
     let ctx = RenderCtx {
         ids: &ids,
         selection,
+        palette: p,
     };
 
     // Header + held text as selectable per-word tokens (they wrap and copy like
@@ -2892,13 +2958,24 @@ fn event_word_tokens(
     muted: bool,
     row_id: u64,
     mention_click: Option<&MentionClick>,
+    p: Palette,
 ) -> Vec<gpui::AnyElement> {
-    let p = palette();
-    let elements = bks_core::linkify(vec![MessageElement::Text {
-        text: text.to_string(),
-        color: None,
-    }]);
     let mut tokens = Vec::new();
+    let maybe_has_link = text.contains("http://")
+        || text.contains("https://")
+        || text.contains("www.")
+        || text.contains('.');
+    let elements = if maybe_has_link {
+        bks_core::linkify(vec![MessageElement::Text {
+            text: text.to_string(),
+            color: None,
+        }])
+    } else {
+        vec![MessageElement::Text {
+            text: text.to_string(),
+            color: None,
+        }]
+    };
     for element in elements {
         let text = match element {
             MessageElement::Link { url, text } => {
@@ -2907,6 +2984,7 @@ fn event_word_tokens(
                         ("event-link", row_id.wrapping_add(tokens.len() as u64)),
                         &url,
                         &text,
+                        p,
                     )
                     .into_any_element(),
                 );
@@ -2972,7 +3050,7 @@ pub fn render_event(
 ) -> impl IntoElement {
     let scale = Scale::new(font_size);
     let p = palette();
-    let (bg, fg) = highlight_event(kind, accent);
+    let (bg, fg) = p.highlight_event(kind, accent);
 
     // The system text is split into per-word tokens (like a chat body) so a long
     // event string wraps at word boundaries instead of overflowing the (often
@@ -2983,9 +3061,9 @@ pub fn render_event(
     // and any `@mention` in the text are clickable (open the usercard) when a
     // handler is supplied.
     let row_id = stable_id(text);
-    let tokens = event_word_tokens(text, actor, false, row_id, mention_click);
+    let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
 
-    let time = timestamp.map(|ts| ts.with_timezone(&chrono::Local).format("%H:%M").to_string());
+    let time = timestamp.map(format_local_hhmm);
 
     let header = h_flex()
         .w_full()
@@ -3095,11 +3173,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         .unwrap_or_else(|| event_kind_color(ev.kind));
 
     let dot = (scale.font * 0.45).round().max(5.0);
-    let time = ev
-        .timestamp
-        .with_timezone(&chrono::Local)
-        .format("%H:%M")
-        .to_string();
+    let time = format_local_hhmm(ev.timestamp);
 
     // The condensed actor + detail line, or the full text as wrapping word
     // tokens (same tokenization as `render_event` so long lines wrap at word
@@ -3154,6 +3228,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 true,
                 row_id,
                 mention_click,
+                p,
             ))
         }
         _ => content.children(event_word_tokens(
@@ -3162,6 +3237,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
             false,
             row_id,
             mention_click,
+            p,
         )),
     };
     if ev.expandable {
@@ -3229,7 +3305,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                     .flex_none()
                     .text_size(px(scale.small))
                     .text_color(rgb(p.timestamp))
-                    .child(SharedString::from(time)),
+                    .child(time),
             )
         })
         .child(platform_badge(ev.platform, scale).flex_none())
@@ -3255,12 +3331,8 @@ fn event_message_line(
     compact: bool,
 ) -> impl IntoElement {
     let p = palette();
-    let time = msg
-        .timestamp
-        .with_timezone(&chrono::Local)
-        .format("%H:%M")
-        .to_string();
-    let base_color = author_name_color(&msg.author);
+    let time = format_local_hhmm(msg.timestamp);
+    let base_color = author_name_color_on(&msg.author, p.chat_bg);
     let name_color = match msg.author.paint.as_ref().map(|paint| &paint.kind) {
         Some(PaintKind::Solid(c)) => *c,
         Some(PaintKind::Linear { stops, .. }) | Some(PaintKind::Radial { stops }) => {
@@ -3357,14 +3429,19 @@ fn gif_image(id: impl Into<gpui::ElementId>, url: &str) -> impl IntoElement {
         .child(animated_img(id, url.to_string(), px(GIF_HEIGHT)).max_w(px(GIF_MAX_WIDTH)))
 }
 
-fn inline_link(id: impl Into<gpui::ElementId>, url: &str, text: &str) -> gpui::Stateful<gpui::Div> {
+fn inline_link(
+    id: impl Into<gpui::ElementId>,
+    url: &str,
+    text: &str,
+    p: Palette,
+) -> gpui::Stateful<gpui::Div> {
     let url = url.to_string();
     h_flex()
         .id(id)
         .min_w_0()
         .flex_wrap()
         .items_start()
-        .text_color(rgb(palette().link))
+        .text_color(rgb(p.link))
         .cursor_pointer()
         .hover(|s| s.underline())
         // A link inside an expandable gift row must not toggle its recipients.
@@ -3458,6 +3535,7 @@ fn inline_tokens(
                         (seed.0, seed.1.wrapping_add(0x2000_0000 + i as u64)),
                         url,
                         text,
+                        palette(),
                     )
                     .mr_1()
                     .into_any_element(),

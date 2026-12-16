@@ -31,14 +31,20 @@ pub fn decode_message(msg_type: &str, payload: &[u8]) -> Vec<TikTokLiveEvent> {
         "WebcastPollMessage" => vec1(payload, TikTokLiveEvent::Poll, msg_type),
         "WebcastEnvelopeMessage" => vec1(payload, TikTokLiveEvent::Envelope, msg_type),
         "WebcastRoomPinMessage" => vec1(payload, TikTokLiveEvent::RoomPin, msg_type),
-        "WebcastUnauthorizedMemberMessage" => vec1(payload, TikTokLiveEvent::UnauthorizedMember, msg_type),
+        "WebcastUnauthorizedMemberMessage" => {
+            vec1(payload, TikTokLiveEvent::UnauthorizedMember, msg_type)
+        }
         "WebcastLinkMicMethod" => vec1(payload, TikTokLiveEvent::LinkMicMethod, msg_type),
         "WebcastLinkMicBattle" => vec1(payload, TikTokLiveEvent::LinkMicBattle, msg_type),
         "WebcastLinkMicArmies" => vec1(payload, TikTokLiveEvent::LinkMicArmies, msg_type),
         "WebcastLinkMessage" => vec1(payload, TikTokLiveEvent::LinkMessage, msg_type),
         "WebcastLinkLayerMessage" => vec1(payload, TikTokLiveEvent::LinkLayer, msg_type),
-        "WebcastLinkMicLayoutStateMessage" => vec1(payload, TikTokLiveEvent::LinkMicLayoutState, msg_type),
-        "WebcastGiftPanelUpdateMessage" => vec1(payload, TikTokLiveEvent::GiftPanelUpdate, msg_type),
+        "WebcastLinkMicLayoutStateMessage" => {
+            vec1(payload, TikTokLiveEvent::LinkMicLayoutState, msg_type)
+        }
+        "WebcastGiftPanelUpdateMessage" => {
+            vec1(payload, TikTokLiveEvent::GiftPanelUpdate, msg_type)
+        }
         "WebcastInRoomBannerMessage" => vec1(payload, TikTokLiveEvent::InRoomBanner, msg_type),
         "WebcastGuideMessage" => vec1(payload, TikTokLiveEvent::Guide, msg_type),
 
@@ -49,39 +55,67 @@ pub fn decode_message(msg_type: &str, payload: &[u8]) -> Vec<TikTokLiveEvent> {
         "WebcastBarrageMessage" => vec1(payload, TikTokLiveEvent::Barrage, msg_type),
         "WebcastHourlyRankMessage" => vec1(payload, TikTokLiveEvent::HourlyRank, msg_type),
         "WebcastMsgDetectMessage" => vec1(payload, TikTokLiveEvent::MsgDetect, msg_type),
-        "WebcastLinkMicFanTicketMethod" => vec1(payload, TikTokLiveEvent::LinkMicFanTicket, msg_type),
-        "WebcastRoomVerifyMessage" | "RoomVerifyMessage" => vec1(payload, TikTokLiveEvent::RoomVerify, msg_type),
-        "WebcastOecLiveShoppingMessage" => vec1(payload, TikTokLiveEvent::OecLiveShopping, msg_type),
+        "WebcastLinkMicFanTicketMethod" => {
+            vec1(payload, TikTokLiveEvent::LinkMicFanTicket, msg_type)
+        }
+        "WebcastRoomVerifyMessage" | "RoomVerifyMessage" => {
+            vec1(payload, TikTokLiveEvent::RoomVerify, msg_type)
+        }
+        "WebcastOecLiveShoppingMessage" => {
+            vec1(payload, TikTokLiveEvent::OecLiveShopping, msg_type)
+        }
         "WebcastGiftBroadcastMessage" => vec1(payload, TikTokLiveEvent::GiftBroadcast, msg_type),
         "WebcastRankTextMessage" => vec1(payload, TikTokLiveEvent::RankText, msg_type),
-        "WebcastGiftDynamicRestrictionMessage" => vec1(payload, TikTokLiveEvent::GiftDynamicRestriction, msg_type),
-        "WebcastViewerPicksUpdateMessage" => vec1(payload, TikTokLiveEvent::ViewerPicksUpdate, msg_type),
+        "WebcastGiftDynamicRestrictionMessage" => {
+            vec1(payload, TikTokLiveEvent::GiftDynamicRestriction, msg_type)
+        }
+        "WebcastViewerPicksUpdateMessage" => {
+            vec1(payload, TikTokLiveEvent::ViewerPicksUpdate, msg_type)
+        }
 
         // secondary events
         "WebcastSystemMessage" => vec1(payload, TikTokLiveEvent::SystemMessage, msg_type),
         "WebcastLiveGameIntroMessage" => vec1(payload, TikTokLiveEvent::LiveGameIntro, msg_type),
         "WebcastAccessControlMessage" => vec1(payload, TikTokLiveEvent::AccessControl, msg_type),
         "WebcastAccessRecallMessage" => vec1(payload, TikTokLiveEvent::AccessRecall, msg_type),
-        "WebcastAlertBoxAuditResultMessage" => vec1(payload, TikTokLiveEvent::AlertBoxAuditResult, msg_type),
+        "WebcastAlertBoxAuditResultMessage" => {
+            vec1(payload, TikTokLiveEvent::AlertBoxAuditResult, msg_type)
+        }
         "WebcastBindingGiftMessage" => vec1(payload, TikTokLiveEvent::BindingGift, msg_type),
         "WebcastBoostCardMessage" => vec1(payload, TikTokLiveEvent::BoostCard, msg_type),
         "WebcastBottomMessage" => vec1(payload, TikTokLiveEvent::BottomMessage, msg_type),
         "WebcastGameRankNotifyMessage" => vec1(payload, TikTokLiveEvent::GameRankNotify, msg_type),
         "WebcastGiftPromptMessage" => vec1(payload, TikTokLiveEvent::GiftPrompt, msg_type),
         "WebcastLinkStateMessage" => vec1(payload, TikTokLiveEvent::LinkState, msg_type),
-        "WebcastLinkMicBattlePunishFinish" => vec1(payload, TikTokLiveEvent::LinkMicBattlePunishFinish, msg_type),
-        "WebcastLinkmicBattleTaskMessage" => vec1(payload, TikTokLiveEvent::LinkmicBattleTask, msg_type),
-        "WebcastMarqueeAnnouncementMessage" => vec1(payload, TikTokLiveEvent::MarqueeAnnouncement, msg_type),
+        "WebcastLinkMicBattlePunishFinish" => vec1(
+            payload,
+            TikTokLiveEvent::LinkMicBattlePunishFinish,
+            msg_type,
+        ),
+        "WebcastLinkmicBattleTaskMessage" => {
+            vec1(payload, TikTokLiveEvent::LinkmicBattleTask, msg_type)
+        }
+        "WebcastMarqueeAnnouncementMessage" => {
+            vec1(payload, TikTokLiveEvent::MarqueeAnnouncement, msg_type)
+        }
         "WebcastNoticeMessage" => vec1(payload, TikTokLiveEvent::Notice, msg_type),
         "WebcastNotifyMessage" => vec1(payload, TikTokLiveEvent::Notify, msg_type),
-        "WebcastPartnershipDropsUpdateMessage" => vec1(payload, TikTokLiveEvent::PartnershipDropsUpdate, msg_type),
-        "WebcastPartnershipGameOfflineMessage" => vec1(payload, TikTokLiveEvent::PartnershipGameOffline, msg_type),
-        "WebcastPartnershipPunishMessage" => vec1(payload, TikTokLiveEvent::PartnershipPunish, msg_type),
+        "WebcastPartnershipDropsUpdateMessage" => {
+            vec1(payload, TikTokLiveEvent::PartnershipDropsUpdate, msg_type)
+        }
+        "WebcastPartnershipGameOfflineMessage" => {
+            vec1(payload, TikTokLiveEvent::PartnershipGameOffline, msg_type)
+        }
+        "WebcastPartnershipPunishMessage" => {
+            vec1(payload, TikTokLiveEvent::PartnershipPunish, msg_type)
+        }
         "WebcastPerceptionMessage" => vec1(payload, TikTokLiveEvent::Perception, msg_type),
         "WebcastSpeakerMessage" => vec1(payload, TikTokLiveEvent::Speaker, msg_type),
         "WebcastSubCapsuleMessage" => vec1(payload, TikTokLiveEvent::SubCapsule, msg_type),
         "WebcastSubPinEventMessage" => vec1(payload, TikTokLiveEvent::SubPinEvent, msg_type),
-        "WebcastSubscriptionNotifyMessage" => vec1(payload, TikTokLiveEvent::SubscriptionNotify, msg_type),
+        "WebcastSubscriptionNotifyMessage" => {
+            vec1(payload, TikTokLiveEvent::SubscriptionNotify, msg_type)
+        }
         "WebcastToastMessage" => vec1(payload, TikTokLiveEvent::Toast, msg_type),
 
         // unknown passthrough
@@ -110,7 +144,10 @@ fn decode_social(payload: &[u8], msg_type: &str) -> Vec<TikTokLiveEvent> {
         }
         Err(e) => {
             tracing::warn!("failed to decode {msg_type}: {e}");
-            vec![TikTokLiveEvent::Unknown { method: msg_type.to_string(), payload: payload.to_vec() }]
+            vec![TikTokLiveEvent::Unknown {
+                method: msg_type.to_string(),
+                payload: payload.to_vec(),
+            }]
         }
     }
 }
@@ -128,7 +165,10 @@ fn decode_member(payload: &[u8], msg_type: &str) -> Vec<TikTokLiveEvent> {
         }
         Err(e) => {
             tracing::warn!("failed to decode {msg_type}: {e}");
-            vec![TikTokLiveEvent::Unknown { method: msg_type.to_string(), payload: payload.to_vec() }]
+            vec![TikTokLiveEvent::Unknown {
+                method: msg_type.to_string(),
+                payload: payload.to_vec(),
+            }]
         }
     }
 }
@@ -146,12 +186,19 @@ fn decode_control(payload: &[u8], msg_type: &str) -> Vec<TikTokLiveEvent> {
         }
         Err(e) => {
             tracing::warn!("failed to decode {msg_type}: {e}");
-            vec![TikTokLiveEvent::Unknown { method: msg_type.to_string(), payload: payload.to_vec() }]
+            vec![TikTokLiveEvent::Unknown {
+                method: msg_type.to_string(),
+                payload: payload.to_vec(),
+            }]
         }
     }
 }
 
-fn vec1<T: Message + Default>(payload: &[u8], wrap: fn(T) -> TikTokLiveEvent, msg_type: &str) -> Vec<TikTokLiveEvent> {
+fn vec1<T: Message + Default>(
+    payload: &[u8],
+    wrap: fn(T) -> TikTokLiveEvent,
+    msg_type: &str,
+) -> Vec<TikTokLiveEvent> {
     match T::decode(payload) {
         Ok(msg) => vec![wrap(msg)],
         Err(e) => {

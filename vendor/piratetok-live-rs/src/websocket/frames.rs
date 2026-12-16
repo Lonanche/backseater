@@ -5,10 +5,14 @@ use flate2::read::GzDecoder;
 use prost::Message;
 
 use crate::errors::TikTokLiveError;
-use crate::structs::proto::frames::{HeartbeatMessage, WebcastImEnterRoomMessage, WebcastPushFrame};
+use crate::structs::proto::frames::{
+    HeartbeatMessage, WebcastImEnterRoomMessage, WebcastPushFrame,
+};
 
 pub fn build_heartbeat(room_id: &str) -> Result<Vec<u8>, TikTokLiveError> {
-    let parsed: u64 = room_id.parse().map_err(|e| TikTokLiveError::invalid(format!("room_id parse u64: {e}")))?;
+    let parsed: u64 = room_id
+        .parse()
+        .map_err(|e| TikTokLiveError::invalid(format!("room_id parse u64: {e}")))?;
 
     let hb = HeartbeatMessage { room_id: parsed };
     let frame = WebcastPushFrame {
@@ -25,7 +29,9 @@ pub fn build_heartbeat(room_id: &str) -> Result<Vec<u8>, TikTokLiveError> {
 }
 
 pub fn build_enter_room(room_id: &str) -> Result<Vec<u8>, TikTokLiveError> {
-    let parsed: u64 = room_id.parse().map_err(|e| TikTokLiveError::invalid(format!("room_id parse u64: {e}")))?;
+    let parsed: u64 = room_id
+        .parse()
+        .map_err(|e| TikTokLiveError::invalid(format!("room_id parse u64: {e}")))?;
 
     let msg = WebcastImEnterRoomMessage {
         room_id: parsed as i64,
@@ -72,7 +78,9 @@ pub fn decompress_if_gzipped(data: &[u8]) -> Result<Vec<u8>, TikTokLiveError> {
     if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
         let mut decoder = GzDecoder::new(data).take(MAX_DECOMPRESSED_BYTES as u64 + 1);
         let mut decompressed = Vec::new();
-        decoder.read_to_end(&mut decompressed).map_err(|e| TikTokLiveError::decode(format!("gzip: {e}")))?;
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| TikTokLiveError::decode(format!("gzip: {e}")))?;
         if decompressed.len() > MAX_DECOMPRESSED_BYTES {
             return Err(TikTokLiveError::decode(format!(
                 "gzip payload exceeds {MAX_DECOMPRESSED_BYTES} bytes"

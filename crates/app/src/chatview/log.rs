@@ -44,7 +44,7 @@ pub(super) fn row_date(row: &Row) -> Option<chrono::NaiveDate> {
         Row::Event { timestamp, .. } => *timestamp,
         _ => return None,
     };
-    Some(ts.with_timezone(&chrono::Local).date_naive())
+    Some(render::local_date_and_hhmm(ts).0)
 }
 
 /// The divider band's label ("Wednesday, July 16, 2026") — one formatter so the
@@ -121,7 +121,11 @@ pub(super) fn trailing_day_label(
 /// A still-loading preview renders a fixed-height skeleton (space reserved up
 /// front so the row doesn't jump when the fetch lands — see
 /// [`ChatView::arm_inline_preview`]).
-fn build_inline_preview(msg: &Message, font_size: f32) -> Option<gpui::AnyElement> {
+fn build_inline_preview(
+    msg: &Message,
+    font_size: f32,
+    pal: render::Palette,
+) -> Option<gpui::AnyElement> {
     if crate::settings::link_preview_mode() != crate::settings::LinkPreviewMode::Inline {
         return None;
     }
@@ -164,7 +168,56 @@ fn build_inline_preview(msg: &Message, font_size: f32) -> Option<gpui::AnyElemen
         // Failed / unsupported → no card (the reserved space collapses).
         crate::preview::PreviewState::None => return None,
     };
-    Some(render::inline_preview_card(preview, &msg.id, font_size))
+    Some(render::inline_preview_card_with_palette(
+        preview, &msg.id, font_size, pal,
+    ))
+}
+
+#[derive(Clone, Copy)]
+struct CachedFilterFlags {
+    ignored: bool,
+    mentioned: bool,
+    suppressed: bool,
+}
+
+#[derive(Default)]
+struct RowFilterCache {
+    generation: u64,
+    entries: std::collections::HashMap<(usize, i64), CachedFilterFlags>,
+}
+
+impl RowFilterCache {
+    fn get_or_eval(&mut self, this: &ChatView, msg: &std::sync::Arc<Message>) -> CachedFilterFlags {
+        if self.generation != this.filter_generation {
+            self.entries.clear();
+            self.generation = this.filter_generation;
+        } else if self.entries.len() >= 2048 {
+            self.entries.clear();
+        }
+        let key = (
+            std::sync::Arc::as_ptr(msg) as usize,
+            msg.timestamp.timestamp_nanos_opt().unwrap_or(0),
+        );
+        if let Some(&flags) = self.entries.get(&key) {
+            return flags;
+        }
+        let ignored = this.ignore.matches_message(msg);
+        let flags = if ignored {
+            CachedFilterFlags {
+                ignored: true,
+                mentioned: false,
+                suppressed: false,
+            }
+        } else {
+            CachedFilterFlags {
+                ignored: false,
+                mentioned: this.mentions.matches(&msg.raw_text),
+                suppressed: this.suppress.matches_message(msg),
+            }
+        };
+        self.entries.insert(key, flags);
+        flags
+    }
 }
 
 pub(super) struct LogView {
@@ -172,6 +225,9 @@ pub(super) struct LogView {
     /// The local date this view was created — the reference "today" for the
     /// trailing new-day band (see [`trailing_day_label`]).
     today: chrono::NaiveDate,
+    /// Per-row filter evaluation cache, keyed by message pointer + timestamp and
+    /// invalidated whenever `ChatView::filter_generation` changes.
+    filter_cache: std::rc::Rc<std::cell::RefCell<RowFilterCache>>,
 }
 
 impl LogView {
@@ -179,6 +235,7 @@ impl LogView {
         Self {
             host,
             today: chrono::Local::now().date_naive(),
+            filter_cache: std::rc::Rc::new(std::cell::RefCell::new(RowFilterCache::default())),
         }
     }
 }
@@ -310,6 +367,8 @@ impl Render for LogView {
         // `refresh_log`, re-rendering this view before the next layout.
         let item_count = list_state.item_count();
         let session_today = self.today;
+        let pal = render::palette();
+        let filter_cache = self.filter_cache.clone();
         let chat_list = list(list_state.clone(), move |ix, _window, cx: &mut App| {
             let this = render_entity.read(cx);
             let model = render_model.read(cx);
@@ -367,10 +426,11 @@ impl Render for LogView {
                     // an ignored message renders as an empty (height-0) row so the
                     // list stays index-aligned with the shared model; mention tint
                     // is this view's terms.
-                    if this.ignore.matches_message(msg) {
+                    let cached_filters = filter_cache.borrow_mut().get_or_eval(this, msg);
+                    if cached_filters.ignored {
                         return divider_only(&divider, &trailing);
                     }
-                    let mentioned = this.mentions.matches(&msg.raw_text);
+                    let mentioned = cached_filters.mentioned;
                     flash = this.flash_strength_for(msg.platform, &msg.id);
                     // A suspicious-user (monitored/restricted) mark outranks the
                     // other tints — it's mod-safety information.
@@ -379,13 +439,13 @@ impl Render for LogView {
                         detail: m.detail.clone(),
                     });
                     highlight = if suspicious.is_some() {
-                        Some(render::highlight_suspicious())
+                        Some(pal.highlight_suspicious())
                     } else if mentioned {
-                        Some(render::highlight_mention())
+                        Some(pal.highlight_mention())
                     } else if msg.first_message {
-                        Some(render::highlight_first_message())
+                        Some(pal.highlight_first_message())
                     } else if msg.highlighted {
-                        Some(render::highlight_highlighted())
+                        Some(pal.highlight_highlighted())
                     } else {
                         None
                     };
@@ -441,7 +501,7 @@ impl Render for LogView {
                     // The inline link-preview card (Inline mode + a previewable
                     // link): a fixed-height skeleton reserves its space up front,
                     // filled in when the fetch (armed on append) lands.
-                    let inline_preview = build_inline_preview(msg, font_size);
+                    let inline_preview = build_inline_preview(msg, font_size, pal);
                     // Struck (ban/delete) + cosmetics come from the shared model's
                     // side-tables, not baked onto the immutable message.
                     let struck = model.is_struck(msg);
@@ -453,8 +513,9 @@ impl Render for LogView {
                             mentioned,
                             external_highlight: true,
                             hide_timestamp: !crate::settings::show_timestamps_chat(),
-                            suppressed: this.suppress.matches_message(msg),
+                            suppressed: cached_filters.suppressed,
                             suspicious,
+                            palette: Some(pal),
                         },
                         font_size,
                         &this.selection,
@@ -478,7 +539,7 @@ impl Render for LogView {
                 }
                 Row::System(text) => render::render_system(text, font_size).into_any_element(),
                 Row::Error(text) => {
-                    highlight = Some(render::highlight_error());
+                    highlight = Some(pal.highlight_error());
                     render::render_error(text, font_size, &this.selection, &mut ordinal)
                         .into_any_element()
                 }
@@ -495,7 +556,7 @@ impl Render for LogView {
                     actor,
                     ..
                 } => {
-                    highlight = Some(render::highlight_event(*kind, *accent));
+                    highlight = Some(pal.highlight_event(*kind, *accent));
                     let mention_click = mention_click_for_platform(&render_entity, *platform);
                     render::render_event(
                         *platform,
@@ -517,7 +578,7 @@ impl Render for LogView {
                     live,
                     title,
                 } => {
-                    highlight = Some(render::highlight_live(*live));
+                    highlight = Some(pal.highlight_live(*live));
                     render::render_live(*platform, *live, title, font_size).into_any_element()
                 }
                 Row::AutoMod {
@@ -528,7 +589,7 @@ impl Render for LogView {
                     resolved,
                     ..
                 } => {
-                    highlight = Some(render::highlight_automod());
+                    highlight = Some(pal.highlight_automod());
                     // AutoMod rows are Twitch-only (the EventSub feed they arrive
                     // on is Twitch's), so the chatter name opens a Twitch usercard.
                     let name_click =
@@ -590,12 +651,12 @@ impl Render for LogView {
                             // borrows the mention accent bar so it reads as
                             // "here" while lit.
                             (base, Some(strength)) => {
-                                let base_bg = base.map_or_else(render::chat_bg, |(bg, _)| bg);
+                                let base_bg = base.map_or(pal.chat_bg, |(bg, _)| bg);
                                 let accent = base
                                     .map(|(_, a)| a)
-                                    .unwrap_or_else(|| render::highlight_mention().1);
+                                    .unwrap_or_else(|| pal.highlight_mention().1);
                                 row.py_0p5()
-                                    .bg(gpui::rgb(render::flash_over(base_bg, strength)))
+                                    .bg(gpui::rgb(pal.flash_over(base_bg, strength)))
                                     .border_color(gpui::rgb(accent))
                             }
                             (Some((bg, accent)), None) => row
@@ -605,7 +666,10 @@ impl Render for LogView {
                             // A whisper of tint while the pointer is over the
                             // row, so the row under the cursor (and its hover
                             // actions) reads at a glance.
-                            (None, None) => row.hover(|s| s.bg(render::row_hover())),
+                            (None, None) => {
+                                let hover_tint = pal.row_hover();
+                                row.hover(move |s| s.bg(hover_tint))
+                            }
                         })
                         .child(inner),
                 )

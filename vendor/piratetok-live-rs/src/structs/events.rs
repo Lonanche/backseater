@@ -5,8 +5,8 @@ use crate::structs::proto::messages::{
     WebcastInRoomBannerMessage, WebcastLikeMessage, WebcastLinkLayerMessage, WebcastLinkMessage,
     WebcastLinkMicArmies, WebcastLinkMicBattle, WebcastLinkMicLayoutStateMessage,
     WebcastLinkMicMethod, WebcastLiveIntroMessage, WebcastMemberMessage, WebcastPollMessage,
-    WebcastRankUpdateMessage, WebcastRoomMessage, WebcastRoomPinMessage,
-    WebcastRoomUserSeqMessage, WebcastSocialMessage, WebcastUnauthorizedMemberMessage,
+    WebcastRankUpdateMessage, WebcastRoomMessage, WebcastRoomPinMessage, WebcastRoomUserSeqMessage,
+    WebcastSocialMessage, WebcastUnauthorizedMemberMessage,
 };
 use crate::structs::proto::messages_ext::{
     WebcastAccessControlMessage, WebcastAccessRecallMessage, WebcastAlertBoxAuditResultMessage,
@@ -39,9 +39,17 @@ use crate::structs::proto::messages_ext::{
 #[derive(Clone, Debug)]
 pub enum TikTokLiveEvent {
     // lifecycle
-    Connected { room_id: String },
-    ConnectionError { message: String },
-    Reconnecting { attempt: u32, max_retries: u32, delay_secs: u64 },
+    Connected {
+        room_id: String,
+    },
+    ConnectionError {
+        message: String,
+    },
+    Reconnecting {
+        attempt: u32,
+        max_retries: u32,
+        delay_secs: u64,
+    },
     Disconnected,
 
     // core events
@@ -127,7 +135,10 @@ pub enum TikTokLiveEvent {
     Toast(WebcastToastMessage),
 
     // unknown passthrough
-    Unknown { method: String, payload: Vec<u8> },
+    Unknown {
+        method: String,
+        payload: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -188,8 +199,11 @@ impl WebcastRoomUserSeqMessage {
     /// ranked by contribution score). Entries without a decoded user are
     /// skipped; the rest come back sorted by rank.
     pub fn top_viewers(&self) -> Vec<&Contributor> {
-        let mut top: Vec<&Contributor> =
-            self.ranks_list.iter().filter(|c| c.user.is_some()).collect();
+        let mut top: Vec<&Contributor> = self
+            .ranks_list
+            .iter()
+            .filter(|c| c.user.is_some())
+            .collect();
         top.sort_by_key(|c| c.rank);
         top
     }

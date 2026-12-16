@@ -117,7 +117,11 @@ impl ProfileCache {
         // Read config, drop lock before await
         let (proxy, user_agent, cookies) = {
             let inner = self.lock();
-            (inner.proxy.clone(), inner.user_agent.clone(), inner.cookies.clone())
+            (
+                inner.proxy.clone(),
+                inner.user_agent.clone(),
+                inner.cookies.clone(),
+            )
         };
 
         let result = scrape_profile(
@@ -136,10 +140,14 @@ impl ProfileCache {
             let now = Instant::now();
             match &result {
                 Ok(profile) => {
-                    inner.entries.insert(key, CacheEntry::Profile(profile.clone(), now));
+                    inner
+                        .entries
+                        .insert(key, CacheEntry::Profile(profile.clone(), now));
                 }
                 Err(err) if is_negative_cacheable(err) => {
-                    inner.entries.insert(key, CacheEntry::Error(clone_profile_error(err), now));
+                    inner
+                        .entries
+                        .insert(key, CacheEntry::Error(clone_profile_error(err), now));
                 }
                 Err(_) => {} // transient errors not cached
             }

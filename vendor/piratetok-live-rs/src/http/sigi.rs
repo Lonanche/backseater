@@ -52,9 +52,7 @@ pub async fn scrape_profile(
     let clean = username.trim().trim_start_matches('@').to_lowercase();
     let ua = user_agent.unwrap_or_else(|| random_ua());
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(timeout)
-        .user_agent(ua);
+    let mut builder = reqwest::Client::builder().timeout(timeout).user_agent(ua);
 
     if let Some(proxy_url) = proxy {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(TikTokLiveError::Http)?);
@@ -95,7 +93,9 @@ pub async fn scrape_profile(
 
     let user_detail = blob
         .pointer("/__DEFAULT_SCOPE__/webapp.user-detail")
-        .ok_or_else(|| TikTokLiveError::ProfileScrape("missing __DEFAULT_SCOPE__/webapp.user-detail".into()))?;
+        .ok_or_else(|| {
+            TikTokLiveError::ProfileScrape("missing __DEFAULT_SCOPE__/webapp.user-detail".into())
+        })?;
 
     let status_code = user_detail
         .get("statusCode")
@@ -147,9 +147,9 @@ pub async fn scrape_profile(
 /// Extract the JSON string from the SIGI `<script>` tag via string searching.
 /// No regex, no HTML parser.
 fn extract_sigi_json(html: &str) -> Result<&str, TikTokLiveError> {
-    let marker_pos = html
-        .find(SIGI_MARKER)
-        .ok_or_else(|| TikTokLiveError::ProfileScrape("SIGI script tag not found in HTML".into()))?;
+    let marker_pos = html.find(SIGI_MARKER).ok_or_else(|| {
+        TikTokLiveError::ProfileScrape("SIGI script tag not found in HTML".into())
+    })?;
 
     let after_marker = &html[marker_pos..];
     let gt_offset = after_marker
@@ -164,7 +164,9 @@ fn extract_sigi_json(html: &str) -> Result<&str, TikTokLiveError> {
 
     let json_str = &html[json_start..json_start + script_end];
     if json_str.is_empty() {
-        return Err(TikTokLiveError::ProfileScrape("empty SIGI JSON blob".into()));
+        return Err(TikTokLiveError::ProfileScrape(
+            "empty SIGI JSON blob".into(),
+        ));
     }
 
     Ok(json_str)

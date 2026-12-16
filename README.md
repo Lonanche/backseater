@@ -86,7 +86,7 @@ updates while keeping its own send target. Settings, usercards, viewer lists, an
 search windows own their inputs and editing state. Viewer lists are virtualized;
 mentions and search results update incrementally as chat arrives or expires.
 
-The shared image cache grows on demand with a 1 GiB decoded-memory budget,
+The shared image cache grows on demand with a 256 MiB decoded-memory budget,
 evicting the least recently used off-screen images first. Images still displayed
 in any window stay pinned, so visible images can temporarily exceed that budget.
 Compressed bytes remain disk-cached for reloads.

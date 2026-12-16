@@ -63,14 +63,25 @@ impl<'a> FetchParams<'a> {
 fn build_client(params: &FetchParams<'_>) -> Result<reqwest::Client, TikTokLiveError> {
     let ua = params.user_agent.unwrap_or_else(|| random_ua());
     let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert("Referer", "https://www.tiktok.com/".parse().map_err(|e| TikTokLiveError::invalid(e))?);
+    headers.insert(
+        "Referer",
+        "https://www.tiktok.com/"
+            .parse()
+            .map_err(|e| TikTokLiveError::invalid(e))?,
+    );
     if let Some(c) = params.cookies {
         if !c.is_empty() {
-            headers.insert("Cookie", c.parse().map_err(|e| TikTokLiveError::invalid(e))?);
+            headers.insert(
+                "Cookie",
+                c.parse().map_err(|e| TikTokLiveError::invalid(e))?,
+            );
         }
     }
 
-    let mut builder = reqwest::Client::builder().timeout(params.timeout).user_agent(ua).default_headers(headers);
+    let mut builder = reqwest::Client::builder()
+        .timeout(params.timeout)
+        .user_agent(ua)
+        .default_headers(headers);
 
     if let Some(proxy_url) = params.proxy {
         builder = builder.proxy(reqwest::Proxy::all(proxy_url).map_err(TikTokLiveError::Http)?);
@@ -83,7 +94,10 @@ fn build_client(params: &FetchParams<'_>) -> Result<reqwest::Client, TikTokLiveE
 ///
 /// Returns an error if the user doesn't exist or isn't currently live.
 /// Language/region auto-detected from system locale when not set in params.
-pub async fn fetch_room_id(username: &str, params: FetchParams<'_>) -> Result<RoomIdResponse, TikTokLiveError> {
+pub async fn fetch_room_id(
+    username: &str,
+    params: FetchParams<'_>,
+) -> Result<RoomIdResponse, TikTokLiveError> {
     let client = build_client(&params)?;
     let clean = username.trim().trim_start_matches('@');
     let (lang, reg, browser_lang) = params.resolve_locale();
@@ -92,27 +106,44 @@ pub async fn fetch_room_id(username: &str, params: FetchParams<'_>) -> Result<Ro
         "{}api-live/user/room?aid=1988&app_name=tiktok_web&device_platform=web_pc\
         &app_language={lang}&browser_language={browser_lang}&region={reg}&user_is_login=false\
         &uniqueId={}&sourceType=54&staleTime=600000",
-        TIKTOK_URL_WEB, urlencoding::encode(clean)
+        TIKTOK_URL_WEB,
+        urlencoding::encode(clean)
     );
 
-    let resp = client.get(&url).send().await?.error_for_status()?.text().await?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
     let json: Value = serde_json::from_str(&resp)?;
 
     let status_code = json.get("statusCode").and_then(|v| v.as_i64());
     match status_code {
         Some(0) => {}
         Some(19881007) => return Err(TikTokLiveError::UserNotFound(clean.to_string())),
-        Some(code) => return Err(TikTokLiveError::invalid(format!("tiktok api statusCode={code}"))),
+        Some(code) => {
+            return Err(TikTokLiveError::invalid(format!(
+                "tiktok api statusCode={code}"
+            )))
+        }
         None => return Err(TikTokLiveError::invalid("no statusCode in response")),
     }
 
-    let room_id = json.pointer("/data/user/roomId").and_then(|r| r.as_str()).ok_or(TikTokLiveError::RoomIdMissing)?;
+    let room_id = json
+        .pointer("/data/user/roomId")
+        .and_then(|r| r.as_str())
+        .ok_or(TikTokLiveError::RoomIdMissing)?;
 
     if room_id.is_empty() || room_id == "0" {
         return Err(TikTokLiveError::HostNotOnline("no active room".into()));
     }
 
-    let live_status = match json.pointer("/data/liveRoom/status").and_then(|v| v.as_i64()) {
+    let live_status = match json
+        .pointer("/data/liveRoom/status")
+        .and_then(|v| v.as_i64())
+    {
         Some(s) => s,
         None => match json.pointer("/data/user/status").and_then(|v| v.as_i64()) {
             Some(s) => s,
@@ -121,12 +152,20 @@ pub async fn fetch_room_id(username: &str, params: FetchParams<'_>) -> Result<Ro
     };
 
     if live_status != 2 {
-        return Err(TikTokLiveError::HostNotOnline(format!("status={live_status}")));
+        return Err(TikTokLiveError::HostNotOnline(format!(
+            "status={live_status}"
+        )));
     }
 
-    let anchor_id = json.pointer("/data/user/id").and_then(|v| v.as_str()).unwrap_or_default();
+    let anchor_id = json
+        .pointer("/data/user/id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
 
-    Ok(RoomIdResponse { room_id: room_id.to_string(), anchor_id: anchor_id.to_string() })
+    Ok(RoomIdResponse {
+        room_id: room_id.to_string(),
+        anchor_id: anchor_id.to_string(),
+    })
 }
 
 /// Fetch detailed room info: title, viewer counts, stream URLs.
@@ -136,7 +175,10 @@ pub async fn fetch_room_id(username: &str, params: FetchParams<'_>) -> Result<Ro
 /// For 18+ rooms, pass session cookies (`"sessionid=xxx; sid_tt=xxx"`) via
 /// `FetchParams { cookies: Some("..."), ..Default::default() }`.
 /// Without cookies, 18+ rooms return [`TikTokLiveError::AgeRestricted`].
-pub async fn fetch_room_info(room_id: &str, params: FetchParams<'_>) -> Result<RoomInfo, TikTokLiveError> {
+pub async fn fetch_room_info(
+    room_id: &str,
+    params: FetchParams<'_>,
+) -> Result<RoomInfo, TikTokLiveError> {
     let client = build_client(&params)?;
     let tz_raw = system_timezone();
     let tz = urlencoding::encode(&tz_raw);
@@ -158,7 +200,10 @@ pub async fn fetch_room_info(room_id: &str, params: FetchParams<'_>) -> Result<R
     let body = resp.text().await?;
 
     if body.is_empty() {
-        return Err(TikTokLiveError::invalid(format!("empty response from room/info (http {})", status)));
+        return Err(TikTokLiveError::invalid(format!(
+            "empty response from room/info (http {})",
+            status
+        )));
     }
 
     let json: Value = serde_json::from_str(&body)?;
@@ -171,18 +216,34 @@ pub async fn fetch_room_info(room_id: &str, params: FetchParams<'_>) -> Result<R
             ));
         }
         Some(code) => {
-            return Err(TikTokLiveError::invalid(format!("room/info status_code={code}")));
+            return Err(TikTokLiveError::invalid(format!(
+                "room/info status_code={code}"
+            )));
         }
         None => {}
     }
 
-    let data = json["data"].as_object().ok_or_else(|| TikTokLiveError::invalid("missing 'data' in room info"))?;
+    let data = json["data"]
+        .as_object()
+        .ok_or_else(|| TikTokLiveError::invalid("missing 'data' in room info"))?;
 
-    let title = data.get("title").and_then(|v| v.as_str()).unwrap_or_default();
-    let viewers = data.get("user_count").and_then(|v| v.as_i64()).unwrap_or_default();
+    let title = data
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let viewers = data
+        .get("user_count")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
     let stats = data.get("stats").and_then(|v| v.as_object());
-    let likes = stats.and_then(|s| s.get("like_count")).and_then(|v| v.as_i64()).unwrap_or_default();
-    let total_viewers = stats.and_then(|s| s.get("total_user")).and_then(|v| v.as_i64()).unwrap_or_default();
+    let likes = stats
+        .and_then(|s| s.get("like_count"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
+    let total_viewers = stats
+        .and_then(|s| s.get("total_user"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
 
     let stream_url = parse_stream_urls(&json);
 
@@ -240,7 +301,9 @@ pub async fn fetch_room_audience(
     let body = resp.text().await?;
 
     if body.is_empty() {
-        return Err(TikTokLiveError::invalid(format!("empty response from online_audience (http {status})")));
+        return Err(TikTokLiveError::invalid(format!(
+            "empty response from online_audience (http {status})"
+        )));
     }
 
     let json: Value = serde_json::from_str(&body)?;
@@ -249,42 +312,78 @@ pub async fn fetch_room_audience(
         Some(0) => {}
         Some(20003) => {
             return Err(TikTokLiveError::SessionRequired(
-                "audience roster needs login — pass session cookies to fetch_room_audience()".into(),
+                "audience roster needs login — pass session cookies to fetch_room_audience()"
+                    .into(),
             ));
         }
         Some(code) => {
-            let msg = json.pointer("/data/message").and_then(|v| v.as_str()).unwrap_or_default();
-            return Err(TikTokLiveError::invalid(format!("online_audience status_code={code} {msg}")));
+            let msg = json
+                .pointer("/data/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            return Err(TikTokLiveError::invalid(format!(
+                "online_audience status_code={code} {msg}"
+            )));
         }
-        None => return Err(TikTokLiveError::invalid("no status_code in online_audience response")),
+        None => {
+            return Err(TikTokLiveError::invalid(
+                "no status_code in online_audience response",
+            ))
+        }
     }
 
-    let data = json["data"].as_object().ok_or_else(|| TikTokLiveError::invalid("missing 'data' in online_audience"))?;
-    let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or_default();
-    let anonymous = data.get("anonymous").and_then(|v| v.as_i64()).unwrap_or_default();
+    let data = json["data"]
+        .as_object()
+        .ok_or_else(|| TikTokLiveError::invalid("missing 'data' in online_audience"))?;
+    let total = data
+        .get("total")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
+    let anonymous = data
+        .get("anonymous")
+        .and_then(|v| v.as_i64())
+        .unwrap_or_default();
 
     let viewers = match data.get("ranks").and_then(|v| v.as_array()) {
         Some(ranks) => ranks.iter().filter_map(parse_audience_viewer).collect(),
         None => Vec::new(),
     };
 
-    Ok(RoomAudience { total, anonymous, viewers, raw_json: body })
+    Ok(RoomAudience {
+        total,
+        anonymous,
+        viewers,
+        raw_json: body,
+    })
 }
 
 fn parse_audience_viewer(rank: &Value) -> Option<AudienceViewer> {
     let user = rank.get("user")?;
     let user_id = match user.get("id_str").and_then(|v| v.as_str()) {
         Some(s) if !s.is_empty() => s.to_string(),
-        _ => user.get("id").and_then(|v| v.as_i64()).unwrap_or_default().to_string(),
+        _ => user
+            .get("id")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default()
+            .to_string(),
     };
 
     let str_of = |v: &Value, key: &str| -> String {
-        v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
     };
 
     Some(AudienceViewer {
-        rank: rank.get("rank").and_then(|v| v.as_i64()).unwrap_or_default(),
-        score: rank.get("score").and_then(|v| v.as_i64()).unwrap_or_default(),
+        rank: rank
+            .get("rank")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default(),
+        score: rank
+            .get("score")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default(),
         user_id,
         username: str_of(user, "display_id"),
         nickname: str_of(user, "nickname"),
@@ -293,16 +392,33 @@ fn parse_audience_viewer(rank: &Value) -> Option<AudienceViewer> {
             .pointer("/avatar_thumb/url_list/0")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        follower_count: user.pointer("/follow_info/follower_count").and_then(|v| v.as_i64()).unwrap_or_default(),
-        verified: user.get("verified").and_then(|v| v.as_bool()).unwrap_or_default(),
-        is_follower: user.get("is_follower").and_then(|v| v.as_bool()).unwrap_or_default(),
-        is_following: user.get("is_following").and_then(|v| v.as_bool()).unwrap_or_default(),
-        is_subscriber: user.get("is_subscribe").and_then(|v| v.as_bool()).unwrap_or_default(),
+        follower_count: user
+            .pointer("/follow_info/follower_count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_default(),
+        verified: user
+            .get("verified")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_default(),
+        is_follower: user
+            .get("is_follower")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_default(),
+        is_following: user
+            .get("is_following")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_default(),
+        is_subscriber: user
+            .get("is_subscribe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_default(),
     })
 }
 
 fn parse_stream_urls(json: &Value) -> Option<StreamUrl> {
-    let stream_data_str = json.pointer("/data/stream_url/live_core_sdk_data/pull_data/stream_data").and_then(|v| v.as_str())?;
+    let stream_data_str = json
+        .pointer("/data/stream_url/live_core_sdk_data/pull_data/stream_data")
+        .and_then(|v| v.as_str())?;
 
     let nested: Value = match serde_json::from_str(stream_data_str) {
         Ok(v) => v,
@@ -310,10 +426,26 @@ fn parse_stream_urls(json: &Value) -> Option<StreamUrl> {
     };
 
     Some(StreamUrl {
-        flv_origin: nested.pointer("/data/origin/main/flv").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        flv_hd: nested.pointer("/data/hd/main/flv").or_else(|| nested.pointer("/data/uhd/main/flv")).and_then(|v| v.as_str()).map(|s| s.to_string()),
-        flv_sd: nested.pointer("/data/sd/main/flv").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        flv_ld: nested.pointer("/data/ld/main/flv").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        flv_ao: nested.pointer("/data/ao/main/flv").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        flv_origin: nested
+            .pointer("/data/origin/main/flv")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        flv_hd: nested
+            .pointer("/data/hd/main/flv")
+            .or_else(|| nested.pointer("/data/uhd/main/flv"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        flv_sd: nested
+            .pointer("/data/sd/main/flv")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        flv_ld: nested
+            .pointer("/data/ld/main/flv")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        flv_ao: nested
+            .pointer("/data/ao/main/flv")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
     })
 }

@@ -56,7 +56,7 @@ const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ANIMATION_FRAMES: usize = 512;
 /// Soft limit: images still used by a window are retained even above this budget.
 /// GPU atlas storage is additional to these decoded frame bytes.
-const DECODED_CACHE_BUDGET: usize = 1024 * 1024 * 1024;
+const DECODED_CACHE_BUDGET: usize = 256 * 1024 * 1024;
 const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 fn load_semaphore() -> &'static async_lock::Semaphore {
@@ -115,11 +115,61 @@ enum Slot {
     Failed(Instant),
 }
 
+/// Immutable per-URL animation frame schedule, computed once when a multi-frame
+/// [`RenderImage`] finishes decoding so every visible instance of the same emote
+/// shares one wall-clock phase without per-element timer state.
+pub(crate) struct FrameTimeline {
+    cumulative_ms: Vec<u64>,
+    total_ms: u64,
+}
+
+impl FrameTimeline {
+    /// Clamp zero/sub-10ms GIF/WebP frame delays (browsers normalize 0ms frames)
+    /// so the animation clock always moves forward instead of spinning every repaint.
+    const MIN_FRAME_DELAY_MS: u64 = 20;
+
+    pub(crate) fn from_image(image: &RenderImage) -> Option<Arc<Self>> {
+        let count = image.frame_count();
+        if count <= 1 {
+            return None;
+        }
+        let mut cumulative_ms = Vec::with_capacity(count);
+        let mut total_ms = 0u64;
+        for idx in 0..count {
+            let ms = Duration::from(image.delay(idx))
+                .as_millis()
+                .max(u128::from(Self::MIN_FRAME_DELAY_MS));
+            let delay_ms = u64::try_from(ms).unwrap_or(u64::MAX);
+            total_ms = total_ms.saturating_add(delay_ms);
+            cumulative_ms.push(total_ms);
+        }
+        (total_ms > 0).then(|| {
+            Arc::new(Self {
+                cumulative_ms,
+                total_ms,
+            })
+        })
+    }
+
+    /// Returns `(frame_index, remaining_delay_until_next_frame)` for a process-wide
+    /// elapsed millisecond counter.
+    pub(crate) fn frame_at(&self, elapsed_ms: u64) -> (usize, Duration) {
+        let phase = elapsed_ms % self.total_ms;
+        let idx = self
+            .cumulative_ms
+            .partition_point(|&end| end <= phase)
+            .min(self.cumulative_ms.len() - 1);
+        let remaining = self.cumulative_ms[idx].saturating_sub(phase).max(1);
+        (idx, Duration::from_millis(remaining))
+    }
+}
+
 /// One cached slot, its decoded cost, and leases held by rendered windows.
 struct Entry {
     slot: Slot,
     last_used: Instant,
     decoded_bytes: usize,
+    timeline: Option<Arc<FrameTimeline>>,
     pin: Arc<()>,
     /// Views already awaiting a `Loading` slot's completion notification, so
     /// secondary windows/tabs/cells get notified without spawning duplicate tasks.
@@ -137,6 +187,7 @@ impl Entry {
             slot,
             last_used: now,
             decoded_bytes: 0,
+            timeline: None,
             pin: Arc::new(()),
             waiters: Vec::new(),
         }
@@ -189,6 +240,7 @@ impl Entry {
             .filter_map(|frame| image.as_bytes(frame))
             .map(<[u8]>::len)
             .sum();
+        self.timeline = FrameTimeline::from_image(image);
         self.decoded_bytes
     }
 }
@@ -342,11 +394,24 @@ fn drop_slot(slot: Slot, window: Option<&mut Window>, cx: &mut App) {
     }
 }
 
+/// Deterministic 128-bit FNV-1a hash of a URL so disk-cache filenames remain
+/// stable across compiler and GPUI upgrades.
+fn stable_url_hash(url: &str) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+    let mut h = OFFSET_BASIS;
+    for &b in url.as_bytes() {
+        h ^= u128::from(b);
+        h = h.wrapping_mul(PRIME);
+    }
+    h
+}
+
 /// The on-disk cache file for `url` (`<cache>/backseater-cache/images/<hex hash>`), or
 /// `None` if the cache dir can't be created.
 fn cache_file(url: &str) -> Option<PathBuf> {
     let dir = bks_auth::store::image_cache_dir().ok()?;
-    Some(dir.join(format!("{:016x}", hash(&url))))
+    Some(dir.join(format!("{:032x}", stable_url_hash(url))))
 }
 
 /// Pseudo-scheme marking a **poster** load: fetch/disk-cache the real URL's bytes
@@ -530,7 +595,9 @@ async fn load_poster(
     let result = decode_poster(&bytes);
     if result.is_err() {
         if let Some(path) = cache {
-            let _ = std::fs::remove_file(path);
+            crate::bridge::runtime().spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
         }
     }
     result
@@ -538,40 +605,109 @@ async fn load_poster(
 
 /// How long an unused file survives in the on-disk cache. Without a prune the
 /// directory grows forever (every emote ever seen, across all sessions); mtime
-/// is refreshed on each disk hit ([`touch`]), so this is time since last *use*.
+/// is refreshed at most once per day on disk hits ([`touch`]), so this is time
+/// since last *use*.
 const DISK_CACHE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Maximum total size of the on-disk image cache (oldest-used files are evicted
+/// first on startup when exceeded).
+const DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// Minimum elapsed age before bumping a disk-cache entry's mtime, avoiding a
+/// metadata write on every hot cache hit.
+const TOUCH_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Leftover `.tmp` files older than this are swept at startup.
+const TMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Best-effort mtime bump so the prune sees this file as recently used.
 fn touch(path: &std::path::Path) {
+    let now = std::time::SystemTime::now();
+    if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(mtime) = meta.modified() {
+            if now
+                .duration_since(mtime)
+                .is_ok_and(|age| age < TOUCH_MIN_AGE)
+            {
+                return;
+            }
+        }
+    }
     if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
-        let _ = f.set_modified(std::time::SystemTime::now());
+        let _ = f.set_modified(now);
     }
 }
 
-/// Deletes cache files not used (mtime) within [`DISK_CACHE_MAX_AGE`]. Run once
-/// at startup on the tokio blocking pool — it's pure filesystem work.
+/// Deletes cache files not used (mtime) within `max_age`, orphaned `.tmp` files
+/// older than `TMP_MAX_AGE`, and oldest-mtime files when total bytes exceed
+/// `max_bytes`.
+fn prune_disk_cache_dir(
+    dir: &std::path::Path,
+    now: std::time::SystemTime,
+    max_age: Duration,
+    max_bytes: u64,
+) -> u32 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0u32;
+    let mut survivors: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let age = now.duration_since(mtime).unwrap_or_default();
+        let is_tmp = path.extension().is_some_and(|ext| ext == "tmp");
+        let stale = if is_tmp {
+            age > TMP_MAX_AGE
+        } else {
+            age > max_age
+        };
+        if stale {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+            continue;
+        }
+        let len = meta.len();
+        total_bytes = total_bytes.saturating_add(len);
+        survivors.push((path, len, mtime));
+    }
+
+    if total_bytes > max_bytes {
+        survivors.sort_unstable_by_key(|(_, _, mtime)| *mtime);
+        for (path, len, _) in survivors {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total_bytes = total_bytes.saturating_sub(len);
+                removed += 1;
+            }
+        }
+    }
+
+    removed
+}
+
+/// Deletes stale or over-quota files in the on-disk cache. Run once at startup
+/// on the tokio blocking pool — it's pure filesystem work.
 fn prune_disk_cache() {
     let Ok(dir) = bks_auth::store::image_cache_dir() else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    let mut removed = 0u32;
-    for entry in entries.flatten() {
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mtime| now.duration_since(mtime).ok())
-            .is_some_and(|age| age > DISK_CACHE_MAX_AGE);
-        if stale && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
-        }
-    }
+    let removed = prune_disk_cache_dir(
+        &dir,
+        std::time::SystemTime::now(),
+        DISK_CACHE_MAX_AGE,
+        DISK_CACHE_MAX_BYTES,
+    );
     if removed > 0 {
-        tracing::info!("image cache: pruned {removed} unused disk files");
+        tracing::info!("image cache: pruned {removed} disk files");
     }
 }
 
@@ -590,7 +726,9 @@ async fn load_cached(
     let result = decode_frames(&bytes, &url);
     if result.is_err() {
         if let Some(path) = cache {
-            let _ = std::fs::remove_file(path);
+            crate::bridge::runtime().spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
         }
     }
     result.inspect_err(|err| tracing::warn!("image: decode failed for {url} ({err:#})"))
@@ -629,24 +767,41 @@ async fn image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Arc<Ve
 }
 
 async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Vec<u8>> {
-    if let Some(path) = &cache {
-        if path.exists() {
-            match read_cached_bytes(path) {
-                Ok(bytes) => {
-                    touch(path);
-                    return Ok(bytes);
+    if let Some(path) = cache.clone() {
+        let url_owned = url.to_string();
+        let disk_hit = crate::bridge::runtime()
+            .spawn_blocking(move || -> Option<Vec<u8>> {
+                if !path.exists() {
+                    return None;
                 }
-                Err(err) => {
-                    tracing::warn!("image: disk read failed for {url}: {err:#}");
-                    let _ = std::fs::remove_file(path);
+                match read_cached_bytes(&path) {
+                    Ok(bytes) => {
+                        touch(&path);
+                        Some(bytes)
+                    }
+                    Err(err) => {
+                        tracing::warn!("image: disk read failed for {url_owned}: {err:#}");
+                        let _ = std::fs::remove_file(&path);
+                        None
+                    }
                 }
-            }
+            })
+            .await
+            .ok()
+            .flatten();
+        if let Some(bytes) = disk_hit {
+            return Ok(bytes);
         }
     }
     let bytes = fetch_bytes(url).await?;
     if let Some(path) = cache {
-        if let Err(err) = write_cache_file_atomic(&path, &bytes) {
-            tracing::warn!("image: disk write failed for {url}: {err:#}");
+        let bytes_for_disk = bytes.clone();
+        let url_owned = url.to_string();
+        if let Ok(Err(err)) = crate::bridge::runtime()
+            .spawn_blocking(move || write_cache_file_atomic(&path, &bytes_for_disk))
+            .await
+        {
+            tracing::warn!("image: disk write failed for {url_owned}: {err:#}");
         }
     }
     Ok(bytes)
@@ -793,13 +948,15 @@ async fn read_response_bytes(mut response: reqwest::Response) -> anyhow::Result<
     Ok(bytes)
 }
 
-impl ImageCache for LruImageCache {
-    fn load(
+pub(crate) type LoadedImage = (Arc<RenderImage>, Option<Arc<FrameTimeline>>);
+
+impl LruImageCache {
+    fn load_inner(
         &mut self,
         resource: &Resource,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+    ) -> Option<Result<LoadedImage, ImageCacheError>> {
         #[cfg(test)]
         if self.offline {
             return None;
@@ -825,11 +982,12 @@ impl ImageCache for LruImageCache {
                     Some(Ok(image)) => {
                         entry.waiters.clear();
                         let added = entry.account_image(&image);
+                        let timeline = entry.timeline.clone();
                         self.decoded_bytes += added;
                         if added > 0 {
                             self.trim_to_budget(Some(window), cx);
                         }
-                        return Some(Ok(image));
+                        return Some(Ok((image, timeline)));
                     }
                     None => {
                         // A second view/window hit an in-flight load: register
@@ -907,15 +1065,26 @@ impl ImageCache for LruImageCache {
     }
 }
 
-/// Loads `url` through the app-wide cache — the load path of the
-/// [`AnimatedImage`](crate::animated_img) element, equivalent to what an `img()`
-/// scoped to this cache would do (same resource parsing, same slot key, same LRU
-/// access stamp). `None` while loading or during a failure cooldown.
-pub fn load_image(
+impl ImageCache for LruImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.load_inner(resource, window, cx)
+            .map(|res| res.map(|(img, _)| img))
+    }
+}
+
+/// Loads `url` through the app-wide cache along with its precomputed animation
+/// schedule — the load path of the [`AnimatedImage`](crate::animated_img)
+/// element. `None` while loading or during a failure cooldown.
+pub(crate) fn load_animated_image(
     url: &gpui::SharedString,
     window: &mut Window,
     cx: &mut App,
-) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+) -> Option<Result<LoadedImage, ImageCacheError>> {
     let cache = LruImageCache::try_shared(cx)?;
     // Parse the way `img()` does: http(s) URLs become `Resource::Uri` (fetched +
     // disk-cached), anything else `Resource::Embedded` (the bundled Kick badge
@@ -923,7 +1092,7 @@ pub fn load_image(
     let gpui::ImageSource::Resource(resource) = gpui::ImageSource::from(url.clone()) else {
         return None;
     };
-    cache.update(cx, |cache, cx| cache.load(&resource, window, &mut *cx))
+    cache.update(cx, |cache, cx| cache.load_inner(&resource, window, cx))
 }
 
 #[cfg(test)]
@@ -1460,5 +1629,82 @@ mod tests {
         )
         .await;
         assert_eq!(read_response_bytes(resp).await.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn stable_url_hash_is_deterministic() {
+        let a = stable_url_hash("https://cdn.7tv.app/emote/01F6MQ33G0000A4H2N5S49M8R7/2x.webp");
+        let b = stable_url_hash("https://cdn.7tv.app/emote/01F6MQ33G0000A4H2N5S49M8R7/2x.webp");
+        assert_eq!(a, b);
+        assert_eq!(format!("{a:032x}").len(), 32);
+        assert_ne!(
+            a,
+            stable_url_hash("https://cdn.7tv.app/emote/01F6MQ33G0000A4H2N5S49M8R7/1x.webp")
+        );
+    }
+
+    #[test]
+    fn prune_disk_cache_enforces_age_and_byte_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "backseater-prune-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = std::time::SystemTime::now();
+
+        let make = |name: &str, len: usize, age_secs: u64| {
+            let p = dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_len(len as u64).unwrap();
+            f.set_modified(now - Duration::from_secs(age_secs)).unwrap();
+        };
+
+        make("expired", 10, 200);
+        make("old_tmp.1.2.tmp", 10, 4000);
+        make("older_surviving", 60, 100);
+        make("middle_surviving", 60, 50);
+        make("newest_surviving", 60, 10);
+
+        // Max age 150s removes "expired"; max_bytes 130 removes "older_surviving" (leaves 120 bytes).
+        let removed = prune_disk_cache_dir(&dir, now, Duration::from_secs(150), 130);
+        assert_eq!(removed, 3);
+        assert!(!dir.join("expired").exists());
+        assert!(!dir.join("old_tmp.1.2.tmp").exists());
+        assert!(!dir.join("older_surviving").exists());
+        assert!(dir.join("middle_surviving").exists());
+        assert!(dir.join("newest_surviving").exists());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn frame_timeline_computes_lockstep_frames_and_clamps_zero_delays() {
+        let frames = vec![
+            image::Frame::from_parts(
+                image::RgbaImage::new(1, 1),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(0, 1),
+            ),
+            image::Frame::from_parts(
+                image::RgbaImage::new(1, 1),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            ),
+        ];
+        let img = RenderImage::new(frames);
+        let tl = FrameTimeline::from_image(&img).expect("multi-frame timeline");
+        // Frame 0 clamped to 20ms, frame 1 is 100ms → total 120ms.
+        assert_eq!(tl.frame_at(0), (0, Duration::from_millis(20)));
+        assert_eq!(tl.frame_at(15), (0, Duration::from_millis(5)));
+        assert_eq!(tl.frame_at(20), (1, Duration::from_millis(100)));
+        assert_eq!(tl.frame_at(119), (1, Duration::from_millis(1)));
+        // Loops cleanly at total_ms.
+        assert_eq!(tl.frame_at(120), (0, Duration::from_millis(20)));
     }
 }

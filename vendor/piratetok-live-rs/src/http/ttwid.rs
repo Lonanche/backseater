@@ -10,7 +10,11 @@ const TIKTOK_URL: &str = "https://www.tiktok.com/";
 /// This is the sole credential needed for WSS live stream connections.
 ///
 /// Uses a random UA from the built-in pool. Pass a custom UA to override.
-pub async fn fetch_ttwid(timeout: std::time::Duration, user_agent: Option<&str>, proxy: Option<&str>) -> Result<String, TikTokLiveError> {
+pub async fn fetch_ttwid(
+    timeout: std::time::Duration,
+    user_agent: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<String, TikTokLiveError> {
     let ua = user_agent.unwrap_or_else(|| random_ua());
 
     let mut builder = reqwest::Client::builder()
@@ -36,7 +40,9 @@ pub async fn fetch_ttwid(timeout: std::time::Duration, user_agent: Option<&str>,
         }
     }
 
-    Err(TikTokLiveError::invalid("no ttwid cookie in tiktok.com response"))
+    Err(TikTokLiveError::invalid(
+        "no ttwid cookie in tiktok.com response",
+    ))
 }
 
 /// Extract the ttwid value from a Set-Cookie header string.

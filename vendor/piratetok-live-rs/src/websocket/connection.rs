@@ -14,11 +14,23 @@ use crate::errors::TikTokLiveError;
 use crate::structs::proto::frames::WebcastPushFrame;
 use crate::structs::proto::messages::WebcastResponse;
 use crate::structs::TikTokLiveEvent;
-use crate::websocket::frames::{build_ack, build_enter_room, build_heartbeat, decompress_if_gzipped};
+use crate::websocket::frames::{
+    build_ack, build_enter_room, build_heartbeat, decompress_if_gzipped,
+};
 
 type WsMessage = tokio_tungstenite::tungstenite::Message;
 
-pub async fn run_websocket(ws_url: &str, cookies: &str, user_agent: &str, room_id: &str, heartbeat_interval: Duration, stale_timeout: Duration, proxy: Option<&str>, accept_language: &str, tx: mpsc::Sender<TikTokLiveEvent>) -> Result<(), TikTokLiveError> {
+pub async fn run_websocket(
+    ws_url: &str,
+    cookies: &str,
+    user_agent: &str,
+    room_id: &str,
+    heartbeat_interval: Duration,
+    stale_timeout: Duration,
+    proxy: Option<&str>,
+    accept_language: &str,
+    tx: mpsc::Sender<TikTokLiveEvent>,
+) -> Result<(), TikTokLiveError> {
     let host = url_host(ws_url)?;
     let ws_key = generate_ws_key();
 
@@ -43,20 +55,30 @@ pub async fn run_websocket(ws_url: &str, cookies: &str, user_agent: &str, room_i
     if let Some(proxy_url) = proxy {
         let tunnel = connect_proxy_tunnel(proxy_url, &host).await?;
         let (ws_stream, _) = handle_ws_handshake(
-            tokio_tungstenite::client_async_tls_with_config(request, tunnel, None, None).await
+            tokio_tungstenite::client_async_tls_with_config(request, tunnel, None, None).await,
         )?;
         ws_event_loop(ws_stream, room_id, heartbeat_interval, stale_timeout, tx).await
     } else {
-        let (ws_stream, _) = handle_ws_handshake(
-            tokio_tungstenite::connect_async(request).await
-        )?;
+        let (ws_stream, _) = handle_ws_handshake(tokio_tungstenite::connect_async(request).await)?;
         ws_event_loop(ws_stream, room_id, heartbeat_interval, stale_timeout, tx).await
     }
 }
 
 fn handle_ws_handshake<S>(
-    result: Result<(tokio_tungstenite::WebSocketStream<S>, http::Response<Option<Vec<u8>>>), tokio_tungstenite::tungstenite::Error>,
-) -> Result<(tokio_tungstenite::WebSocketStream<S>, http::Response<Option<Vec<u8>>>), TikTokLiveError> {
+    result: Result<
+        (
+            tokio_tungstenite::WebSocketStream<S>,
+            http::Response<Option<Vec<u8>>>,
+        ),
+        tokio_tungstenite::tungstenite::Error,
+    >,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<S>,
+        http::Response<Option<Vec<u8>>>,
+    ),
+    TikTokLiveError,
+> {
     match result {
         Ok(pair) => Ok(pair),
         Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
@@ -76,7 +98,13 @@ fn handle_ws_handshake<S>(
     }
 }
 
-async fn ws_event_loop<S>(ws_stream: tokio_tungstenite::WebSocketStream<S>, room_id: &str, heartbeat_interval: Duration, stale_timeout: Duration, tx: mpsc::Sender<TikTokLiveEvent>) -> Result<(), TikTokLiveError>
+async fn ws_event_loop<S>(
+    ws_stream: tokio_tungstenite::WebSocketStream<S>,
+    room_id: &str,
+    heartbeat_interval: Duration,
+    stale_timeout: Duration,
+    tx: mpsc::Sender<TikTokLiveEvent>,
+) -> Result<(), TikTokLiveError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -89,8 +117,11 @@ where
 
     let enter_bytes = build_enter_room(room_id)?;
     write.send(WsMessage::Binary(enter_bytes.into())).await?;
-    tx.send(TikTokLiveEvent::Connected { room_id: room_id.to_string() })
-        .await.map_err(|_| TikTokLiveError::ConnectionClosed)?;
+    tx.send(TikTokLiveEvent::Connected {
+        room_id: room_id.to_string(),
+    })
+    .await
+    .map_err(|_| TikTokLiveError::ConnectionClosed)?;
 
     let mut heartbeat_tick = interval(heartbeat_interval);
     heartbeat_tick.tick().await; // skip first immediate tick
@@ -148,7 +179,11 @@ where
     Ok(())
 }
 
-async fn process_binary<S>(data: &[u8], write: &mut S, tx: &mpsc::Sender<TikTokLiveEvent>) -> Result<(), TikTokLiveError>
+async fn process_binary<S>(
+    data: &[u8],
+    write: &mut S,
+    tx: &mpsc::Sender<TikTokLiveEvent>,
+) -> Result<(), TikTokLiveError>
 where
     S: SinkExt<WsMessage> + Unpin,
     S::Error: std::fmt::Display,
@@ -171,7 +206,9 @@ where
                     let event = if message.is_history {
                         match event {
                             TikTokLiveEvent::Chat(msg) => TikTokLiveEvent::ChatHistory(msg),
-                            TikTokLiveEvent::EmoteChat(msg) => TikTokLiveEvent::EmoteChatHistory(msg),
+                            TikTokLiveEvent::EmoteChat(msg) => {
+                                TikTokLiveEvent::EmoteChatHistory(msg)
+                            }
                             _ => continue,
                         }
                     } else {
@@ -200,15 +237,17 @@ where
 /// Connects to the proxy, sends `CONNECT target_host:443`, validates the 200
 /// response, and returns the raw TCP stream. The caller (via `client_async_tls_with_config`)
 /// handles the TLS handshake over this tunnel.
-async fn connect_proxy_tunnel(proxy_url: &str, target_host: &str) -> Result<TcpStream, TikTokLiveError> {
+async fn connect_proxy_tunnel(
+    proxy_url: &str,
+    target_host: &str,
+) -> Result<TcpStream, TikTokLiveError> {
     let (proxy_host, proxy_port) = parse_proxy_addr(proxy_url)?;
 
     let mut tcp = TcpStream::connect((&*proxy_host, proxy_port)).await?;
 
     // HTTP CONNECT tunnel request
-    let connect_req = format!(
-        "CONNECT {target_host}:443 HTTP/1.1\r\nHost: {target_host}:443\r\n\r\n"
-    );
+    let connect_req =
+        format!("CONNECT {target_host}:443 HTTP/1.1\r\nHost: {target_host}:443\r\n\r\n");
     tcp.write_all(connect_req.as_bytes()).await?;
 
     // Read the proxy response — we need at least the status line + header terminator
@@ -217,17 +256,23 @@ async fn connect_proxy_tunnel(proxy_url: &str, target_host: &str) -> Result<TcpS
     loop {
         let n = tcp.read(&mut buf[total..]).await?;
         if n == 0 {
-            return Err(TikTokLiveError::invalid("proxy closed connection during CONNECT handshake"));
+            return Err(TikTokLiveError::invalid(
+                "proxy closed connection during CONNECT handshake",
+            ));
         }
         total += n;
         // Look for end of HTTP headers (\r\n\r\n)
         if find_header_end(&buf[..total]).is_some() {
             let header_str = std::str::from_utf8(&buf[..total])
                 .map_err(|e| TikTokLiveError::invalid(format!("proxy response not utf8: {e}")))?;
-            let status_line = header_str.lines().next()
+            let status_line = header_str
+                .lines()
+                .next()
                 .ok_or_else(|| TikTokLiveError::invalid("proxy returned empty response"))?;
             if !status_line.contains("200") {
-                return Err(TikTokLiveError::invalid(format!("proxy CONNECT failed: {status_line}")));
+                return Err(TikTokLiveError::invalid(format!(
+                    "proxy CONNECT failed: {status_line}"
+                )));
             }
             break;
         }
@@ -245,12 +290,16 @@ fn parse_proxy_addr(proxy_url: &str) -> Result<(String, u16), TikTokLiveError> {
     let stripped = proxy_url
         .strip_prefix("http://")
         .or_else(|| proxy_url.strip_prefix("https://"))
-        .ok_or_else(|| TikTokLiveError::InvalidUrl(
-            format!("proxy url must start with http:// or https://: {proxy_url}")
-        ))?;
+        .ok_or_else(|| {
+            TikTokLiveError::InvalidUrl(format!(
+                "proxy url must start with http:// or https://: {proxy_url}"
+            ))
+        })?;
 
     // Remove any trailing path
-    let authority = stripped.split('/').next()
+    let authority = stripped
+        .split('/')
+        .next()
         .ok_or_else(|| TikTokLiveError::InvalidUrl("empty proxy host".into()))?;
 
     // Remove userinfo (user:pass@) if present
@@ -262,13 +311,18 @@ fn parse_proxy_addr(proxy_url: &str) -> Result<(String, u16), TikTokLiveError> {
     // Split host:port
     match host_port.rsplit_once(':') {
         Some((host, port_str)) => {
-            let port: u16 = port_str.parse()
+            let port: u16 = port_str
+                .parse()
                 .map_err(|e| TikTokLiveError::InvalidUrl(format!("proxy port: {e}")))?;
             Ok((host.to_string(), port))
         }
         None => {
             // Default port based on scheme
-            let port = if proxy_url.starts_with("https://") { 443 } else { 8080 };
+            let port = if proxy_url.starts_with("https://") {
+                443
+            } else {
+                8080
+            };
             Ok((host_port.to_string(), port))
         }
     }
@@ -291,7 +345,10 @@ fn url_host(url: &str) -> Result<String, TikTokLiveError> {
         .or_else(|| url.strip_prefix("ws://"))
         .ok_or_else(|| TikTokLiveError::InvalidUrl("not a ws/wss url".into()))?;
 
-    let host = stripped.split('/').next().ok_or_else(|| TikTokLiveError::InvalidUrl("no host in url".into()))?;
+    let host = stripped
+        .split('/')
+        .next()
+        .ok_or_else(|| TikTokLiveError::InvalidUrl("no host in url".into()))?;
 
     Ok(host.to_string())
 }

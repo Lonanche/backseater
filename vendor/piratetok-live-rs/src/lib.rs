@@ -106,7 +106,9 @@ impl TikTokLive {
     ///
     /// The username can be with or without the `@` prefix — both work.
     pub fn builder(username: &str) -> TikTokLiveBuilder {
-        TikTokLiveBuilder { config: TikTokLiveConfig::new(username) }
+        TikTokLiveBuilder {
+            config: TikTokLiveConfig::new(username),
+        }
     }
 }
 
@@ -213,14 +215,18 @@ impl TikTokLiveBuilder {
         let ua_for_resolve = config.user_agent.as_deref();
         let proxy_ref = config.proxy.as_deref();
         info!("fetching room id for {}", config.username);
-        let room_id_resp = fetch_room_id(&config.username, FetchParams {
-            timeout: config.timeout,
-            user_agent: ua_for_resolve,
-            proxy: proxy_ref,
-            language: Some(&config.language),
-            region: Some(&config.region),
-            ..Default::default()
-        }).await?;
+        let room_id_resp = fetch_room_id(
+            &config.username,
+            FetchParams {
+                timeout: config.timeout,
+                user_agent: ua_for_resolve,
+                proxy: proxy_ref,
+                language: Some(&config.language),
+                region: Some(&config.region),
+                ..Default::default()
+            },
+        )
+        .await?;
         let room_id = room_id_resp.room_id;
 
         let (tx, rx) = mpsc::channel(256);
@@ -230,7 +236,9 @@ impl TikTokLiveBuilder {
             let mut attempt: u32 = 0;
             loop {
                 // Pick UA: user override or random from pool (fresh each attempt)
-                let ua = config.user_agent.as_deref()
+                let ua = config
+                    .user_agent
+                    .as_deref()
                     .unwrap_or_else(|| random_ua())
                     .to_string();
 
@@ -239,7 +247,11 @@ impl TikTokLiveBuilder {
                     Ok(t) => t,
                     Err(e) => {
                         tracing::error!("ttwid fetch failed: {e}");
-                        let _ = tx.send(TikTokLiveEvent::ConnectionError { message: e.to_string() }).await;
+                        let _ = tx
+                            .send(TikTokLiveEvent::ConnectionError {
+                                message: e.to_string(),
+                            })
+                            .await;
                         break;
                     }
                 };
@@ -252,16 +264,29 @@ impl TikTokLiveBuilder {
 
                 let accept_lang = config.accept_language();
                 let err = match run_websocket(
-                    &ws_url, &ws_cookie, &ua, &room_id,
-                    config.heartbeat_interval, config.stale_timeout, proxy_ref, &accept_lang, tx.clone(),
-                ).await {
+                    &ws_url,
+                    &ws_cookie,
+                    &ua,
+                    &room_id,
+                    config.heartbeat_interval,
+                    config.stale_timeout,
+                    proxy_ref,
+                    &accept_lang,
+                    tx.clone(),
+                )
+                .await
+                {
                     Ok(()) => None,
                     Err(e) => Some(e),
                 };
 
                 let is_device_blocked = matches!(&err, Some(TikTokLiveError::DeviceBlocked));
                 if let Some(ref e) = err {
-                    let _ = tx.send(TikTokLiveEvent::ConnectionError { message: e.to_string() }).await;
+                    let _ = tx
+                        .send(TikTokLiveEvent::ConnectionError {
+                            message: e.to_string(),
+                        })
+                        .await;
                     if is_device_blocked {
                         tracing::warn!("DEVICE_BLOCKED — rotating ttwid + UA");
                     } else {
@@ -283,19 +308,29 @@ impl TikTokLiveBuilder {
                     Duration::from_secs((1u64 << attempt).min(30))
                 };
 
-                let _ = tx.send(TikTokLiveEvent::Reconnecting {
+                let _ = tx
+                    .send(TikTokLiveEvent::Reconnecting {
+                        attempt,
+                        max_retries: config.max_retries,
+                        delay_secs: delay.as_secs(),
+                    })
+                    .await;
+                info!(
+                    "reconnecting in {}s (attempt {}/{})",
+                    delay.as_secs(),
                     attempt,
-                    max_retries: config.max_retries,
-                    delay_secs: delay.as_secs(),
-                }).await;
-                info!("reconnecting in {}s (attempt {}/{})", delay.as_secs(), attempt, config.max_retries);
+                    config.max_retries
+                );
                 tokio::time::sleep(delay).await;
             }
 
             let _ = tx.send(TikTokLiveEvent::Disconnected).await;
         });
 
-        Ok(TikTokLiveStream { rx, _handle: handle })
+        Ok(TikTokLiveStream {
+            rx,
+            _handle: handle,
+        })
     }
 }
 

@@ -43,7 +43,9 @@ pub struct GiftStreakTracker {
 
 impl GiftStreakTracker {
     pub fn new() -> Self {
-        Self { streaks: HashMap::new() }
+        Self {
+            streaks: HashMap::new(),
+        }
     }
 
     pub fn process(&mut self, msg: &WebcastGiftMessage) -> GiftStreakEvent {
@@ -105,7 +107,8 @@ impl GiftStreakTracker {
 
     fn evict_stale(&mut self, now: Instant) {
         let cutoff = std::time::Duration::from_secs(STALE_SECS);
-        self.streaks.retain(|_, (_, ts)| now.duration_since(*ts) < cutoff);
+        self.streaks
+            .retain(|_, (_, ts)| now.duration_since(*ts) < cutoff);
     }
 }
 

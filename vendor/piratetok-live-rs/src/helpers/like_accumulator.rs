@@ -36,7 +36,10 @@ pub struct LikeAccumulator {
 
 impl LikeAccumulator {
     pub fn new() -> Self {
-        Self { max_total: 0, accumulated: 0 }
+        Self {
+            max_total: 0,
+            accumulated: 0,
+        }
     }
 
     pub fn process(&mut self, msg: &WebcastLikeMessage) -> LikeStats {

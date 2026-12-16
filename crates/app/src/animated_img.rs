@@ -74,6 +74,10 @@ fn pending_wakeups() -> &'static Mutex<HashMap<EntityId, u64>> {
 /// its pending entry even if the window closes first — a stale entry under a
 /// reused `EntityId` would silently swallow that view's animation wakeups.
 fn schedule_wakeup(window: &Window, cx: &mut App, delay: Duration) {
+    let vp = window.viewport_size();
+    if vp.width <= px(0.) || vp.height <= px(0.) {
+        return;
+    }
     let entity = window.current_view();
     let now = Instant::now();
     let (tick, deadline) = next_tick(now, delay);
@@ -157,12 +161,6 @@ impl AnimatedImage {
     }
 }
 
-/// Per-element animation state, persisted across frames under the element id.
-struct AnimState {
-    frame_index: usize,
-    last_frame_time: Option<Instant>,
-}
-
 /// Layout → paint handoff: the resolved image + which frame to draw.
 pub struct AnimatedImageLayout {
     image: Option<(Arc<RenderImage>, usize)>,
@@ -182,7 +180,7 @@ impl Element for AnimatedImage {
 
     fn request_layout(
         &mut self,
-        global_id: Option<&GlobalElementId>,
+        _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
@@ -191,85 +189,32 @@ impl Element for AnimatedImage {
         // → fall back to the optional static poster while the full animation
         // loads, then drop the poster pin as soon as the animation is ready so
         // alpha-transparent animated frames never ghost over frame 0.
-        let data = match crate::image_cache::load_image(&self.url, window, cx) {
+        let loaded = match crate::image_cache::load_animated_image(&self.url, window, cx) {
             Some(Ok(data)) => Some(data),
             _ => self
                 .poster_url
                 .as_ref()
-                .and_then(|poster| crate::image_cache::load_image(poster, window, cx))
+                .and_then(|poster| crate::image_cache::load_animated_image(poster, window, cx))
                 .and_then(Result::ok),
         };
 
-        let image = window.with_optional_element_state(global_id, |state, window| {
-            let mut state = state.map(|state| {
-                state.unwrap_or(AnimState {
-                    frame_index: 0,
-                    last_frame_time: None,
-                })
-            });
-            let image = data.map(|data| {
-                let frame_count = data.frame_count();
-                let mut frame_index = 0;
-                let mut next_frame_in: Option<Duration> = None;
-                if let Some(state) = &mut state {
-                    state.frame_index = state.frame_index.min(frame_count.saturating_sub(1));
-                    if frame_count > 1 {
-                        // Advance by the current frame's delay, carrying the
-                        // overshoot forward so cadence stays true across jittery
-                        // repaints (same math as gpui's img()).
-                        let now = Instant::now();
-                        // Clamp zero/sub-10ms GIF/WebP frame delays (browsers
-                        // normalize 0ms frames) so the animation clock always
-                        // moves forward instead of spinning every repaint.
-                        const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
-                        let frame_delay = |idx: usize| {
-                            let d = Duration::from(data.delay(idx));
-                            if d < MIN_FRAME_DELAY {
-                                MIN_FRAME_DELAY
-                            } else {
-                                d
-                            }
-                        };
-                        let frame_duration = frame_delay(state.frame_index);
-                        match state.last_frame_time {
-                            Some(last) => {
-                                let elapsed = now.saturating_duration_since(last);
-                                if elapsed >= frame_duration {
-                                    state.frame_index = (state.frame_index + 1) % frame_count;
-                                    // Carry small jitter forward, but reset the
-                                    // clock after sleep/minimize/long stalls so
-                                    // the emote doesn't fast-forward through
-                                    // accumulated debt.
-                                    let overshoot = elapsed - frame_duration;
-                                    state.last_frame_time = Some(if overshoot >= frame_duration {
-                                        now
-                                    } else {
-                                        now - overshoot
-                                    });
-                                    next_frame_in = Some(frame_delay(state.frame_index));
-                                } else {
-                                    next_frame_in = Some(frame_duration - elapsed);
-                                }
-                            }
-                            None => {
-                                state.last_frame_time = Some(now);
-                                next_frame_in = Some(frame_duration);
-                            }
-                        }
-                    } else {
-                        state.last_frame_time = None;
-                    }
-                    frame_index = state.frame_index;
-                }
-                // One-shot repaint of this view when the next frame is due,
-                // regardless of window focus — coalesced with every other
-                // animated image in the view (see [`schedule_wakeup`]).
-                if let Some(delay) = next_frame_in {
-                    schedule_wakeup(window, cx, delay);
-                }
-                (data, frame_index)
-            });
-            (image, state)
+        let image = loaded.map(|(data, timeline)| {
+            let mut frame_index = 0usize;
+            let mut next_frame_in: Option<Duration> = None;
+            if let Some(tl) = timeline {
+                let now = Instant::now();
+                let elapsed_ms = now.saturating_duration_since(epoch(now)).as_millis() as u64;
+                let (idx, delay) = tl.frame_at(elapsed_ms);
+                frame_index = idx.min(data.frame_count().saturating_sub(1));
+                next_frame_in = Some(delay);
+            }
+            // One-shot repaint of this view when the next frame is due,
+            // regardless of window focus — coalesced with every other
+            // animated image in the view (see [`schedule_wakeup`]).
+            if let Some(delay) = next_frame_in {
+                schedule_wakeup(window, cx, delay);
+            }
+            (data, frame_index)
         });
 
         // Height is fixed; width follows the current frame's aspect ratio (zero
