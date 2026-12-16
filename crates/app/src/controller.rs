@@ -336,9 +336,9 @@ impl Controller {
                         this.reset_target_off_youtube();
                     }
                     this.normalize_target();
-                    // Compare the account, not just the flag, so a re-login as a
-                    // different Kick user re-resolves too.
-                    if this.owns_sources && now.kick != prev.kick {
+                    // Compare generation, not just account name, so a logout/re-login
+                    // or token change re-resolves Kick mod status reliably.
+                    if this.owns_sources && now.kick_generation != prev.kick_generation {
                         this.refresh_kick_mod_status(prev.kick.is_some()).await;
                     }
                     prev = now;

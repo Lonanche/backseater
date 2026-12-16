@@ -1,5 +1,6 @@
 use super::*;
 use crate::channel_store::{ChannelEvent, ChannelModel};
+use gpui_component::input::Input;
 
 pub(super) struct SearchView {
     host: gpui::WeakEntity<ChatView>,

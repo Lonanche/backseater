@@ -437,174 +437,206 @@ impl Settings {
         }
     }
 
+    /// Applies all runtime-readable settings (visibility, sound, mod buttons)
+    /// in a single write lock.
+    pub fn apply_runtime(&self) {
+        let mut r = runtime().write().unwrap();
+        r.apply_visibility(self);
+        r.apply_sound(self);
+        r.apply_mod_buttons(self);
+    }
+
     /// Pushes the pinned-banner and status-bar visibility into the process-wide
     /// flags the chat views render against (same pattern as the theme flag).
     /// Call on load and after every toggle.
     pub fn apply_visibility_flags(&self) {
-        SHOW_PINNED_TWITCH.store(self.show_pinned_twitch, Ordering::Relaxed);
-        SHOW_PINNED_KICK.store(self.show_pinned_kick, Ordering::Relaxed);
-        SHOW_STATUS_BAR.store(self.show_status_bar, Ordering::Relaxed);
-        CHAT_MODES_PLACEMENT.store(self.chat_modes_placement as u8, Ordering::Relaxed);
-        SHOW_TIMESTAMPS_CHAT.store(self.show_timestamps_chat, Ordering::Relaxed);
-        SHOW_TIMESTAMPS_EVENTS.store(self.show_timestamps_events, Ordering::Relaxed);
-        SHOW_TIMESTAMPS_MENTIONS.store(self.show_timestamps_mentions, Ordering::Relaxed);
-        PAUSE_CHAT_ON_HOVER.store(self.pause_chat_on_hover, Ordering::Relaxed);
-        COMPACT_CHAT.store(self.compact_chat, Ordering::Relaxed);
-        LINK_PREVIEW_MODE.store(self.link_preview_mode as u8, Ordering::Relaxed);
-        STREAMER_HIDE_THUMBNAILS.store(self.streamer_hide_thumbnails, Ordering::Relaxed);
-        let opacity = self.suppressed_opacity.clamp(
-            *SUPPRESSED_OPACITY_RANGE.start(),
-            *SUPPRESSED_OPACITY_RANGE.end(),
-        );
-        SUPPRESSED_OPACITY.store(opacity.to_bits(), Ordering::Relaxed);
+        runtime().write().unwrap().apply_visibility(self);
     }
 
     /// Pushes the mention-sound master + streamer-mute toggles into the
     /// process-wide flags the play path reads. Call on load and after toggles.
     pub fn apply_sound_flags(&self) {
-        MENTION_SOUND.store(self.mention_sound, Ordering::Relaxed);
-        STREAMER_MUTE.store(self.streamer_mute_sounds, Ordering::Relaxed);
+        runtime().write().unwrap().apply_sound(self);
     }
 
     /// Pushes the mod-button mode + custom button list into the process-wide
     /// state the chat rows render against. Call on load and after every edit.
     pub fn apply_mod_buttons(&self) {
-        *MOD_BUTTONS.write().unwrap() = (
-            self.mod_button_mode,
-            Some(Arc::new(self.mod_buttons.clone())),
-        );
+        runtime().write().unwrap().apply_mod_buttons(self);
     }
 }
 
-// `Option` because `Arc::new` isn't const; `None` (pre-`apply_mod_buttons`)
-// reads as an empty list.
-static MOD_BUTTONS: RwLock<(ModButtonMode, Option<Arc<Vec<ModButton>>>)> =
-    RwLock::new((ModButtonMode::Always, None));
+use std::sync::{Arc, OnceLock, RwLock};
+
+struct RuntimeSettings {
+    mod_button_mode: ModButtonMode,
+    mod_buttons: Arc<Vec<ModButton>>,
+    mention_sound: bool,
+    streamer_mute_sounds: bool,
+    suppressed_opacity: f32,
+    show_pinned_twitch: bool,
+    show_pinned_kick: bool,
+    show_status_bar: bool,
+    chat_modes_placement: ChatModesPlacement,
+    show_timestamps_chat: bool,
+    show_timestamps_events: bool,
+    show_timestamps_mentions: bool,
+    pause_chat_on_hover: bool,
+    compact_chat: bool,
+    link_preview_mode: LinkPreviewMode,
+    streamer_hide_thumbnails: bool,
+    global_ignore: Option<bks_core::IgnoreList>,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            mod_button_mode: ModButtonMode::Always,
+            mod_buttons: Arc::new(Vec::new()),
+            mention_sound: false,
+            streamer_mute_sounds: true,
+            suppressed_opacity: DEFAULT_SUPPRESSED_OPACITY,
+            show_pinned_twitch: true,
+            show_pinned_kick: true,
+            show_status_bar: true,
+            chat_modes_placement: ChatModesPlacement::Top,
+            show_timestamps_chat: true,
+            show_timestamps_events: true,
+            show_timestamps_mentions: true,
+            pause_chat_on_hover: false,
+            compact_chat: false,
+            link_preview_mode: LinkPreviewMode::Tooltip,
+            streamer_hide_thumbnails: true,
+            global_ignore: None,
+        }
+    }
+}
+
+impl RuntimeSettings {
+    fn apply_visibility(&mut self, settings: &Settings) {
+        self.show_pinned_twitch = settings.show_pinned_twitch;
+        self.show_pinned_kick = settings.show_pinned_kick;
+        self.show_status_bar = settings.show_status_bar;
+        self.chat_modes_placement = settings.chat_modes_placement;
+        self.show_timestamps_chat = settings.show_timestamps_chat;
+        self.show_timestamps_events = settings.show_timestamps_events;
+        self.show_timestamps_mentions = settings.show_timestamps_mentions;
+        self.pause_chat_on_hover = settings.pause_chat_on_hover;
+        self.compact_chat = settings.compact_chat;
+        self.link_preview_mode = settings.link_preview_mode;
+        self.streamer_hide_thumbnails = settings.streamer_hide_thumbnails;
+        self.suppressed_opacity = settings.suppressed_opacity.clamp(
+            *SUPPRESSED_OPACITY_RANGE.start(),
+            *SUPPRESSED_OPACITY_RANGE.end(),
+        );
+    }
+
+    fn apply_sound(&mut self, settings: &Settings) {
+        self.mention_sound = settings.mention_sound;
+        self.streamer_mute_sounds = settings.streamer_mute_sounds;
+    }
+
+    fn apply_mod_buttons(&mut self, settings: &Settings) {
+        self.mod_button_mode = settings.mod_button_mode;
+        self.mod_buttons = Arc::new(settings.mod_buttons.clone());
+    }
+}
+
+static RUNTIME: OnceLock<RwLock<RuntimeSettings>> = OnceLock::new();
+
+fn runtime() -> &'static RwLock<RuntimeSettings> {
+    RUNTIME.get_or_init(|| RwLock::new(RuntimeSettings::default()))
+}
 
 /// The active mod-button visibility mode (process-wide, like the theme flag).
 pub fn mod_button_mode() -> ModButtonMode {
-    MOD_BUTTONS.read().unwrap().0
+    runtime().read().unwrap().mod_button_mode
 }
 
 /// The mod buttons in strip order (a cheap `Arc` clone per row render).
 pub fn mod_buttons() -> Arc<Vec<ModButton>> {
-    MOD_BUTTONS.read().unwrap().1.clone().unwrap_or_default()
+    Arc::clone(&runtime().read().unwrap().mod_buttons)
 }
 
 /// Whether the mention ping is enabled at all (the master toggle).
 pub fn mention_sound_enabled() -> bool {
-    MENTION_SOUND.load(Ordering::Relaxed)
+    runtime().read().unwrap().mention_sound
 }
 
 /// Whether active streamer mode should silence mention pings.
 pub fn streamer_mute_sounds() -> bool {
-    STREAMER_MUTE.load(Ordering::Relaxed)
+    runtime().read().unwrap().streamer_mute_sounds
 }
-
-static MENTION_SOUND: AtomicBool = AtomicBool::new(false);
-static STREAMER_MUTE: AtomicBool = AtomicBool::new(true);
-
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
-
-/// Suppressed-message opacity, stored as `f32::to_bits` (an atomic float has no
-/// stable primitive). Seeded to the default until `apply_visibility_flags` runs.
-static SUPPRESSED_OPACITY: AtomicU32 = AtomicU32::new(DEFAULT_SUPPRESSED_OPACITY.to_bits());
 
 /// The opacity a suppressed message renders at (process-wide, like the theme
 /// flag). Read per row by `render::render_message`.
 pub fn suppressed_opacity() -> f32 {
-    f32::from_bits(SUPPRESSED_OPACITY.load(Ordering::Relaxed))
+    runtime().read().unwrap().suppressed_opacity
 }
-
-static SHOW_PINNED_TWITCH: AtomicBool = AtomicBool::new(true);
-static SHOW_PINNED_KICK: AtomicBool = AtomicBool::new(true);
-static SHOW_STATUS_BAR: AtomicBool = AtomicBool::new(true);
-static CHAT_MODES_PLACEMENT: AtomicU8 = AtomicU8::new(ChatModesPlacement::Top as u8);
-static SHOW_TIMESTAMPS_CHAT: AtomicBool = AtomicBool::new(true);
-static SHOW_TIMESTAMPS_EVENTS: AtomicBool = AtomicBool::new(true);
-static SHOW_TIMESTAMPS_MENTIONS: AtomicBool = AtomicBool::new(true);
-static PAUSE_CHAT_ON_HOVER: AtomicBool = AtomicBool::new(false);
-static COMPACT_CHAT: AtomicBool = AtomicBool::new(false);
-static LINK_PREVIEW_MODE: AtomicU8 = AtomicU8::new(LinkPreviewMode::Tooltip as u8);
-static STREAMER_HIDE_THUMBNAILS: AtomicBool = AtomicBool::new(true);
 
 /// How link previews show (off / tooltip / inline; persisted, process-wide).
 pub fn link_preview_mode() -> LinkPreviewMode {
-    match LINK_PREVIEW_MODE.load(Ordering::Relaxed) {
-        x if x == LinkPreviewMode::Off as u8 => LinkPreviewMode::Off,
-        x if x == LinkPreviewMode::Inline as u8 => LinkPreviewMode::Inline,
-        _ => LinkPreviewMode::Tooltip,
-    }
+    runtime().read().unwrap().link_preview_mode
 }
 
 /// Whether link-preview thumbnails should be hidden right now: the persisted
 /// "hide thumbnails" preference AND streamer mode being active. Read at render
 /// time by the tooltip + inline card so they drop the image while live.
 pub fn hide_preview_thumbnails() -> bool {
-    STREAMER_HIDE_THUMBNAILS.load(Ordering::Relaxed) && crate::streamer_mode::is_active()
+    runtime().read().unwrap().streamer_hide_thumbnails && crate::streamer_mode::is_active()
 }
 
 /// Whether hovering the chat log pauses it (persisted, process-wide).
 pub fn pause_chat_on_hover() -> bool {
-    PAUSE_CHAT_ON_HOVER.load(Ordering::Relaxed)
+    runtime().read().unwrap().pause_chat_on_hover
 }
 
 /// Whether chat renders compactly (less vertical gap between messages;
 /// persisted, process-wide). Read per row by `render::render_message`.
 pub fn compact_chat() -> bool {
-    COMPACT_CHAT.load(Ordering::Relaxed)
+    runtime().read().unwrap().compact_chat
 }
 
 /// Whether the live status bar (viewer counts) is enabled (a persisted,
 /// process-wide preference — see [`Settings::apply_visibility_flags`]).
 pub fn show_status_bar() -> bool {
-    SHOW_STATUS_BAR.load(Ordering::Relaxed)
+    runtime().read().unwrap().show_status_bar
 }
 
 /// Where the chat-mode bar sits: off, at the top of the chat panel, or above
 /// the input box (persisted, process-wide).
 pub fn chat_modes_placement() -> ChatModesPlacement {
-    match CHAT_MODES_PLACEMENT.load(Ordering::Relaxed) {
-        x if x == ChatModesPlacement::Off as u8 => ChatModesPlacement::Off,
-        x if x == ChatModesPlacement::Bottom as u8 => ChatModesPlacement::Bottom,
-        _ => ChatModesPlacement::Top,
-    }
+    runtime().read().unwrap().chat_modes_placement
 }
 
 /// Whether message timestamps show in the chat log (persisted, process-wide).
 pub fn show_timestamps_chat() -> bool {
-    SHOW_TIMESTAMPS_CHAT.load(Ordering::Relaxed)
+    runtime().read().unwrap().show_timestamps_chat
 }
 
 /// Whether timestamps show on the events panel's rows (persisted, process-wide).
 pub fn show_timestamps_events() -> bool {
-    SHOW_TIMESTAMPS_EVENTS.load(Ordering::Relaxed)
+    runtime().read().unwrap().show_timestamps_events
 }
 
 /// Whether timestamps show on the mentions panel's rows (persisted, process-wide).
 pub fn show_timestamps_mentions() -> bool {
-    SHOW_TIMESTAMPS_MENTIONS.load(Ordering::Relaxed)
+    runtime().read().unwrap().show_timestamps_mentions
 }
-
-/// The process-wide **global** ignore list (the app-wide `ignored_terms`). The
-/// shared channel models drop matching messages at ingest, so a globally-ignored
-/// message never enters any buffer. Updated live by `BackseaterApp::refresh_ignore`.
-/// Per-tab ignore is separate and applied at render (see `ChatView`).
-static GLOBAL_IGNORE: RwLock<Option<bks_core::IgnoreList>> = RwLock::new(None);
 
 /// Sets the process-wide global ignore list (called on load + after a settings
 /// edit). An empty list means "ignore nothing globally".
 pub fn set_global_ignore(ignore: bks_core::IgnoreList) {
-    *GLOBAL_IGNORE.write().unwrap() = Some(ignore);
+    runtime().write().unwrap().global_ignore = Some(ignore);
 }
 
 /// Whether the message matches the global ignore list (by text or author).
 /// Cheap when nothing is ignored.
 pub fn global_ignored(msg: &bks_core::Message) -> bool {
-    GLOBAL_IGNORE
+    runtime()
         .read()
         .unwrap()
+        .global_ignore
         .as_ref()
         .is_some_and(|i| i.matches_message(msg))
 }
@@ -613,9 +645,10 @@ pub fn global_ignored(msg: &bks_core::Message) -> bool {
 /// process-wide preference — see [`Settings::apply_visibility_flags`]).
 /// Platforms without pins default to hidden.
 pub fn show_pinned(platform: bks_core::Platform) -> bool {
+    let r = runtime().read().unwrap();
     match platform {
-        bks_core::Platform::Twitch => SHOW_PINNED_TWITCH.load(Ordering::Relaxed),
-        bks_core::Platform::Kick => SHOW_PINNED_KICK.load(Ordering::Relaxed),
+        bks_core::Platform::Twitch => r.show_pinned_twitch,
+        bks_core::Platform::Kick => r.show_pinned_kick,
         _ => false,
     }
 }

@@ -14,7 +14,6 @@ mod scale;
 mod suppress;
 mod term_rules;
 mod text;
-mod theme;
 mod time;
 
 pub use emote::{Emote, EmoteTooltip};
@@ -23,7 +22,8 @@ pub use links::{linkify, mentionize};
 pub use mention::{normalize_term, MentionMatcher};
 pub use message::{
     normalize_username, Author, Badge, ChannelId, Color, GifData, LinkData, Message,
-    MessageElement, MessageSource, NamePaint, PaintKind, PaintStop, Platform, ReplyParent,
+    MessageElement, MessageSource, NamePaint, PaintKind, PaintStop, Platform, PlatformCapabilities,
+    ReplyParent,
 };
 pub use scale::{preferred_scale, set_preferred_scale};
 pub use suppress::SuppressList;
@@ -32,5 +32,4 @@ pub use text::{
     channel_login, contains_ci, encode_url_component, format_count, format_count_compact,
     normalize_tiktok_channel, plural, strip_channel,
 };
-pub use theme::{is_dark_theme, set_dark_theme};
 pub use time::{format_duration, parse_duration, parse_rfc3339, reconnect_delay};

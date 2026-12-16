@@ -199,16 +199,14 @@ impl ChatView {
     pub(super) fn picker_tab_emotes(&self, cx: &App) -> Vec<std::sync::Arc<bks_core::Emote>> {
         let model = self.channel.read(cx);
         match self.picker_tab {
-            bks_core::Platform::Kick => model.emotes_kick.iter().cloned().collect(),
-            bks_core::Platform::YouTube => model.emotes_youtube.iter().cloned().collect(),
-            bks_core::Platform::TikTok => model.emotes_tiktok.iter().cloned().collect(),
-            _ => model
-                .emotes_twitch
+            bks_core::Platform::Twitch => model
+                .emotes(bks_core::Platform::Twitch)
                 .iter()
                 .chain(self.personal_emotes.iter())
                 .chain(self.channel_native_emotes.iter())
                 .cloned()
                 .collect(),
+            p => model.emotes(p).to_vec(),
         }
     }
 

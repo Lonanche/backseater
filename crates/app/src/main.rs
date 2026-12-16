@@ -337,12 +337,8 @@ impl BackseaterApp {
         // Apply the persisted 7TV-cosmetics toggle process-wide before any tab
         // connects, so the bridge resolves (or skips) paints/badges accordingly.
         bks_emotes::set_paints_enabled(settings.show_7tv_paints);
-        // Same for the pinned-banner + status-bar visibility the chat views read.
-        settings.apply_visibility_flags();
-        // And the mention-sound master + streamer-mute flags the play path reads.
-        settings.apply_sound_flags();
-        // And the mod-button strip's mode + custom buttons the chat rows read.
-        settings.apply_mod_buttons();
+        // Same for the pinned-banner, status-bar, sound, and mod-button runtime flags.
+        settings.apply_runtime();
         // Apply the persisted color theme to both the kit (window chrome, buttons,
         // settings) and the chat-log palette (via the bks-core flag `render` reads).
         apply_theme(&settings, window, cx);
@@ -2459,7 +2455,7 @@ impl BackseaterApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let logged_in = account.is_some();
-        let icon_url = platform.icon_url().map(SharedString::from);
+        let icon_url = assets::platform_icon_url(platform).map(SharedString::from);
         let name = account.clone().map(SharedString::from);
         let tip = SharedString::from(match &account {
             Some(name) => format!("{}: {}", platform.label(), name),
@@ -2888,10 +2884,10 @@ fn apply_theme(settings: &settings::Settings, window: &mut Window, cx: &mut App)
 /// dark/light-mode flip, so no window needed).
 fn apply_theme_surfaces(settings: &settings::Settings, cx: &mut App) {
     let custom = settings.active_custom_theme();
-    // Flip our own flag first so `render::*` accessors return the new palette,
-    // then install (or clear) any custom palette on top of it.
-    bks_core::set_dark_theme(theme_is_dark(settings));
-    render::set_custom_palette(custom.map(|t| render::Palette::from_custom(custom_colors(t))));
+    render::set_theme(
+        theme_is_dark(settings),
+        custom.map(|t| render::Palette::from_custom(custom_colors(t))),
+    );
 
     // The kit's dark theme uses a near-black (`#0a0a0a`) for `background`/`popover`,
     // which made tooltips, dialogs, dropdowns and other kit surfaces read as flat
@@ -3209,13 +3205,13 @@ struct TipPlatform {
 }
 
 /// A small platform logo for chrome (tooltip headers, the status bar, account
-/// rows) — the real logo when the platform ships one ([`Platform::icon_url`]),
-/// else its brand-colored glyph, at a fixed `size` (chrome, not a font-scaled
-/// chat row).
+/// rows) — the real logo when the platform ships one
+/// ([`crate::assets::platform_icon_url`]), else its brand-colored glyph, at a
+/// fixed `size` (chrome, not a font-scaled chat row).
 pub(crate) fn platform_icon(platform: bks_core::Platform, size: f32) -> gpui::AnyElement {
-    match platform.icon_url() {
+    match assets::platform_icon_url(platform) {
         Some(url) => {
-            let (w, h) = platform.icon_size(size);
+            let (w, h) = assets::platform_icon_size(platform, size);
             img(SharedString::from(url))
                 .h(px(h))
                 .w(px(w))
@@ -3226,7 +3222,7 @@ pub(crate) fn platform_icon(platform: bks_core::Platform, size: f32) -> gpui::An
             .flex_none()
             .font_weight(FontWeight::BOLD)
             .text_color(gpui::rgb(platform.color().to_u32()))
-            .child(SharedString::from(platform.glyph()))
+            .child(SharedString::from(assets::platform_glyph(platform)))
             .into_any_element(),
     }
 }

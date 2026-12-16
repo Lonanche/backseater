@@ -15,7 +15,50 @@ pub enum Platform {
     TikTok,
 }
 
+/// Static capability flags describing what features a platform supports in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformCapabilities {
+    /// Whether chat is receive-only (no outbound message sending supported).
+    pub read_only: bool,
+    /// Whether the platform supports replying to specific messages.
+    pub supports_replies: bool,
+    /// Whether moderation actions (timeout/ban/delete) are supported.
+    pub supports_moderation: bool,
+    /// Whether pinned message banners are emitted/supported.
+    pub supports_pins: bool,
+}
+
 impl Platform {
+    /// Static capability flags for this platform.
+    pub const fn capabilities(self) -> PlatformCapabilities {
+        match self {
+            Platform::Twitch => PlatformCapabilities {
+                read_only: false,
+                supports_replies: true,
+                supports_moderation: true,
+                supports_pins: true,
+            },
+            Platform::Kick => PlatformCapabilities {
+                read_only: false,
+                supports_replies: true,
+                supports_moderation: true,
+                supports_pins: true,
+            },
+            Platform::YouTube => PlatformCapabilities {
+                read_only: false,
+                supports_replies: false,
+                supports_moderation: true,
+                supports_pins: false,
+            },
+            Platform::TikTok => PlatformCapabilities {
+                read_only: true,
+                supports_replies: false,
+                supports_moderation: false,
+                supports_pins: false,
+            },
+        }
+    }
+
     /// A short label for the platform, e.g. for tooltips or the channel header.
     pub fn label(self) -> &'static str {
         match self {
@@ -23,73 +66,6 @@ impl Platform {
             Platform::Kick => "Kick",
             Platform::YouTube => "YouTube",
             Platform::TikTok => "TikTok",
-        }
-    }
-
-    /// The platform's logo image, shown as an icon before each message — an app
-    /// **asset path** (served by the UI's `AssetSource`, a small bundled raster),
-    /// not a URL. `None` for platforms without one yet — the UI falls back to
-    /// [`glyph`](Self::glyph). We bundle a small PNG rather than fetch the logo SVG:
-    /// gpui rasterizes an `img()` SVG at its huge intrinsic size (the Twitch logo →
-    /// ~105 MB decoded for a 16px icon). TikTok's SVG is only 24px square.
-    pub fn icon_url(self) -> Option<&'static str> {
-        match self {
-            Platform::Twitch => Some("twitch/twitch.png"),
-            Platform::Kick => Some("kick/kick.png"),
-            Platform::YouTube => Some("youtube/youtube.png"),
-            Platform::TikTok => Some("tiktok/tiktok.svg"),
-        }
-    }
-
-    /// The logo's display size `(w, h)` for a nominal square icon size: each
-    /// bundled asset keeps its natural aspect instead of being stretched into a
-    /// square (Twitch is 55×64, YouTube's play button 57×41), and each is
-    /// optically balanced so their visual mass matches — the wide YouTube logo
-    /// runs a touch shorter, the full-bleed Kick square a touch smaller than
-    /// the tight-cropped Twitch glyph.
-    pub fn icon_size(self, nominal: f32) -> (f32, f32) {
-        match self {
-            Platform::Twitch => (nominal * 55.0 / 64.0, nominal),
-            Platform::Kick => (nominal * 0.92, nominal * 0.92),
-            Platform::YouTube => {
-                let h = nominal * 0.84;
-                (h * 57.0 / 41.0, h)
-            }
-            _ => (nominal, nominal),
-        }
-    }
-
-    /// The width of the fixed slot chat rows reserve for the platform logo: the
-    /// widest platform's display width at this nominal size. Logos of different
-    /// aspects center inside equal space, so the timestamp after the icon
-    /// starts at the same x on every row no matter the platform.
-    pub fn icon_slot_width(nominal: f32) -> f32 {
-        // icon_size is linear in `nominal`, so the widest platform's factor is
-        // a constant — computed once, not re-folded per chat row per frame.
-        static FACTOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-        nominal
-            * FACTOR.get_or_init(|| {
-                [
-                    Platform::Twitch,
-                    Platform::Kick,
-                    Platform::YouTube,
-                    Platform::TikTok,
-                ]
-                .into_iter()
-                .map(|p| p.icon_size(1.0).0)
-                .fold(0.0, f32::max)
-            })
-    }
-
-    /// A single-character glyph marking a message's source. Used as the icon when
-    /// [`icon_url`](Self::icon_url) has no logo. Kept here (not in the UI) so each
-    /// platform defines its own indicator.
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Platform::Twitch => "T",
-            Platform::Kick => "K",
-            Platform::YouTube => "Y",
-            Platform::TikTok => "♪",
         }
     }
 

@@ -1,7 +1,7 @@
 //! Streamer mode: hides privacy-sensitive UI (usercard avatars, for now) while
 //! you're live, so leaked personal info can't end up on stream.
 //!
-//! Whether it's *active* is a process-wide flag (like `bks_core::is_dark_theme`)
+//! Whether it's *active* is a process-wide flag (like [`crate::render::palette`])
 //! so render code anywhere can check it without threading state. What drives the
 //! flag is the persisted [`StreamerModeChoice`](crate::settings::StreamerModeChoice):
 //! forced on, forced off, or Auto — active while a known broadcast app (OBS etc.)

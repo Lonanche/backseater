@@ -158,23 +158,26 @@ const LIGHT: Palette = Palette {
 /// A user-defined custom palette, when a custom theme is active. `None` means a
 /// built-in (dark/light) theme is selected and [`palette`] falls back to the flag.
 /// Set from `main.rs::apply_theme`; read on every render, so a plain lock is fine.
-static CUSTOM_PALETTE: std::sync::RwLock<Option<Palette>> = std::sync::RwLock::new(None);
+static THEME_STATE: std::sync::RwLock<(bool, Option<Palette>)> =
+    std::sync::RwLock::new((true, None));
 
-/// Installs a user-defined palette as the active theme. Pass `None` to clear it
-/// and fall back to the built-in dark/light flag.
-pub fn set_custom_palette(p: Option<Palette>) {
-    *CUSTOM_PALETTE.write().unwrap() = p;
+/// Updates the process-wide dark/light flag and optional custom palette.
+pub fn set_theme(dark: bool, custom: Option<Palette>) {
+    *THEME_STATE.write().unwrap() = (dark, custom);
 }
 
-/// The active chat palette. A user-defined custom theme (set via
-/// [`set_custom_palette`]) wins; otherwise it's selected by the process-wide
-/// dark/light flag. Crate-visible so the pinned banner (built in `chatview.rs`)
-/// shares the log's event tint.
+/// Returns whether the active theme uses dark surface semantics.
+///
+/// The active chat palette. A user-defined custom theme (set via [`set_theme`])
+/// wins; otherwise it's selected by the process-wide dark/light flag.
+/// Crate-visible so the pinned banner (built in `chatview.rs`) shares the log's
+/// event tint.
 pub(crate) fn palette() -> Palette {
-    if let Some(p) = *CUSTOM_PALETTE.read().unwrap() {
+    let (dark, custom) = *THEME_STATE.read().unwrap();
+    if let Some(p) = custom {
         return p;
     }
-    if bks_core::is_dark_theme() {
+    if dark {
         DARK
     } else {
         LIGHT
@@ -731,7 +734,7 @@ const LINE_HEIGHT_FALLBACK: f32 = 1.35;
 
 /// Vertical metrics of the active UI font, as per-em ratios ×1000 (atomics so
 /// the render path reads them lock-free — same process-wide pattern as
-/// `bks_core::is_dark_theme`). Published by `main.rs::apply_font` at launch and
+/// [`palette`]). Published by `main.rs::apply_font` at launch and
 /// on every font change; the defaults are Segoe UI's metrics in case anything
 /// renders before the first publish.
 static FONT_ASCENT: AtomicU32 = AtomicU32::new(1079);
@@ -832,17 +835,18 @@ fn image_line_box(scale: Scale, image_h: f32) -> gpui::Div {
 }
 
 /// The platform indicator shown before each message, already in its line box:
-/// the platform's real logo when it has one ([`Platform::icon_url`]), otherwise
-/// a brand-colored glyph. Sized from the row's [`Scale`] so it tracks the font.
+/// the platform's real logo when it has one
+/// ([`crate::assets::platform_icon_url`]), otherwise a brand-colored glyph.
+/// Sized from the row's [`Scale`] so it tracks the font.
 fn platform_badge(platform: Platform, scale: Scale) -> gpui::Div {
     // All platforms share one fixed-width slot (the widest logo's width at this
     // scale) with the logo centered inside, so the timestamp after the icon
     // starts at the same x on every row regardless of which platform's logo
     // (they differ in aspect) precedes it.
-    let slot = px(Platform::icon_slot_width(scale.icon));
-    match platform.icon_url() {
+    let slot = px(crate::assets::platform_icon_slot_width(scale.icon));
+    match crate::assets::platform_icon_url(platform) {
         Some(url) => {
-            let (w, h) = platform.icon_size(scale.icon);
+            let (w, h) = crate::assets::platform_icon_size(platform, scale.icon);
             image_line_box(scale, h).w(slot).justify_center().child(
                 img(SharedString::from(url))
                     .id(SharedString::from(platform.label()))
@@ -856,7 +860,7 @@ fn platform_badge(platform: Platform, scale: Scale) -> gpui::Div {
                 .text_size(px(scale.small))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(platform.color().to_u32()))
-                .child(SharedString::from(platform.glyph())),
+                .child(SharedString::from(crate::assets::platform_glyph(platform))),
         ),
     }
 }

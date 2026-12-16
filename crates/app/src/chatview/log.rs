@@ -27,11 +27,11 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{h_flex, v_flex, ActiveTheme};
 
-use super::{
+use super::popups::{
     mention_click_for, mention_click_for_platform, mod_click_for, name_click_for,
     name_right_click_for, pin_click_for, reply_click_for, row_menu_click_for, thread_click_for,
-    ChatView, EmotePopup, Row,
 };
+use super::{ChatView, EmotePopup, Row};
 use crate::channel_store::ChannelModel;
 use crate::{render, ORDINAL_STRIDE, SCROLLBAR_WIDTH};
 use bks_core::Message;

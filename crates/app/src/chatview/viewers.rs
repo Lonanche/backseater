@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::input::Input;
 
 pub(super) struct ViewerListView {
     host: gpui::WeakEntity<ChatView>,

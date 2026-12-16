@@ -1325,9 +1325,10 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
 async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, session: Session) {
     let emote_providers = youtube_providers();
     let mut login = session.subscribe();
-    let mut last_yt_id = login.borrow_and_update().youtube_channel_id.clone();
+    let initial_login = login.borrow_and_update().clone();
+    let mut last_yt_gen = initial_login.youtube_generation;
     let mut mod_status = YoutubeModStatus::default();
-    if let Some(status) = mod_status.login_changed(last_yt_id.clone()) {
+    if let Some(status) = mod_status.login_changed(initial_login.youtube_channel_id) {
         if tx.send(status).await.is_err() {
             return;
         }
@@ -1378,13 +1379,14 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                 if changed.is_err() {
                     break;
                 }
-                let me = login.borrow_and_update().youtube_channel_id.clone();
+                let now = login.borrow_and_update().clone();
                 // Ignore unrelated Twitch/Kick login changes so they don't
                 // restart YouTube feeds or clear owner/mod state.
-                if me == last_yt_id {
+                if now.youtube_generation == last_yt_gen {
                     continue;
                 }
-                last_yt_id = me.clone();
+                last_yt_gen = now.youtube_generation;
+                let me = now.youtube_channel_id;
                 // A different (or no) account: drop the feed bound to the old one.
                 official.stop(&channel, &tx).await;
                 official.reset();

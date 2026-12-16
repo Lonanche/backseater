@@ -402,7 +402,8 @@ impl UserCardView {
             !(twitch && crate::session::twitch_scope_missing(commands::SCOPE_MODERATORS));
         let can_grant_vip = !(twitch && crate::session::twitch_scope_missing(commands::SCOPE_VIPS));
         let show_roles = !is_broadcaster
-            && self.channel.read(cx).twitch_broadcaster
+            && twitch
+            && self.channel.read(cx).is_broadcaster(Platform::Twitch)
             && (can_grant_mod || can_grant_vip);
         let login = card.login.clone();
 

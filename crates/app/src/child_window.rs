@@ -3,10 +3,38 @@
 
 use gpui::prelude::*;
 use gpui::{
-    point, AnyWindowHandle, App, Bounds, DisplayId, Entity, Pixels, Size, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+    div, point, AnyWindowHandle, App, Bounds, DisplayId, Entity, FocusHandle, Global, KeyBinding,
+    Pixels, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use gpui_component::Root;
+
+gpui::actions!(child_window, [CloseWindow]);
+
+struct ChildWindowKeymapInstalled;
+impl Global for ChildWindowKeymapInstalled {}
+
+fn ensure_keybindings(cx: &mut App) {
+    if !cx.has_global::<ChildWindowKeymapInstalled>() {
+        cx.set_global(ChildWindowKeymapInstalled);
+        cx.bind_keys([KeyBinding::new("escape", CloseWindow, Some("ChildWindow"))]);
+    }
+}
+
+struct ChildWindowShell<V: Render + 'static> {
+    view: Entity<V>,
+    focus_handle: FocusHandle,
+}
+
+impl<V: Render + 'static> Render for ChildWindowShell<V> {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("ChildWindow")
+            .track_focus(&self.focus_handle)
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .size_full()
+            .child(self.view.clone())
+    }
+}
 
 /// The parent window's screen bounds and display id, used to position a child
 /// window over it (see [`open_owned`] for why the display id must travel along). A
@@ -71,6 +99,7 @@ pub fn open_owned<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut gpui::Context<V>) -> V,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, Entity<V>)> {
+    ensure_keybindings(cx);
     let (parent_bounds, parent_display) = parent_bounds(parent, cx);
     let bounds = persist
         .and_then(|key| crate::window_state::child_bounds(key, cx))
@@ -90,17 +119,6 @@ pub fn open_owned<V: Render + 'static>(
         },
         |window, cx| {
             let view = cx.new(|cx| {
-                let target = window.window_handle();
-                cx.observe_keystrokes(move |_, ev, window, _| {
-                    if window.window_handle() == target
-                        && ev.keystroke.key == "escape"
-                        && !ev.keystroke.modifiers.modified()
-                        && ev.action.is_none()
-                    {
-                        window.remove_window();
-                    }
-                })
-                .detach();
                 if let Some(key) = persist {
                     cx.observe_window_bounds(window, move |_, window, cx| {
                         crate::window_state::child_changed(
@@ -114,8 +132,73 @@ pub fn open_owned<V: Render + 'static>(
                 build(window, cx)
             });
             content = Some(view.clone());
-            cx.new(|cx| Root::new(view, window, cx))
+            let focus_handle = cx.focus_handle();
+            if window.focused(cx).is_none() {
+                window.focus(&focus_handle, cx);
+            }
+            let shell = cx.new(|_| ChildWindowShell { view, focus_handle });
+            cx.new(|cx| Root::new(shell, window, cx))
         },
     )?;
     Ok((handle.into(), content.expect("window content initialized")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{px, TestAppContext, VisualTestContext};
+
+    struct DummyView;
+    impl Render for DummyView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+        }
+    }
+
+    #[gpui::test]
+    async fn escape_closes_owned_child_window_only(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let parent = cx.add_window(|window, cx| {
+            let view = cx.new(|_| DummyView);
+            Root::new(view, window, cx)
+        });
+        let (child_handle, _) = cx
+            .update(|cx| {
+                open_owned(
+                    "Child",
+                    gpui::size(px(300.), px(200.)),
+                    gpui::size(px(200.), px(150.)),
+                    parent.into(),
+                    None,
+                    |_, _| DummyView,
+                    cx,
+                )
+            })
+            .unwrap();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 2);
+
+        let mut parent_visual = VisualTestContext::from_window(parent.into(), cx);
+        parent_visual.update(|window, cx| window.draw(cx).clear());
+        parent_visual.simulate_keystrokes("escape");
+        parent_visual.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            2,
+            "Escape on a non-child window must not close the child window"
+        );
+
+        let mut child_visual = VisualTestContext::from_window(child_handle, cx);
+        child_visual.update(|window, cx| window.draw(cx).clear());
+        child_visual.simulate_keystrokes("escape");
+        child_visual.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "Escape in the child window should trigger CloseWindow"
+        );
+    }
 }

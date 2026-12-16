@@ -119,6 +119,16 @@ impl ChannelKey {
         }
     }
 
+    /// Builds a normalized [`ChannelKey`] from a tab configuration.
+    pub fn from_tab(tab: &crate::tabs::TabConfig) -> Self {
+        Self::new(
+            tab.channel(Platform::Twitch),
+            tab.channel(Platform::Kick),
+            tab.channel(Platform::YouTube),
+            tab.channel(Platform::TikTok),
+        )
+    }
+
     /// A key with no channels at all — an unconfigured tab, never shared.
     fn is_empty(&self) -> bool {
         self.twitch.is_empty()
@@ -254,6 +264,13 @@ fn borrowed_message(row: &Row) -> Option<&Message> {
     }
 }
 
+/// Moderation roles the logged-in user holds for a channel on a platform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModRole {
+    pub moderator: bool,
+    pub broadcaster: bool,
+}
+
 /// One channel's shared model: the message buffer + connection + per-channel state.
 pub struct ChannelModel {
     /// The canonical row buffer, shared by every view. Holds *all* messages
@@ -318,24 +335,9 @@ pub struct ChannelModel {
     /// composer); a platform with nothing restricted has no entry.
     pub chat_modes: HashMap<Platform, bks_platform::ChatModes>,
     /// Picker emote sets per platform (channel 7TV + native).
-    pub emotes_twitch: Arc<[Arc<bks_core::Emote>]>,
-    pub emotes_kick: Arc<[Arc<bks_core::Emote>]>,
-    pub emotes_youtube: Arc<[Arc<bks_core::Emote>]>,
-    pub emotes_tiktok: Arc<[Arc<bks_core::Emote>]>,
-    /// Whether the logged-in user moderates the Twitch channel (gates usercard
-    /// mod actions).
-    pub twitch_mod: bool,
-    /// Whether the logged-in user owns the Twitch channel. Only the broadcaster
-    /// can grant/revoke mod + VIP, so those buttons gate on this, not `twitch_mod`.
-    pub twitch_broadcaster: bool,
-    /// Whether the logged-in user moderates the Kick channel. Resolved by the
-    /// controller (own-usercard lookup at connect/login, refreshed from our own
-    /// messages' badges) and delivered as `ModStatus`, like Twitch's USERSTATE.
-    pub kick_mod: bool,
-    /// Whether the YouTube login moderates / owns this chat — learned from the
-    /// account's own messages' role badges (and the owner channel id).
-    pub youtube_mod: bool,
-    pub youtube_broadcaster: bool,
+    pub emotes: HashMap<Platform, Arc<[Arc<bks_core::Emote>]>>,
+    /// Per-platform moderation and broadcaster roles for the logged-in account.
+    pub mod_roles: HashMap<Platform, ModRole>,
     /// Platforms whose rich moderator feed (Twitch EventSub) is live — suppresses
     /// the generic ban/timeout notice fallback.
     pub rich_mod_feed: HashSet<Platform>,
@@ -395,15 +397,16 @@ impl ChannelModel {
     /// Whether the logged-in user can moderate (pin/ban/timeout) on `platform`.
     /// Both flags hold real mod status: Twitch from IRC USERSTATE, Kick from the
     /// controller's own-usercard lookup (+ our own messages' badges) — see the
-    /// field docs. The one place this predicate lives, so adding a platform
-    /// touches one arm.
+    /// Returns the cached picker emotes for `platform` (empty slice if none yet).
+    pub fn emotes(&self, platform: Platform) -> &[Arc<bks_core::Emote>] {
+        self.emotes.get(&platform).map(Arc::as_ref).unwrap_or(&[])
+    }
+
+    /// Whether the logged-in user moderates `platform`'s channel.
     pub fn can_moderate(&self, platform: Platform) -> bool {
-        match platform {
-            Platform::Twitch => self.twitch_mod,
-            Platform::Kick => self.kick_mod,
-            Platform::YouTube => self.youtube_mod,
-            _ => false,
-        }
+        self.mod_roles
+            .get(&platform)
+            .is_some_and(|role| role.moderator)
     }
 
     /// The platforms of this channel the logged-in user can moderate, in a
@@ -431,10 +434,11 @@ impl ChannelModel {
     /// badge; Kick = the login matching the channel slug.
     pub fn is_broadcaster(&self, platform: Platform) -> bool {
         match platform {
-            Platform::Twitch => self.twitch_broadcaster,
             Platform::Kick => self.controller.kick_is_broadcaster(),
-            Platform::YouTube => self.youtube_broadcaster,
-            _ => false,
+            _ => self
+                .mod_roles
+                .get(&platform)
+                .is_some_and(|role| role.broadcaster),
         }
     }
 
@@ -1126,27 +1130,24 @@ impl ChannelModel {
                 // Only a real flip re-measures the log (`RowsChanged` remeasures every
                 // view's list) — Kick re-asserts this from each of our own
                 // messages, and Twitch on every reconnect.
-                let changed = match platform {
-                    Platform::Twitch => {
-                        let changed =
-                            self.twitch_mod != is_mod || self.twitch_broadcaster != is_broadcaster;
-                        self.twitch_mod = is_mod;
-                        self.twitch_broadcaster = is_broadcaster;
-                        changed
-                    }
-                    Platform::Kick => {
-                        let changed = self.kick_mod != is_mod;
-                        self.kick_mod = is_mod;
-                        changed
-                    }
-                    Platform::YouTube => {
-                        let changed = self.youtube_mod != is_mod
-                            || self.youtube_broadcaster != is_broadcaster;
-                        self.youtube_mod = is_mod;
-                        self.youtube_broadcaster = is_broadcaster;
-                        changed
-                    }
-                    _ => false,
+                let changed = if matches!(
+                    platform,
+                    Platform::Twitch | Platform::Kick | Platform::YouTube
+                ) {
+                    let role = self.mod_roles.entry(platform).or_default();
+                    let next = ModRole {
+                        moderator: is_mod,
+                        broadcaster: if platform == Platform::Kick {
+                            role.broadcaster
+                        } else {
+                            is_broadcaster
+                        },
+                    };
+                    let changed = *role != next;
+                    *role = next;
+                    changed
+                } else {
+                    false
                 };
                 if changed {
                     cx.emit(ChannelEvent::RowsChanged(RowChange::All));
@@ -1266,12 +1267,7 @@ impl ChannelModel {
                 }
             }
             ChatEvent::Emotes { platform, emotes } => {
-                match platform {
-                    Platform::Kick => self.emotes_kick = emotes,
-                    Platform::YouTube => self.emotes_youtube = emotes,
-                    Platform::TikTok => self.emotes_tiktok = emotes,
-                    _ => self.emotes_twitch = emotes,
-                }
+                self.emotes.insert(platform, emotes);
                 cx.emit(ChannelEvent::EmotesChanged);
             }
             ChatEvent::Cosmetics(ev) => {
@@ -1525,15 +1521,8 @@ fn model_from_connection(
             live_status: HashMap::new(),
             viewer_counts: HashMap::new(),
             chat_modes: HashMap::new(),
-            emotes_twitch: Arc::from([]),
-            emotes_kick: Arc::from([]),
-            emotes_youtube: Arc::from([]),
-            emotes_tiktok: Arc::from([]),
-            twitch_mod: false,
-            twitch_broadcaster: false,
-            kick_mod: false,
-            youtube_mod: false,
-            youtube_broadcaster: false,
+            emotes: HashMap::new(),
+            mod_roles: HashMap::new(),
             // Kick's connector always posts its own rich ban/timeout/unban notices
             // (`kick/connector.rs`), so it's a "rich mod feed" from the start —
             // seeded here so the generic-notice suppression below needn't name it.

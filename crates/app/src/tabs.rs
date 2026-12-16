@@ -413,20 +413,45 @@ impl TabConfig {
         }
     }
 
-    /// Whether this tab has at least one channel to connect to.
-    pub fn has_channel(&self) -> bool {
-        !self.twitch_channel.trim().is_empty()
-            || !self.kick_channel.trim().is_empty()
-            || !self.youtube_channel.trim().is_empty()
-            || !self.tiktok_channel.trim().is_empty()
+    /// Returns the configured channel string for `platform`.
+    pub fn channel(&self, platform: bks_core::Platform) -> &str {
+        match platform {
+            bks_core::Platform::Twitch => &self.twitch_channel,
+            bks_core::Platform::Kick => &self.kick_channel,
+            bks_core::Platform::YouTube => &self.youtube_channel,
+            bks_core::Platform::TikTok => &self.tiktok_channel,
+        }
     }
 
-    /// A tab with no platform we can send to (TikTok-only today).
+    /// Whether this tab has at least one channel to connect to.
+    pub fn has_channel(&self) -> bool {
+        [
+            bks_core::Platform::Twitch,
+            bks_core::Platform::Kick,
+            bks_core::Platform::YouTube,
+            bks_core::Platform::TikTok,
+        ]
+        .into_iter()
+        .any(|p| !self.channel(p).trim().is_empty())
+    }
+
+    /// A tab with no platform we can send to (e.g. TikTok-only).
     pub fn read_only(&self) -> bool {
-        self.has_channel()
-            && self.twitch_channel.trim().is_empty()
-            && self.kick_channel.trim().is_empty()
-            && self.youtube_channel.trim().is_empty()
+        let mut any = false;
+        for p in [
+            bks_core::Platform::Twitch,
+            bks_core::Platform::Kick,
+            bks_core::Platform::YouTube,
+            bks_core::Platform::TikTok,
+        ] {
+            if !self.channel(p).trim().is_empty() {
+                any = true;
+                if !p.capabilities().read_only {
+                    return false;
+                }
+            }
+        }
+        any
     }
 
     /// The label to show on the tab: the user's name if set, else the

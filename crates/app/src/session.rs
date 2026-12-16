@@ -15,6 +15,7 @@
 //! falls back to an anonymous read connection (chat still flows, sending is
 //! disabled) until login returns.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use bks_auth::twitch::ScopeChoice;
@@ -76,6 +77,8 @@ pub struct LoginState {
     /// chat authors to learn whether the account moderates a chat.
     pub youtube_channel_id: Option<String>,
     pub twitch_generation: u64,
+    pub kick_generation: u64,
+    pub youtube_generation: u64,
 }
 
 impl LoginState {
@@ -106,8 +109,10 @@ struct State {
     /// Credentials for the EventSub moderator feed (token + granted scopes) —
     /// what a tab passes to `run_twitch` so it can subscribe as this user.
     twitch_eventsub: Option<EventsubAuth>,
+    kick_generation: u64,
     kick_actions: Option<Arc<KickActions>>,
     kick_login: Option<String>,
+    youtube_generation: u64,
     youtube_actions: Option<Arc<YoutubeActions>>,
     /// (channel title, channel id) of the YouTube login.
     youtube_account: Option<(String, String)>,
@@ -121,9 +126,16 @@ impl State {
             youtube: self.youtube_account.as_ref().map(|(name, _)| name.clone()),
             youtube_channel_id: self.youtube_account.as_ref().map(|(_, id)| id.clone()),
             twitch_generation: self.twitch_generation,
+            kick_generation: self.kick_generation,
+            youtube_generation: self.youtube_generation,
         }
     }
 }
+
+/// Serializes disk read-modify-write for Kick token refreshes vs. login/logout.
+static KICK_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes disk read-modify-write for YouTube token refreshes vs. login/logout.
+static YOUTUBE_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shared, app-wide login. Clone is cheap (`Arc`/`Handle`/`watch`).
 #[derive(Clone)]
@@ -134,6 +146,8 @@ pub struct Session {
     changes: watch::Sender<LoginState>,
     /// Built-in/overridable Twitch app id (Twitch needs no secret).
     twitch_client_id: String,
+    kick_gen: Arc<AtomicU64>,
+    youtube_gen: Arc<AtomicU64>,
 }
 
 impl Session {
@@ -145,6 +159,8 @@ impl Session {
             rt: Handle::current(),
             changes,
             twitch_client_id: "test-client".into(),
+            kick_gen: Arc::new(AtomicU64::new(0)),
+            youtube_gen: Arc::new(AtomicU64::new(0)),
         }
     }
     /// Builds the session, synchronously loading any saved logins so tabs connect
@@ -152,6 +168,8 @@ impl Session {
     /// race at startup).
     pub fn new(rt: Handle, twitch_client_id: String) -> Self {
         let mut state = State::default();
+        let kick_gen = Arc::new(AtomicU64::new(0));
+        let youtube_gen = Arc::new(AtomicU64::new(0));
         if let Ok(Some(creds)) = bks_auth::twitch::load() {
             set_twitch_scopes(Some(&creds.scopes));
             state.twitch_auth = Some(TwitchAuth {
@@ -171,11 +189,25 @@ impl Session {
             )));
         }
         if let Ok(Some(creds)) = bks_auth::kick::load() {
-            state.kick_actions = Some(Arc::new(kick_actions(&creds, rt.clone())));
+            state.kick_generation = 1;
+            kick_gen.store(1, Ordering::Release);
+            state.kick_actions = Some(Arc::new(kick_actions(
+                &creds,
+                rt.clone(),
+                Arc::clone(&kick_gen),
+                state.kick_generation,
+            )));
             state.kick_login = Some(creds.username);
         }
         if let Ok(Some(creds)) = bks_auth::youtube::load() {
-            state.youtube_actions = Some(Arc::new(youtube_actions(&creds, rt.clone())));
+            state.youtube_generation = 1;
+            youtube_gen.store(1, Ordering::Release);
+            state.youtube_actions = Some(Arc::new(youtube_actions(
+                &creds,
+                rt.clone(),
+                Arc::clone(&youtube_gen),
+                state.youtube_generation,
+            )));
             state.youtube_account = Some((creds.channel_title, creds.channel_id));
         }
 
@@ -185,6 +217,8 @@ impl Session {
             rt,
             changes,
             twitch_client_id,
+            kick_gen,
+            youtube_gen,
         }
     }
 
@@ -255,10 +289,14 @@ impl Session {
                 }
             };
             let save_creds = creds.clone();
-            if let Err(err) =
-                tokio::task::spawn_blocking(move || bks_auth::youtube::save(&save_creds))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                let _guard = YOUTUBE_PERSIST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                bks_auth::youtube::save(&save_creds)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
             {
                 let _ = events
                     .send(ChatEvent::Error(format!(
@@ -266,21 +304,29 @@ impl Session {
                     )))
                     .await;
             }
-            let actions = Arc::new(youtube_actions(&creds, this.rt.clone()));
-            let title = creds.channel_title.clone();
-            {
-                let mut s = this.state.lock().await;
-                s.youtube_actions = Some(actions);
-                s.youtube_account = Some((creds.channel_title, creds.channel_id));
-                this.publish_locked(&s, &format!("logged in to YouTube as {title}"));
-            }
+            this.apply_youtube(creds).await;
         });
     }
 
     pub fn youtube_logout(&self) {
         let this = self.clone();
         self.rt.spawn(async move {
+            // Bump generation and clear active state BEFORE clearing disk storage so
+            // any in-flight token refresh either finishes before `load()+clear()` (and
+            // gets revoked) or observes the generation change under `YOUTUBE_PERSIST_LOCK`.
+            {
+                let mut s = this.state.lock().await;
+                s.youtube_actions = None;
+                s.youtube_account = None;
+                s.youtube_generation += 1;
+                this.youtube_gen
+                    .store(s.youtube_generation, Ordering::Release);
+                this.publish_locked(&s, "logged out of YouTube");
+            }
             let stored = tokio::task::spawn_blocking(|| {
+                let _guard = YOUTUBE_PERSIST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let stored = bks_auth::youtube::load().ok().flatten();
                 let _ = bks_auth::youtube::clear();
                 stored
@@ -288,12 +334,6 @@ impl Session {
             .await
             .ok()
             .flatten();
-            {
-                let mut s = this.state.lock().await;
-                s.youtube_actions = None;
-                s.youtube_account = None;
-                this.publish_locked(&s, "logged out of YouTube");
-            }
             if let Some(creds) = stored {
                 bks_auth::youtube::revoke(&creds).await;
             }
@@ -372,9 +412,12 @@ impl Session {
                 }
             };
             let save_creds = creds.clone();
-            if let Err(err) = tokio::task::spawn_blocking(move || bks_auth::kick::save(&save_creds))
-                .await
-                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                bks_auth::kick::save(&save_creds)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
             {
                 let _ = events
                     .send(ChatEvent::Error(format!(
@@ -389,13 +432,21 @@ impl Session {
     pub fn kick_logout(&self) {
         let this = self.clone();
         self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(bks_auth::kick::clear).await;
+            // Invalidate the generation before clearing stored tokens so a racing
+            // background refresh cannot re-write cleared credentials.
             {
                 let mut s = this.state.lock().await;
                 s.kick_actions = None;
                 s.kick_login = None;
+                s.kick_generation += 1;
+                this.kick_gen.store(s.kick_generation, Ordering::Release);
                 this.publish_locked(&s, "logged out of Kick");
             }
+            let _ = tokio::task::spawn_blocking(|| {
+                let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                bks_auth::kick::clear()
+            })
+            .await;
         });
     }
 
@@ -432,13 +483,36 @@ impl Session {
     }
 
     async fn apply_kick(&self, creds: bks_auth::kick::Credentials) {
-        let actions = Arc::new(kick_actions(&creds, self.rt.clone()));
-        {
-            let mut s = self.state.lock().await;
-            s.kick_actions = Some(actions);
-            s.kick_login = Some(creds.username.clone());
-            self.publish_locked(&s, &format!("logged in to Kick as {}", creds.username));
-        }
+        let mut s = self.state.lock().await;
+        s.kick_generation += 1;
+        let generation = s.kick_generation;
+        self.kick_gen.store(generation, Ordering::Release);
+        let actions = Arc::new(kick_actions(
+            &creds,
+            self.rt.clone(),
+            Arc::clone(&self.kick_gen),
+            generation,
+        ));
+        s.kick_actions = Some(actions);
+        s.kick_login = Some(creds.username.clone());
+        self.publish_locked(&s, &format!("logged in to Kick as {}", creds.username));
+    }
+
+    async fn apply_youtube(&self, creds: bks_auth::youtube::Credentials) {
+        let mut s = self.state.lock().await;
+        s.youtube_generation += 1;
+        let generation = s.youtube_generation;
+        self.youtube_gen.store(generation, Ordering::Release);
+        let actions = Arc::new(youtube_actions(
+            &creds,
+            self.rt.clone(),
+            Arc::clone(&self.youtube_gen),
+            generation,
+        ));
+        let title = creds.channel_title.clone();
+        s.youtube_actions = Some(actions);
+        s.youtube_account = Some((creds.channel_title, creds.channel_id));
+        self.publish_locked(&s, &format!("logged in to YouTube as {title}"));
     }
 
     /// Pushes the new login snapshot to subscribers while the caller holds
@@ -455,41 +529,88 @@ fn this_publish_locked(changes: &watch::Sender<LoginState>, state: &State, notic
 
 /// Builds a refresh-aware [`KickActions`] from saved credentials (carrying the
 /// refresh token + broker so it can renew an expired access token on a 401).
-fn kick_actions(creds: &bks_auth::kick::Credentials, rt: Handle) -> KickActions {
+fn kick_actions(
+    creds: &bks_auth::kick::Credentials,
+    rt: Handle,
+    kick_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) -> KickActions {
     KickActions::new(
         creds.access_token.clone(),
         creds.refresh_token.clone(),
         creds.broker_url.clone(),
     )
-    .with_on_refreshed(persist_refreshed_kick(creds.user_id.clone(), rt))
+    .with_on_refreshed(persist_refreshed_kick(
+        creds.user_id.clone(),
+        rt,
+        kick_gen,
+        expected_gen,
+    ))
+}
+
+/// Returns true only when the stored account matches and no logout/re-login has
+/// invalidated `expected_gen`.
+fn refresh_still_valid(
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
+    stored_id: &str,
+    expected_id: &str,
+) -> bool {
+    gen_counter.load(Ordering::Acquire) == expected_gen && stored_id == expected_id
 }
 
 /// The callback the actions invoke after refreshing their token: merge the rotated
 /// `(access, refresh)` tokens into the stored Kick credentials and re-save them
-/// off the Tokio async worker thread, verifying `user_id` so a refresh racing a
-/// logout/account-switch cannot overwrite a different user's credentials.
-fn persist_refreshed_kick(expected_user_id: String, rt: Handle) -> bks_kick::OnRefreshed {
+/// off the Tokio async worker thread, verifying both session generation and
+/// `user_id` under [`KICK_PERSIST_LOCK`] so a refresh racing a logout/account-switch
+/// cannot overwrite cleared or different credentials.
+fn persist_refreshed_kick(
+    expected_user_id: String,
+    rt: Handle,
+    kick_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) -> bks_kick::OnRefreshed {
     Arc::new(move |access_token: String, refresh_token: String| {
         let expected_user_id = expected_user_id.clone();
-        rt.spawn_blocking(move || match bks_auth::kick::load() {
-            Ok(Some(mut creds)) if creds.user_id == expected_user_id => {
-                creds.access_token = access_token;
-                creds.refresh_token = refresh_token;
-                if let Err(err) = bks_auth::kick::save(&creds) {
-                    tracing::warn!("could not persist refreshed Kick token: {err:#}");
+        let kick_gen = Arc::clone(&kick_gen);
+        rt.spawn_blocking(move || {
+            let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if kick_gen.load(Ordering::Acquire) != expected_gen {
+                tracing::debug!("skipping Kick refresh persist: session generation changed");
+                return;
+            }
+            match bks_auth::kick::load() {
+                Ok(Some(mut creds))
+                    if refresh_still_valid(
+                        &kick_gen,
+                        expected_gen,
+                        &creds.user_id,
+                        &expected_user_id,
+                    ) =>
+                {
+                    creds.access_token = access_token;
+                    creds.refresh_token = refresh_token;
+                    if let Err(err) = bks_auth::kick::save(&creds) {
+                        tracing::warn!("could not persist refreshed Kick token: {err:#}");
+                    }
                 }
+                Ok(Some(_)) => {
+                    tracing::debug!("skipping Kick refresh persist: active account changed");
+                }
+                _ => tracing::warn!("refreshed Kick token but no stored credentials to update"),
             }
-            Ok(Some(_)) => {
-                tracing::debug!("skipping Kick refresh persist: active account changed");
-            }
-            _ => tracing::warn!("refreshed Kick token but no stored credentials to update"),
         });
     })
 }
 
 /// Builds [`YoutubeActions`] from saved credentials; a refreshed access token
 /// is merged back into the stored login off the Tokio async worker thread.
-fn youtube_actions(creds: &bks_auth::youtube::Credentials, rt: Handle) -> YoutubeActions {
+fn youtube_actions(
+    creds: &bks_auth::youtube::Credentials,
+    rt: Handle,
+    youtube_gen: Arc<AtomicU64>,
+    expected_gen: u64,
+) -> YoutubeActions {
     let expected_channel_id = creds.channel_id.clone();
     let actions = YoutubeActions::new(
         creds.access_token.clone(),
@@ -500,19 +621,36 @@ fn youtube_actions(creds: &bks_auth::youtube::Credentials, rt: Handle) -> Youtub
     );
     actions.set_on_refreshed(Arc::new(move |access, refresh, expires_at| {
         let expected_channel_id = expected_channel_id.clone();
-        rt.spawn_blocking(move || match bks_auth::youtube::load() {
-            Ok(Some(mut creds)) if creds.channel_id == expected_channel_id => {
-                creds.access_token = access;
-                creds.refresh_token = refresh;
-                creds.expires_at = expires_at;
-                if let Err(err) = bks_auth::youtube::save(&creds) {
-                    tracing::warn!("could not persist refreshed YouTube token: {err:#}");
+        let youtube_gen = Arc::clone(&youtube_gen);
+        rt.spawn_blocking(move || {
+            let _guard = YOUTUBE_PERSIST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if youtube_gen.load(Ordering::Acquire) != expected_gen {
+                tracing::debug!("skipping YouTube refresh persist: session generation changed");
+                return;
+            }
+            match bks_auth::youtube::load() {
+                Ok(Some(mut creds))
+                    if refresh_still_valid(
+                        &youtube_gen,
+                        expected_gen,
+                        &creds.channel_id,
+                        &expected_channel_id,
+                    ) =>
+                {
+                    creds.access_token = access;
+                    creds.refresh_token = refresh;
+                    creds.expires_at = expires_at;
+                    if let Err(err) = bks_auth::youtube::save(&creds) {
+                        tracing::warn!("could not persist refreshed YouTube token: {err:#}");
+                    }
                 }
+                Ok(Some(_)) => {
+                    tracing::debug!("skipping YouTube refresh persist: active account changed");
+                }
+                _ => tracing::warn!("refreshed YouTube token but no stored credentials to update"),
             }
-            Ok(Some(_)) => {
-                tracing::debug!("skipping YouTube refresh persist: active account changed");
-            }
-            _ => tracing::warn!("refreshed YouTube token but no stored credentials to update"),
         });
     }));
     actions
@@ -553,5 +691,69 @@ mod tests {
             session.twitch_auth().await.unwrap().oauth_pass,
             "oauth:new-token"
         );
+    }
+
+    #[tokio::test]
+    async fn kick_and_youtube_generations_bump_and_gate_refreshes() {
+        let session = Session::for_test();
+        let kick_creds = bks_auth::kick::Credentials {
+            access_token: "k1".into(),
+            refresh_token: "kr1".into(),
+            username: "kickuser".into(),
+            user_id: "42".into(),
+            broker_url: "https://example.invalid".into(),
+        };
+        session.apply_kick(kick_creds.clone()).await;
+        let k_first = session.login_state();
+        session.apply_kick(kick_creds).await;
+        let k_second = session.login_state();
+        assert!(k_second.kick_generation > k_first.kick_generation);
+        assert!(!refresh_still_valid(
+            &session.kick_gen,
+            k_first.kick_generation,
+            "42",
+            "42"
+        ));
+        assert!(refresh_still_valid(
+            &session.kick_gen,
+            k_second.kick_generation,
+            "42",
+            "42"
+        ));
+        assert!(!refresh_still_valid(
+            &session.kick_gen,
+            k_second.kick_generation,
+            "99",
+            "42"
+        ));
+
+        let yt_creds = bks_auth::youtube::Credentials {
+            access_token: "y1".into(),
+            refresh_token: "yr1".into(),
+            expires_at: 1000,
+            channel_title: "ytuser".into(),
+            channel_id: "UC123".into(),
+            client: bks_auth::youtube::GoogleClient {
+                id: "cid".into(),
+                secret: "sec".into(),
+            },
+        };
+        session.apply_youtube(yt_creds.clone()).await;
+        let y_first = session.login_state();
+        session.apply_youtube(yt_creds).await;
+        let y_second = session.login_state();
+        assert!(y_second.youtube_generation > y_first.youtube_generation);
+        assert!(!refresh_still_valid(
+            &session.youtube_gen,
+            y_first.youtube_generation,
+            "UC123",
+            "UC123"
+        ));
+        assert!(refresh_still_valid(
+            &session.youtube_gen,
+            y_second.youtube_generation,
+            "UC123",
+            "UC123"
+        ));
     }
 }

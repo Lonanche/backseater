@@ -163,3 +163,56 @@ pub fn kick_badge_path(badge_type: &str) -> Option<&'static str> {
             == Some(badge_type)
     })
 }
+
+/// Asset path served by [`Assets`] for a platform's logo, or `None` if a
+/// platform falls back to [`platform_glyph`].
+pub fn platform_icon_url(platform: bks_core::Platform) -> Option<&'static str> {
+    match platform {
+        bks_core::Platform::Twitch => Some("twitch/twitch.png"),
+        bks_core::Platform::Kick => Some("kick/kick.png"),
+        bks_core::Platform::YouTube => Some("youtube/youtube.png"),
+        bks_core::Platform::TikTok => Some("tiktok/tiktok.svg"),
+    }
+}
+
+/// Optical display size `(w, h)` for a platform logo at a `nominal` square icon
+/// size so differently-proportioned logos share balanced visual mass.
+pub fn platform_icon_size(platform: bks_core::Platform, nominal: f32) -> (f32, f32) {
+    match platform {
+        bks_core::Platform::Twitch => (nominal * 55.0 / 64.0, nominal),
+        bks_core::Platform::Kick => (nominal * 0.92, nominal * 0.92),
+        bks_core::Platform::YouTube => {
+            let h = nominal * 0.84;
+            (h * 57.0 / 41.0, h)
+        }
+        _ => (nominal, nominal),
+    }
+}
+
+/// Fixed slot width chat rows reserve for platform logos so timestamps start at
+/// the same horizontal offset across platforms.
+pub fn platform_icon_slot_width(nominal: f32) -> f32 {
+    static FACTOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    nominal
+        * FACTOR.get_or_init(|| {
+            [
+                bks_core::Platform::Twitch,
+                bks_core::Platform::Kick,
+                bks_core::Platform::YouTube,
+                bks_core::Platform::TikTok,
+            ]
+            .into_iter()
+            .map(|p| platform_icon_size(p, 1.0).0)
+            .fold(0.0, f32::max)
+        })
+}
+
+/// Fallback single-character glyph when a platform has no logo asset.
+pub fn platform_glyph(platform: bks_core::Platform) -> &'static str {
+    match platform {
+        bks_core::Platform::Twitch => "T",
+        bks_core::Platform::Kick => "K",
+        bks_core::Platform::YouTube => "Y",
+        bks_core::Platform::TikTok => "♪",
+    }
+}

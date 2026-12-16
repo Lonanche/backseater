@@ -199,7 +199,10 @@ fn gui_tiktok_only_tab_is_read_only_and_keeps_platform_emotes_separate(cx: &mut 
         });
         assert_eq!(view.picker_platforms(), vec![Platform::TikTok]);
         assert_eq!(view.picker_tab_emotes(cx)[0].name, "TikTokWave");
-        assert_eq!(view.channel.read(cx).emotes_twitch[0].name, "Kappa");
+        assert_eq!(
+            view.channel.read(cx).emotes(Platform::Twitch)[0].name,
+            "Kappa"
+        );
         assert!(view.composer_placeholder().contains("read-only"));
         cx.notify();
     });

@@ -178,13 +178,36 @@ pub fn child_changed(key: &'static str, bounds: Bounds<Pixels>, cx: &mut App) {
     save_soon(cx);
 }
 
+/// Serializes disk writes so a debounced background save never races `flush()` on quit.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+fn persist_snapshot(snapshot: &WindowStates) {
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Err(err) = bks_auth::store::save(STORE_NAME, snapshot) {
+        tracing::warn!("failed to save window bounds: {err:#}");
+    }
+}
+
 fn save_soon(cx: &mut App) {
     DIRTY.store(true, Ordering::Relaxed);
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DEBOUNCE).await;
-        if GENERATION.load(Ordering::Relaxed) == generation {
-            flush();
+        if GENERATION.load(Ordering::Relaxed) == generation && DIRTY.swap(false, Ordering::Relaxed)
+        {
+            let snapshot = state().lock().unwrap().clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    // Abort if a newer move/flush landed while waiting for SAVE_LOCK.
+                    if GENERATION.load(Ordering::Relaxed) != generation {
+                        return;
+                    }
+                    if let Err(err) = bks_auth::store::save(STORE_NAME, &snapshot) {
+                        tracing::warn!("failed to save window bounds: {err:#}");
+                    }
+                })
+                .await;
         }
     })
     .detach();
@@ -197,8 +220,7 @@ pub fn flush() {
     if !DIRTY.swap(false, Ordering::Relaxed) {
         return;
     }
+    GENERATION.fetch_add(1, Ordering::Relaxed);
     let snapshot = state().lock().unwrap().clone();
-    if let Err(err) = bks_auth::store::save(STORE_NAME, &snapshot) {
-        tracing::warn!("failed to save window bounds: {err:#}");
-    }
+    persist_snapshot(&snapshot);
 }
