@@ -205,18 +205,18 @@ impl ChatView {
 
     fn show_viewer_list_window(view: Entity<Self>, cx: &mut App) {
         let title = format!("Viewer List - {}", view.read(cx).config.twitch_channel);
-        if let Some(handle) = view.read(cx).viewer_list_window {
-            if child_window::focus_existing(handle, Some(&title), cx) {
-                if let Some(content) = view
-                    .read(cx)
-                    .viewer_list_view
-                    .as_ref()
-                    .and_then(|v| v.upgrade())
-                {
-                    content.update(cx, |this, cx| this.refresh(cx));
-                }
-                return;
+        if let Some(handle) = view.read(cx).viewer_list_window
+            && child_window::focus_existing(handle, Some(&title), cx)
+        {
+            if let Some(content) = view
+                .read(cx)
+                .viewer_list_view
+                .as_ref()
+                .and_then(|v| v.upgrade())
+            {
+                content.update(cx, |this, cx| this.refresh(cx));
             }
+            return;
         }
         let host = view.clone();
         let Ok((handle, content)) = child_window::open_owned(

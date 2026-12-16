@@ -14,8 +14,8 @@ mod pusher;
 
 pub use actions::{AuthExpired, KickActions, OnRefreshed};
 pub use api::{
-    fetch_channel_emotes, fetch_channel_info, fetch_user_info, fetch_viewer_count, slugify,
-    ChannelInfo, KickUserInfo, LastStream, SubscriberBadge,
+    ChannelInfo, KickUserInfo, LastStream, SubscriberBadge, fetch_channel_emotes,
+    fetch_channel_info, fetch_user_info, fetch_viewer_count, slugify,
 };
 pub use connector::KickSource;
 pub use history::fetch_recent;

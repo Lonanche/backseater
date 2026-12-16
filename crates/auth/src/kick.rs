@@ -11,7 +11,7 @@
 //! the Kick API. Tokens expire, so [`Credentials`] carries a refresh token + the
 //! broker URL needed to refresh.
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

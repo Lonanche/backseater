@@ -1,11 +1,11 @@
 use bks_core::Message;
 use gpui::prelude::*;
-use gpui::{div, px, App, Context, FontWeight, MouseButton, Pixels, Point, SharedString, Window};
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui::{App, Context, FontWeight, MouseButton, Pixels, Point, SharedString, Window, div, px};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 
+use super::ChatView;
 use super::popups::*;
 use super::types::*;
-use super::ChatView;
 use crate::{commands, controller, render, selectable};
 
 impl ChatView {
@@ -438,10 +438,11 @@ impl ChatView {
         let generation = model.rows_generation();
         // Serve from cache when the seed + buffer are unchanged (including
         // cached `None` so an aged-out seed doesn't rescan all rows per frame).
-        if let Some((cached_seed, cached_gen, thread)) = self.thread_cache.borrow().as_ref() {
-            if cached_seed == seed_id && *cached_gen == generation {
-                return thread.clone();
-            }
+        if let Some((cached_seed, cached_gen, thread)) = self.thread_cache.borrow().as_ref()
+            && cached_seed == seed_id
+            && *cached_gen == generation
+        {
+            return thread.clone();
         }
         let messages = model.rows.iter().filter_map(|row| match row {
             Row::Message { msg, .. } => Some(msg),

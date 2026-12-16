@@ -814,9 +814,11 @@ mod tests {
             serde_json::from_value(serde_json::json!({"mode":"polling","connections":[]})).unwrap();
         assert!(polling.realtime().is_err());
         assert!(config(serde_json::json!([])).realtime().is_err());
-        assert!(config(serde_json::json!([{"provider":"other"}]))
-            .realtime()
-            .is_err());
+        assert!(
+            config(serde_json::json!([{"provider":"other"}]))
+                .realtime()
+                .is_err()
+        );
         for url in [
             "ws://realtime.platform.kick.com/connection/websocket",
             "wss://kick.com.evil.example/x",

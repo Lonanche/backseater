@@ -5,12 +5,12 @@
 //! can't be completed by a native app — its OAuth is server-pinned and the token
 //! hand-off is locked to 7TV's own browser origins. See the project notes.)
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use bks_core::Emote;
 use serde::Deserialize;
 
 use crate::http::shared_client;
-use crate::seventv::{best_image_url, Host, Owner};
+use crate::seventv::{Host, Owner, best_image_url};
 
 const EMOTE_URL: &str = "https://7tv.io/v3/emotes/";
 

@@ -713,13 +713,17 @@ mod tests {
     #[test]
     fn matching_filters_by_platform() {
         // /warn is Twitch-only; /ban exists on both.
-        assert!(matching(Platform::Twitch, "warn")
-            .iter()
-            .any(|m| m.name == "warn"));
+        assert!(
+            matching(Platform::Twitch, "warn")
+                .iter()
+                .any(|m| m.name == "warn")
+        );
         assert!(matching(Platform::Kick, "warn").is_empty());
-        assert!(matching(Platform::Kick, "ban")
-            .iter()
-            .any(|m| m.name == "ban"));
+        assert!(
+            matching(Platform::Kick, "ban")
+                .iter()
+                .any(|m| m.name == "ban")
+        );
     }
 
     #[test]
@@ -732,9 +736,11 @@ mod tests {
         // "viewers" is an alias of chatters — the prefix surfaces it as its
         // OWN row (typed spelling shown/inserted, usage rewritten to it).
         let viewers = matching(Platform::Twitch, "view");
-        assert!(viewers
-            .iter()
-            .any(|m| m.name == "viewers" && m.def.name == "chatters"));
+        assert!(
+            viewers
+                .iter()
+                .any(|m| m.name == "viewers" && m.def.name == "chatters")
+        );
         assert_eq!(
             matching(Platform::Twitch, "unt")
                 .iter()
@@ -743,9 +749,11 @@ mod tests {
             ["/untimeout <user>"]
         );
         // Case-insensitive.
-        assert!(matching(Platform::Twitch, "SLOW")
-            .iter()
-            .any(|m| m.name == "slow"));
+        assert!(
+            matching(Platform::Twitch, "SLOW")
+                .iter()
+                .any(|m| m.name == "slow")
+        );
         // Empty stem lists every spelling for the platform, alphabetically.
         let all = matching(Platform::Twitch, "");
         assert_eq!(
@@ -768,10 +776,12 @@ mod tests {
             .collect();
         assert_eq!(owner, ["mod", "raid", "unmod", "unraid", "unvip", "vip"]);
         // Owner-only implies mod-only (the popup filters compose).
-        assert!(COMMANDS
-            .iter()
-            .filter(|c| c.broadcaster_only)
-            .all(|c| c.mod_only));
+        assert!(
+            COMMANDS
+                .iter()
+                .filter(|c| c.broadcaster_only)
+                .all(|c| c.mod_only)
+        );
     }
 
     #[test]
@@ -812,12 +822,16 @@ mod tests {
     #[test]
     fn matching_covers_aliases_exactly() {
         // A fully typed alias still matches, carrying its canonical def.
-        assert!(matching(Platform::Twitch, "untimeout")
-            .iter()
-            .any(|m| m.def.name == "unban"));
-        assert!(matching(Platform::Kick, "user")
-            .iter()
-            .any(|m| m.def.name == "usercard"));
+        assert!(
+            matching(Platform::Twitch, "untimeout")
+                .iter()
+                .any(|m| m.def.name == "unban")
+        );
+        assert!(
+            matching(Platform::Kick, "user")
+                .iter()
+                .any(|m| m.def.name == "usercard")
+        );
         assert!(matching(Platform::Twitch, "nosuch").is_empty());
     }
 

@@ -20,7 +20,7 @@
 //! means "not a moderator here" — normal, the feed just stays off. Twitch drops
 //! the socket if a keepalive is missed, and we treat a quiet socket the same way.
 
-use anyhow::{bail, Context};
+use anyhow::{Context, bail};
 use bks_core::Platform;
 use bks_platform::{AutoModStatus, ChatEvent, SuspiciousStatus};
 use chrono::{DateTime, Utc};

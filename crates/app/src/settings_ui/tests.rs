@@ -145,12 +145,13 @@ fn settings_editor_types_saves_and_cancels_in_its_own_window(cx: &mut TestAppCon
             view.settings_inputs.mod_command.read(cx).value().as_str(),
             "/timeout 1h test"
         );
-        assert!(view
-            .settings_inputs
-            .mod_command
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window));
+        assert!(
+            view.settings_inputs
+                .mod_command
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
         assert_eq!(harness.app.read(cx).settings.mod_buttons.len(), count);
         harness
             .view

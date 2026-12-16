@@ -153,22 +153,22 @@ impl BadgeMap {
                 } else {
                     (&version.image_url_1x, &version.image_url_2x)
                 };
-                if let Some(url) = first.as_deref().or(second.as_deref()) {
-                    if !url.is_empty() {
-                        let base_title = version.title.as_deref().unwrap_or_default();
-                        let tier = (set.set_id == "subscriber")
-                            .then(|| version.id.parse::<u64>().ok().map(|v| v / 1000))
-                            .flatten();
-                        let id = format!("{}/{}", set.set_id, version.id);
-                        self.defs.insert(
-                            id.clone(),
-                            Arc::new(bks_core::Badge {
-                                id,
-                                url: url.to_string(),
-                                title: Some(format_subscriber_title(base_title, tier)),
-                            }),
-                        );
-                    }
+                if let Some(url) = first.as_deref().or(second.as_deref())
+                    && !url.is_empty()
+                {
+                    let base_title = version.title.as_deref().unwrap_or_default();
+                    let tier = (set.set_id == "subscriber")
+                        .then(|| version.id.parse::<u64>().ok().map(|v| v / 1000))
+                        .flatten();
+                    let id = format!("{}/{}", set.set_id, version.id);
+                    self.defs.insert(
+                        id.clone(),
+                        Arc::new(bks_core::Badge {
+                            id,
+                            url: url.to_string(),
+                            title: Some(format_subscriber_title(base_title, tier)),
+                        }),
+                    );
                 }
             }
         }
@@ -341,7 +341,7 @@ mod tests {
         assert_eq!(map.url("subscriber/117"), Some("t72")); // → highest ≤ 117
         assert_eq!(map.url("subscriber/24"), Some("t12")); // → 12, not 72
         assert_eq!(map.url("subscriber/5"), Some("t0")); // → 0
-                                                         // A non-subscriber miss still returns None (no fallback).
+        // A non-subscriber miss still returns None (no fallback).
         assert_eq!(map.url("bits/9999"), None);
     }
 

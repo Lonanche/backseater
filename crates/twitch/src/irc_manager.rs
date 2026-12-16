@@ -41,8 +41,8 @@ use bks_platform::{ChatEvent, ChatModes, ChatSink};
 use tokio::sync::mpsc;
 
 use crate::connector::{
-    build_channel_meta, clearchat_event, privmsg_to_message, usernotice_event, SelfState,
-    TwitchAuth,
+    SelfState, TwitchAuth, build_channel_meta, clearchat_event, privmsg_to_message,
+    usernotice_event,
 };
 use crate::irc_client::IrcClient;
 
@@ -517,8 +517,8 @@ async fn run_session(
                     }
                 }
                 Some(Command::Send { channel, text, reply_parent_id }) => {
-                    if let Some(w) = write.as_mut() {
-                        if let Err(err) = send_message(
+                    if let Some(w) = write.as_mut()
+                        && let Err(err) = send_message(
                             w, channels, &channel, &text,
                             reply_parent_id.as_deref(),
                         ).await {
@@ -526,7 +526,6 @@ async fn run_session(
                                 err.context("Twitch IRC write connection failed"),
                             );
                         }
-                    }
                 }
             },
             msg = read.recv() => {
@@ -571,13 +570,12 @@ async fn run_session(
                         "Twitch IRC write connection timed out waiting for PONG"
                     ));
                 }
-                if let Some(w) = write.as_mut() {
-                    if let Err(err) = w.send_raw("PING :backseater\r\n").await {
+                if let Some(w) = write.as_mut()
+                    && let Err(err) = w.send_raw("PING :backseater\r\n").await {
                         return SessionOutcome::Transient(
                             err.context("sending IRC write keepalive PING"),
                         );
                     }
-                }
                 write_ping_sent = true;
                 write_deadline = Some(tokio::time::Instant::now() + PONG_GRACE);
             }
@@ -709,10 +707,10 @@ async fn handle_read(
             }
         }
         tmi::Message::UserNotice(un) => {
-            if let Some(ch) = channels.get(&channel_key(un.channel())) {
-                if let Some(event) = usernotice_event(&un, &msg.as_ref()) {
-                    fan_out(ch, event).await;
-                }
+            if let Some(ch) = channels.get(&channel_key(un.channel()))
+                && let Some(event) = usernotice_event(&un, &msg.as_ref())
+            {
+                fan_out(ch, event).await;
             }
         }
         tmi::Message::Notice(notice) => handle_notice(&notice, channels).await,
@@ -771,10 +769,11 @@ async fn handle_notice(notice: &tmi::Notice<'_>, channels: &HashMap<String, Chan
     // msg_* notices explain rejected/held messages. Mode changes already arrive
     // through ROOMSTATE/EventSub; don't repeat those as errors. Untagged notices
     // include connection/authentication failures and still need to be visible.
-    if let Some(id) = notice.id() {
-        if !id.starts_with("msg_") && !matches!(id, "tos_ban" | "unrecognized_cmd") {
-            return;
-        }
+    if let Some(id) = notice.id()
+        && !id.starts_with("msg_")
+        && !matches!(id, "tos_ban" | "unrecognized_cmd")
+    {
+        return;
     }
     let event = ChatEvent::Error(format!("Twitch: {}", notice.text()));
     if let Some(channel) = notice.channel() {

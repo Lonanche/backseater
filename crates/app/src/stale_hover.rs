@@ -12,7 +12,7 @@
 //! dispatch one synthetic mouse move far outside so the next hit test finds
 //! nothing and every hover listener gets its `false`.
 
-use gpui::{point, px, App, MouseMoveEvent, PlatformInput, Window};
+use gpui::{App, MouseMoveEvent, PlatformInput, Window, point, px};
 
 /// Where the synthetic move parks the pointer: any point no hitbox can
 /// contain. Also the marker that a clear already ran (the guard below skips

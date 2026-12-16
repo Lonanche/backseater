@@ -1,13 +1,13 @@
 use gpui::prelude::*;
-use gpui::{div, px, Context, MouseButton, SharedString};
+use gpui::{Context, MouseButton, SharedString, div, px};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 
+use super::ChatView;
 use super::log;
 use super::popups::{mention_click_for, mention_click_for_platform, name_click_for};
 use super::types::*;
-use super::ChatView;
 use crate::{render, selectable, tabs};
 
 impl ChatView {

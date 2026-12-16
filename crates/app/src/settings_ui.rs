@@ -3,11 +3,11 @@
 
 use super::*;
 use gpui::ScrollHandle;
+use gpui_component::Disableable as _;
+use gpui_component::IndexPath;
 use gpui_component::combobox::{ComboboxEvent, ComboboxState};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::searchable_list::SearchableVec;
-use gpui_component::Disableable as _;
-use gpui_component::IndexPath;
 
 mod account;
 mod appearance;
@@ -679,10 +679,10 @@ impl SettingsView {
         use gpui_component::select::SelectEvent;
         let sub = cx.subscribe(&state, move |this, _, event: &SelectEvent<_>, cx| {
             let SelectEvent::Confirm(value) = event;
-            if let Some(value) = value {
-                if let Some(ix) = items.iter().position(|v| v == value) {
-                    on_pick(this, ix, cx);
-                }
+            if let Some(value) = value
+                && let Some(ix) = items.iter().position(|v| v == value)
+            {
+                on_pick(this, ix, cx);
             }
         });
         (state, sub)

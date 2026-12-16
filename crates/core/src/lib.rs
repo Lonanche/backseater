@@ -19,11 +19,11 @@ mod time;
 pub use emote::{Emote, EmoteTooltip};
 pub use ignore::IgnoreList;
 pub use links::{linkify, mentionize};
-pub use mention::{normalize_term, MentionMatcher};
+pub use mention::{MentionMatcher, normalize_term};
 pub use message::{
-    normalize_username, Author, Badge, ChannelId, Color, GifData, LinkData, Message,
-    MessageElement, MessageSource, NamePaint, PaintKind, PaintStop, Platform, PlatformCapabilities,
-    ReplyParent,
+    Author, Badge, ChannelId, Color, GifData, LinkData, Message, MessageElement, MessageSource,
+    NamePaint, PaintKind, PaintStop, Platform, PlatformCapabilities, ReplyParent,
+    normalize_username,
 };
 pub use scale::{preferred_scale, set_preferred_scale};
 pub use suppress::SuppressList;

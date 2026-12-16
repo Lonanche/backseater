@@ -4,15 +4,15 @@ use std::sync::Arc;
 
 use bks_core::{Message, Platform};
 use gpui::prelude::*;
-use gpui::{div, px, App, Context, Entity, FontWeight, SharedString, Subscription, Task, Window};
+use gpui::{App, Context, Entity, FontWeight, SharedString, Subscription, Task, Window, div, px};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 use super::{ChatView, Row};
 use crate::channel_store::{ChannelEvent, ChannelModel, RowChange};
 use crate::image_cache::LruImageCache;
-use crate::{child_window, commands, controller, render, selectable, usercard, USERCARD_MESSAGES};
+use crate::{USERCARD_MESSAGES, child_window, commands, controller, render, selectable, usercard};
 
 const WINDOW_SIZE: gpui::Size<gpui::Pixels> = gpui::Size {
     width: px(440.),
@@ -47,20 +47,20 @@ pub(super) fn open(host: Entity<ChatView>, card: usercard::UserCard, cx: &mut Ap
                 .and_then(gpui::WeakEntity::upgrade),
         )
     };
-    if let Some((handle, view)) = existing {
-        if child_window::focus_existing(handle, Some(&title), cx) {
-            let (channel, font_size) = {
-                let host = host.read(cx);
-                (host.channel.clone(), host.font_size)
-            };
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| {
-                    view.bind_channel(channel, font_size, cx);
-                    view.set_card(card, window, cx);
-                });
+    if let Some((handle, view)) = existing
+        && child_window::focus_existing(handle, Some(&title), cx)
+    {
+        let (channel, font_size) = {
+            let host = host.read(cx);
+            (host.channel.clone(), host.font_size)
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.bind_channel(channel, font_size, cx);
+                view.set_card(card, window, cx);
             });
-            return;
-        }
+        });
+        return;
     }
     let (parent, channel, image_cache, font_size) = {
         let host = host.read(cx);

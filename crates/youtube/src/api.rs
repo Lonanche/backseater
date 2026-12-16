@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use regex::Regex;
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 /// A YouTube video watched by an anonymous browser to seed InnerTube — the
@@ -108,10 +108,10 @@ impl InnertubeContext {
     /// [`CONTEXT_TTL`] or when explicitly invalidated via [`Self::invalidate`].
     pub async fn shared() -> anyhow::Result<Arc<Self>> {
         let mut guard = shared_context_slot().lock().await;
-        if let Some(cached) = guard.as_ref() {
-            if cached.fetched_at.elapsed() < CONTEXT_TTL {
-                return Ok(cached.ctx.clone());
-            }
+        if let Some(cached) = guard.as_ref()
+            && cached.fetched_at.elapsed() < CONTEXT_TTL
+        {
+            return Ok(cached.ctx.clone());
         }
         let ctx = Arc::new(Self::bootstrap().await?);
         *guard = Some(CachedContext {

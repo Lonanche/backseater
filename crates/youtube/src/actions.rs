@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context};
-use serde_json::{json, Value};
+use anyhow::{Context, anyhow};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 const API: &str = "https://www.googleapis.com/youtube/v3";

@@ -12,8 +12,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    px, AnyWindowHandle, App, Bounds, DisplayId, Entity, Pixels, SharedString, Size, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, Bounds, DisplayId, Entity, Pixels, SharedString, Size, Subscription,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, px,
 };
 use gpui_component::{ActiveTheme, Root};
 

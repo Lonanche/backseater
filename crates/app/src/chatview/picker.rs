@@ -8,11 +8,11 @@ use std::collections::HashMap;
 
 use gpui::prelude::*;
 use gpui::{
-    div, image_cache, list, px, App, Context, Entity, FontWeight, MouseButton, SharedString,
-    WeakEntity, Window,
+    App, Context, Entity, FontWeight, MouseButton, SharedString, WeakEntity, Window, div,
+    image_cache, list, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use super::ChatView;
 use crate::{PICKER_COLUMNS, PICKER_GRID_HEIGHT};

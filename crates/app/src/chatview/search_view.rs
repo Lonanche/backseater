@@ -134,19 +134,19 @@ impl ChatView {
 
     fn show_search_window(view: Entity<Self>, cx: &mut App) {
         let title = format!("Search - {}", view.read(cx).config.display_name());
-        if let Some(handle) = view.read(cx).search_window {
-            if child_window::focus_existing(handle, Some(&title), cx) {
-                if let Some(search) = view.read(cx).search_view.as_ref().and_then(|v| v.upgrade()) {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        search
-                            .read(cx)
-                            .input
-                            .clone()
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    });
-                }
-                return;
+        if let Some(handle) = view.read(cx).search_window
+            && child_window::focus_existing(handle, Some(&title), cx)
+        {
+            if let Some(search) = view.read(cx).search_view.as_ref().and_then(|v| v.upgrade()) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    search
+                        .read(cx)
+                        .input
+                        .clone()
+                        .update(cx, |input, cx| input.focus(window, cx));
+                });
             }
+            return;
         }
         let host = view.clone();
         let Ok((handle, content)) = child_window::open_owned(

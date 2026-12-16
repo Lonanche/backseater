@@ -457,10 +457,10 @@ impl Controller {
     fn normalize_target(&self) {
         let targets = self.send_targets();
         let mut target = self.target.lock().unwrap();
-        if let Some(first) = targets.first() {
-            if !targets.contains(&target) {
-                *target = *first;
-            }
+        if let Some(first) = targets.first()
+            && !targets.contains(&target)
+        {
+            *target = *first;
         }
     }
 
@@ -1475,10 +1475,10 @@ impl Controller {
         if self.youtube_channel.is_empty() {
             return self.notice("this tab has no YouTube channel");
         }
-        if let Some(actions) = self.youtube_actions_or_hint().await {
-            if let Err(err) = actions.send(&self.youtube_channel, text).await {
-                self.report_youtube_error(&err);
-            }
+        if let Some(actions) = self.youtube_actions_or_hint().await
+            && let Err(err) = actions.send(&self.youtube_channel, text).await
+        {
+            self.report_youtube_error(&err);
         }
     }
 

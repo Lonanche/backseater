@@ -122,13 +122,11 @@ fn insert(msg: &bks_core::Message, roles: AuthorRoles, official: bool) {
         } else {
             seen.user_order.push_back(msg.author.user_id.clone());
             while seen.user_order.len() > MAX_MESSAGES {
-                if let Some(old_uid) = seen.user_order.pop_front() {
-                    if let Some(old_login) = seen.names.remove(&old_uid) {
-                        if seen.logins.get(&old_login).map(String::as_str) == Some(old_uid.as_str())
-                        {
-                            seen.logins.remove(&old_login);
-                        }
-                    }
+                if let Some(old_uid) = seen.user_order.pop_front()
+                    && let Some(old_login) = seen.names.remove(&old_uid)
+                    && seen.logins.get(&old_login).map(String::as_str) == Some(old_uid.as_str())
+                {
+                    seen.logins.remove(&old_login);
                 }
             }
         }

@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use bks_core::Message;
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, Entity, FollowMode, ListAlignment, ListState, MouseButton, Pixels,
-    Point, SharedString, Window,
+    App, Context, Entity, FollowMode, ListAlignment, ListState, MouseButton, Pixels, Point,
+    SharedString, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 use crate::controller::Controller;
 use crate::image_cache::LruImageCache;
@@ -44,8 +44,8 @@ use picker::{EmoteCell, PickerRow};
 
 use types::*;
 pub(crate) use types::{
-    event_row_key, history_insert_index, message_row_key, row_key, ActivateRequested, ActivePin,
-    FlashTarget, LiveInfo, Row, SettingsRequested, TabActivity, TabWentLive,
+    ActivateRequested, ActivePin, FlashTarget, LiveInfo, Row, SettingsRequested, TabActivity,
+    TabWentLive, event_row_key, history_insert_index, message_row_key, row_key,
 };
 
 /// One tab's chat feed + input. Owns its connection via [`Controller`].

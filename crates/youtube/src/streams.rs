@@ -17,9 +17,9 @@ use std::sync::LazyLock;
 use bks_platform::LastStream;
 use chrono::{DateTime, Utc};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::api::{InnertubeContext, BROWSE_URL, RESOLVE_URL_URL};
+use crate::api::{BROWSE_URL, InnertubeContext, RESOLVE_URL_URL};
 use crate::resolve::{channel_page_url, is_channel_id};
 
 /// The Streams tab's `browse` params blob — a serialized proto naming the tab,

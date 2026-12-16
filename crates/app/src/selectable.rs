@@ -22,8 +22,8 @@ use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
-    fill, px, quad, App, BorderStyle, Bounds, ElementId, GlobalElementId, Hsla, InspectorElementId,
-    LayoutId, Pixels, Point, SharedString, StyledText, TextLayout, Window,
+    App, BorderStyle, Bounds, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId,
+    Pixels, Point, SharedString, StyledText, TextLayout, Window, fill, px, quad,
 };
 
 #[cfg(test)]
@@ -253,15 +253,15 @@ impl Selection {
     pub fn on_insert_row(&self, row_index: usize, stride: usize) {
         let threshold = row_index.saturating_mul(stride);
         let mut inner = self.0.borrow_mut();
-        if let Some(ep) = inner.anchor.as_mut() {
-            if ep.ordinal >= threshold {
-                ep.ordinal = ep.ordinal.saturating_add(stride);
-            }
+        if let Some(ep) = inner.anchor.as_mut()
+            && ep.ordinal >= threshold
+        {
+            ep.ordinal = ep.ordinal.saturating_add(stride);
         }
-        if let Some(ep) = inner.cursor.as_mut() {
-            if ep.ordinal >= threshold {
-                ep.ordinal = ep.ordinal.saturating_add(stride);
-            }
+        if let Some(ep) = inner.cursor.as_mut()
+            && ep.ordinal >= threshold
+        {
+            ep.ordinal = ep.ordinal.saturating_add(stride);
         }
     }
 
@@ -718,7 +718,7 @@ fn next_boundary(text: &str, idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{assemble_selection, Endpoint};
+    use super::{Endpoint, assemble_selection};
 
     fn at(ordinal: usize, byte: usize) -> Endpoint {
         Endpoint { ordinal, byte }

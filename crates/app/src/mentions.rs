@@ -9,11 +9,11 @@ use std::collections::VecDeque;
 use bks_core::Message;
 use gpui::prelude::*;
 use gpui::{
-    div, list, px, App, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListState,
-    SharedString, WeakEntity,
+    App, Context, Entity, EventEmitter, FollowMode, ListAlignment, ListState, SharedString,
+    WeakEntity, div, list, px,
 };
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::{v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, v_flex};
 
 use crate::chatview::ChatView;
 use crate::{render, selectable};

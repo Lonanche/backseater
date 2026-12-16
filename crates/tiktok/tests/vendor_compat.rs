@@ -4,12 +4,12 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use piratetok_live_rs::{
     structs::{
+        TikTokLiveEvent,
         proto::{
             frames::WebcastPushFrame,
             messages::{WebcastChatMessage, WebcastGiftMessage, WebcastMessage, WebcastResponse},
             messages_ext::WebcastEmoteChatMessage,
         },
-        TikTokLiveEvent,
     },
     websocket::connection::run_websocket,
 };

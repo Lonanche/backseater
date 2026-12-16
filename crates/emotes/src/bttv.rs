@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
 
-use crate::http::{fetch_cached, shared_client};
 use crate::EmoteProvider;
+use crate::http::{fetch_cached, shared_client};
 
 const GLOBAL_URL: &str = "https://api.betterttv.net/3/cached/emotes/global";
 const CHANNEL_URL: &str = "https://api.betterttv.net/3/cached/users/twitch/";

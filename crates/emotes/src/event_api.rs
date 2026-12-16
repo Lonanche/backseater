@@ -16,7 +16,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::seventv::{to_emote, ActiveEmote};
+use crate::seventv::{ActiveEmote, to_emote};
 
 const EVENT_API_URL: &str = "wss://events.7tv.io/v3";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -333,17 +333,16 @@ fn apply_command_diff(
             id,
             sink,
         } => {
-            if let Some(set_id) = emote_set_id {
-                if let Some(k) =
+            if let Some(set_id) = emote_set_id
+                && let Some(k) =
                     add_sub_key(subs, SubscriptionKey::EmoteSet(set_id), id, sink.clone())
-                {
-                    added.push(k);
-                }
+            {
+                added.push(k);
             }
-            if let Some(uid) = user_id {
-                if let Some(k) = add_sub_key(subs, SubscriptionKey::User(uid), id, sink) {
-                    added.push(k);
-                }
+            if let Some(uid) = user_id
+                && let Some(k) = add_sub_key(subs, SubscriptionKey::User(uid), id, sink)
+            {
+                added.push(k);
             }
         }
         Command::SwitchEmoteSet {
@@ -352,15 +351,15 @@ fn apply_command_diff(
             id,
             sink,
         } => {
-            if let Some(old) = old_set_id {
-                if let Some(k) = remove_sub_key(subs, &SubscriptionKey::EmoteSet(old), id) {
-                    removed.push(k);
-                }
+            if let Some(old) = old_set_id
+                && let Some(k) = remove_sub_key(subs, &SubscriptionKey::EmoteSet(old), id)
+            {
+                removed.push(k);
             }
-            if let Some(new_id) = new_set_id {
-                if let Some(k) = add_sub_key(subs, SubscriptionKey::EmoteSet(new_id), id, sink) {
-                    added.push(k);
-                }
+            if let Some(new_id) = new_set_id
+                && let Some(k) = add_sub_key(subs, SubscriptionKey::EmoteSet(new_id), id, sink)
+            {
+                added.push(k);
             }
         }
         Command::Unregister {
@@ -368,15 +367,15 @@ fn apply_command_diff(
             user_id,
             id,
         } => {
-            if let Some(set_id) = emote_set_id {
-                if let Some(k) = remove_sub_key(subs, &SubscriptionKey::EmoteSet(set_id), id) {
-                    removed.push(k);
-                }
+            if let Some(set_id) = emote_set_id
+                && let Some(k) = remove_sub_key(subs, &SubscriptionKey::EmoteSet(set_id), id)
+            {
+                removed.push(k);
             }
-            if let Some(uid) = user_id {
-                if let Some(k) = remove_sub_key(subs, &SubscriptionKey::User(uid), id) {
-                    removed.push(k);
-                }
+            if let Some(uid) = user_id
+                && let Some(k) = remove_sub_key(subs, &SubscriptionKey::User(uid), id)
+            {
+                removed.push(k);
             }
         }
     }
@@ -463,15 +462,14 @@ async fn run_session(
                         OP_HEARTBEAT => {}
                         OP_RECONNECT | OP_END_OF_STREAM => return false,
                         OP_DISPATCH => {
-                            if let Some((key, deltas)) = msg.d.and_then(parse_dispatch) {
-                                if let Some(state) = subs.get_mut(&key) {
+                            if let Some((key, deltas)) = msg.d.and_then(parse_dispatch)
+                                && let Some(state) = subs.get_mut(&key) {
                                     state.fan_out(&deltas);
                                     if state.sinks.is_empty() {
                                         subs.remove(&key);
                                         let _ = send_subscription(&mut write, OP_UNSUBSCRIBE, &key).await;
                                     }
                                 }
-                            }
                         }
                         _ => {}
                     }
@@ -574,32 +572,29 @@ fn parse_emote_set_dispatch(
 ) -> Option<(SubscriptionKey, Vec<EmoteSetDelta>)> {
     let mut deltas = Vec::new();
     for entry in body.pushed {
-        if entry.key == "emotes" {
-            if let Some(active) = entry
+        if entry.key == "emotes"
+            && let Some(active) = entry
                 .value
                 .and_then(|v| serde_json::from_value::<ActiveEmote>(v).ok())
-            {
-                if let Some(emote) = to_emote(active) {
-                    deltas.push(EmoteSetDelta::Added {
-                        emote,
-                        actor: actor.clone(),
-                    });
-                }
-            }
+            && let Some(emote) = to_emote(active)
+        {
+            deltas.push(EmoteSetDelta::Added {
+                emote,
+                actor: actor.clone(),
+            });
         }
     }
     for entry in body.pulled {
-        if entry.key == "emotes" {
-            if let Some(old) = entry
+        if entry.key == "emotes"
+            && let Some(old) = entry
                 .old_value
                 .and_then(|v| serde_json::from_value::<EmoteIdentity>(v).ok())
-            {
-                deltas.push(EmoteSetDelta::Removed {
-                    id: old.id,
-                    name: old.name.filter(|n| !n.is_empty()),
-                    actor: actor.clone(),
-                });
-            }
+        {
+            deltas.push(EmoteSetDelta::Removed {
+                id: old.id,
+                name: old.name.filter(|n| !n.is_empty()),
+                actor: actor.clone(),
+            });
         }
     }
     for entry in body.updated {
@@ -612,15 +607,14 @@ fn parse_emote_set_dispatch(
             if let Some(new_val) = entry
                 .value
                 .and_then(|v| serde_json::from_value::<EmoteIdentity>(v).ok())
+                && let Some(new_name) = new_val.name.filter(|n| !n.is_empty())
             {
-                if let Some(new_name) = new_val.name.filter(|n| !n.is_empty()) {
-                    deltas.push(EmoteSetDelta::Renamed {
-                        id: new_val.id,
-                        old_name,
-                        new_name,
-                        actor: actor.clone(),
-                    });
-                }
+                deltas.push(EmoteSetDelta::Renamed {
+                    id: new_val.id,
+                    old_name,
+                    new_name,
+                    actor: actor.clone(),
+                });
             }
         }
     }
@@ -679,23 +673,9 @@ fn collect_user_set_switches(
             match val {
                 Value::Array(items) => {
                     for item in items {
-                        if let Ok(nested) = serde_json::from_value::<ChangeEntry>(item.clone()) {
-                            if let Some((new_set_id, new_set_name)) =
+                        if let Ok(nested) = serde_json::from_value::<ChangeEntry>(item.clone())
+                            && let Some((new_set_id, new_set_name)) =
                                 parse_emote_set_switch_entry(&nested)
-                            {
-                                out.push(EmoteSetDelta::SetSwitched {
-                                    new_set_id,
-                                    new_set_name,
-                                    actor: actor.map(str::to_string),
-                                });
-                            }
-                        }
-                    }
-                }
-                Value::Object(_) => {
-                    if let Ok(nested) = serde_json::from_value::<ChangeEntry>(val.clone()) {
-                        if let Some((new_set_id, new_set_name)) =
-                            parse_emote_set_switch_entry(&nested)
                         {
                             out.push(EmoteSetDelta::SetSwitched {
                                 new_set_id,
@@ -703,6 +683,18 @@ fn collect_user_set_switches(
                                 actor: actor.map(str::to_string),
                             });
                         }
+                    }
+                }
+                Value::Object(_) => {
+                    if let Ok(nested) = serde_json::from_value::<ChangeEntry>(val.clone())
+                        && let Some((new_set_id, new_set_name)) =
+                            parse_emote_set_switch_entry(&nested)
+                    {
+                        out.push(EmoteSetDelta::SetSwitched {
+                            new_set_id,
+                            new_set_name,
+                            actor: actor.map(str::to_string),
+                        });
                     }
                 }
                 _ => {}

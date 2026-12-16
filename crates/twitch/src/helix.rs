@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use bks_core::Emote;
 use serde::Deserialize;
 
@@ -300,10 +300,10 @@ impl Helix {
         };
 
         let mut guard = entry.lock().await;
-        if let Some((at, cached)) = guard.as_ref() {
-            if at.elapsed() < TTL {
-                return Ok(cached.clone());
-            }
+        if let Some((at, cached)) = guard.as_ref()
+            && at.elapsed() < TTL
+        {
+            return Ok(cached.clone());
         }
         let emotes = Arc::new(self.user_emotes(Some(broadcaster_id)).await?);
         *guard = Some((Instant::now(), emotes.clone()));

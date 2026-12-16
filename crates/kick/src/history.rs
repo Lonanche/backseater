@@ -16,7 +16,7 @@ use serde::Deserialize;
 use bks_platform::ChatEvent;
 
 use crate::api::{PinnedInfo, SubscriberBadge};
-use crate::builder::{build_message, renewal_months, KickChatMessage, Metadata, Sender};
+use crate::builder::{KickChatMessage, Metadata, Sender, build_message, renewal_months};
 
 /// The `/history` response: `{ data: { messages: [ … ], pinned_message } }`. Each
 /// message is the same shape as a live `ChatMessageEvent`, plus a `type`

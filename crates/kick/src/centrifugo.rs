@@ -18,7 +18,7 @@ use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{tungstenite::Message as WsMessage, WebSocketStream};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
 
 use crate::pusher::PusherFrame;
 
@@ -129,15 +129,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 anyhow::bail!("Kick realtime refused the connection: {error}");
             }
             let connect = reply.get("connect").cloned().unwrap_or_default();
-            if fixed_silence.is_none() {
-                if let Some(ping_secs) = connect.get("ping").and_then(Value::as_u64) {
-                    if ping_secs > 0 {
-                        // Allow 2 missed server pings + 10s grace, never below SILENCE.
-                        let negotiated =
-                            Duration::from_secs(ping_secs.saturating_mul(2).saturating_add(10));
-                        session.silence = negotiated.max(SILENCE);
-                    }
-                }
+            if fixed_silence.is_none()
+                && let Some(ping_secs) = connect.get("ping").and_then(Value::as_u64)
+                && ping_secs > 0
+            {
+                // Allow 2 missed server pings + 10s grace, never below SILENCE.
+                let negotiated =
+                    Duration::from_secs(ping_secs.saturating_mul(2).saturating_add(10));
+                session.silence = negotiated.max(SILENCE);
             }
             let expires = connect.get("expires").and_then(Value::as_bool) == Some(true);
             let ttl = connect
@@ -262,16 +261,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     }
                     None => anyhow::bail!("Kick realtime token refresh failed: {error}"),
                 }
-            } else if was_refresh {
-                if let Some(refresh) = message.get("refresh") {
-                    let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
-                    if let Some(ttl) = refresh
-                        .get("ttl")
-                        .and_then(Value::as_u64)
-                        .filter(|_| expires)
-                    {
-                        self.refreshed_ttl = Some(Duration::from_secs(ttl));
-                    }
+            } else if was_refresh && let Some(refresh) = message.get("refresh") {
+                let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
+                if let Some(ttl) = refresh
+                    .get("ttl")
+                    .and_then(Value::as_u64)
+                    .filter(|_| expires)
+                {
+                    self.refreshed_ttl = Some(Duration::from_secs(ttl));
                 }
             }
             return Ok(MultiInternal::None);
@@ -369,16 +366,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     Some(channel) => tracing::debug!("kick realtime refused {channel}: {error}"),
                     None => anyhow::bail!("Kick realtime command failed: {error}"),
                 }
-            } else if was_refresh {
-                if let Some(refresh) = message.get("refresh") {
-                    let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
-                    if let Some(ttl) = refresh
-                        .get("ttl")
-                        .and_then(Value::as_u64)
-                        .filter(|_| expires)
-                    {
-                        self.refreshed_ttl = Some(Duration::from_secs(ttl));
-                    }
+            } else if was_refresh && let Some(refresh) = message.get("refresh") {
+                let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
+                if let Some(ttl) = refresh
+                    .get("ttl")
+                    .and_then(Value::as_u64)
+                    .filter(|_| expires)
+                {
+                    self.refreshed_ttl = Some(Duration::from_secs(ttl));
                 }
             }
             return Ok(None);
@@ -735,10 +730,12 @@ mod tests {
             session.next_frame().await
         };
         let ((), result) = tokio::join!(server_task, client_task);
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("unsubscribed chatrooms.1.v2"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unsubscribed chatrooms.1.v2")
+        );
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use crate::builder::emote_url;
 use anyhow::Context;
-use bks_core::{plural, Author, Color, Message, MessageElement, Platform};
+use bks_core::{Author, Color, Message, MessageElement, Platform, plural};
 use bks_platform::{ChatEvent, ChatSink, EventKind};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -314,10 +314,9 @@ fn channel_id_from_sub_id(sub_id: &str) -> Option<&str> {
             .strip_prefix("ps-")
             .and_then(|s| s.strip_prefix(tag))
             .and_then(|s| s.strip_prefix('-'))
+            && !rest.is_empty()
         {
-            if !rest.is_empty() {
-                return Some(rest);
-            }
+            return Some(rest);
         }
     }
     None
@@ -557,10 +556,10 @@ where
     match envelope.kind.as_str() {
         "reconnect" => return Ok(true),
         "subscribeResponse" => {
-            if let Some(resp) = envelope.subscribe_response {
-                if let Some(err) = resp.error {
-                    tracing::warn!("twitch hermes subscribe failed ({}): {err}", resp.result);
-                }
+            if let Some(resp) = envelope.subscribe_response
+                && let Some(err) = resp.error
+            {
+                tracing::warn!("twitch hermes subscribe failed ({}): {err}", resp.result);
             }
             return Ok(false);
         }
@@ -986,9 +985,11 @@ mod tests {
             }
         }))
         .unwrap();
-        assert!(!handle_hermes_frame(notif, &mut ws, &mut channels)
-            .await
-            .unwrap());
+        assert!(
+            !handle_hermes_frame(notif, &mut ws, &mut channels)
+                .await
+                .unwrap()
+        );
         assert!(rx1.try_recv().is_err());
         assert!(matches!(
             rx2.recv().await,
@@ -1000,8 +1001,10 @@ mod tests {
 
         let reconnect: HermesFrame =
             serde_json::from_value(serde_json::json!({ "type": "reconnect" })).unwrap();
-        assert!(handle_hermes_frame(reconnect, &mut ws, &mut channels)
-            .await
-            .unwrap());
+        assert!(
+            handle_hermes_frame(reconnect, &mut ws, &mut channels)
+                .await
+                .unwrap()
+        );
     }
 }

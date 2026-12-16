@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use bks_core::Platform;
 use bks_platform::{ChannelMeta, ChatEvent, ChatSink, ChatSource, ChatStream, EventKind};
 use piratetok_live_rs::{
-    errors::TikTokLiveError,
-    http::api::{fetch_room_info, FetchParams},
-    structs::{events::RoomInfo, TikTokLiveEvent},
     TikTokLive,
+    errors::TikTokLiveError,
+    http::api::{FetchParams, fetch_room_info},
+    structs::{TikTokLiveEvent, events::RoomInfo},
 };
 
 use crate::builder;
@@ -69,10 +69,10 @@ impl Seen {
             return false;
         }
         self.order.push_back(key);
-        if self.order.len() > SEEN_LIMIT {
-            if let Some(old) = self.order.pop_front() {
-                self.keys.remove(&old);
-            }
+        if self.order.len() > SEEN_LIMIT
+            && let Some(old) = self.order.pop_front()
+        {
+            self.keys.remove(&old);
         }
         true
     }
@@ -421,9 +421,11 @@ mod tests {
                 .len(),
             1
         );
-        assert!(state
-            .ingest("creator", TikTokLiveEvent::ChatHistory(msg))
-            .is_empty());
+        assert!(
+            state
+                .ingest("creator", TikTokLiveEvent::ChatHistory(msg))
+                .is_empty()
+        );
         for id in 0..SEEN_LIMIT + 50 {
             state.seen.insert(id.to_string());
         }
@@ -447,9 +449,11 @@ mod tests {
                 ..
             }]
         ));
-        assert!(state
-            .ingest("creator", TikTokLiveEvent::RoomUserSeq(count))
-            .is_empty());
+        assert!(
+            state
+                .ingest("creator", TikTokLiveEvent::RoomUserSeq(count))
+                .is_empty()
+        );
         let deletes = WebcastImDeleteMessage {
             delete_msg_ids_list: vec![42, 43],
             ..Default::default()

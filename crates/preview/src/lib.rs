@@ -471,12 +471,16 @@ mod tests {
         c.lookup("fake://0");
         c.lookup("fake://new");
         let cache = c.state.lock().unwrap();
-        assert!(cache
-            .entries
-            .contains_key(&c.match_provider("fake://0").unwrap()));
-        assert!(!cache
-            .entries
-            .contains_key(&c.match_provider("fake://1").unwrap()));
+        assert!(
+            cache
+                .entries
+                .contains_key(&c.match_provider("fake://0").unwrap())
+        );
+        assert!(
+            !cache
+                .entries
+                .contains_key(&c.match_provider("fake://1").unwrap())
+        );
     }
 
     #[test]

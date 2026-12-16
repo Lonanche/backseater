@@ -3,8 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, point, AnyWindowHandle, App, Bounds, DisplayId, Entity, FocusHandle, Global, KeyBinding,
-    Pixels, Size, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    AnyWindowHandle, App, Bounds, DisplayId, Entity, FocusHandle, Global, KeyBinding, Pixels, Size,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point,
 };
 use gpui_component::Root;
 
@@ -146,7 +146,7 @@ pub fn open_owned<V: Render + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{px, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext, px};
 
     struct DummyView;
     impl Render for DummyView {

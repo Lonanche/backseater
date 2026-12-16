@@ -20,9 +20,9 @@ use std::time::Duration;
 use bks_core::Platform;
 use bks_platform::{ChannelMeta, ChatEvent, ChatSink, ChatSource, ChatStream};
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::api::{InnertubeContext, GET_LIVE_CHAT_URL, NEXT_URL, PLAYER_URL, UPDATED_METADATA_URL};
+use crate::api::{GET_LIVE_CHAT_URL, InnertubeContext, NEXT_URL, PLAYER_URL, UPDATED_METADATA_URL};
 use crate::builder::{item_to_event, parse_runs_text};
 
 /// Base delay before re-checking a channel that isn't live yet.
@@ -446,9 +446,10 @@ enum LiveChatView {
 /// on a `liveChatContinuation` response to determine whether we're on unfiltered
 /// "Live chat" or need to reload with its continuation token.
 fn live_chat_view(container: &Value) -> Option<LiveChatView> {
-    let items = container["header"]["liveChatHeaderRenderer"]["viewSelector"]
-        ["sortFilterSubMenuRenderer"]["subMenuItems"]
-        .as_array()?;
+    let items =
+        container["header"]["liveChatHeaderRenderer"]["viewSelector"]["sortFilterSubMenuRenderer"]
+            ["subMenuItems"]
+            .as_array()?;
 
     // Primary match: title is "Live chat" (our InnerTube client requests `hl: "en"`).
     let item = items
@@ -489,10 +490,10 @@ fn submenu_continuation(item: &Value) -> Option<String> {
         return Some(token);
     }
     for key in ["endpoint", "serviceEndpoint"] {
-        if let Some(token) = item[key]["continuationCommand"]["token"].as_str() {
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
+        if let Some(token) = item[key]["continuationCommand"]["token"].as_str()
+            && !token.is_empty()
+        {
+            return Some(token.to_string());
         }
     }
     None
@@ -509,12 +510,12 @@ fn next_continuation(live_chat: &Value) -> Option<(String, Duration)> {
             "reloadContinuationData",
         ] {
             let data = &c[key];
-            if let Some(token) = data["continuation"].as_str() {
-                if !token.is_empty() {
-                    let ms = data["timeoutMs"].as_u64().unwrap_or(1000);
-                    let delay = Duration::from_millis(ms).clamp(MIN_POLL_DELAY, MAX_POLL_DELAY);
-                    return Some((token.to_string(), delay));
-                }
+            if let Some(token) = data["continuation"].as_str()
+                && !token.is_empty()
+            {
+                let ms = data["timeoutMs"].as_u64().unwrap_or(1000);
+                let delay = Duration::from_millis(ms).clamp(MIN_POLL_DELAY, MAX_POLL_DELAY);
+                return Some((token.to_string(), delay));
             }
         }
     }
@@ -529,10 +530,10 @@ fn continuation_token(c: &Value) -> Option<String> {
         "reloadContinuationData",
         "liveChatReplayContinuationData",
     ] {
-        if let Some(token) = c[key]["continuation"].as_str() {
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
+        if let Some(token) = c[key]["continuation"].as_str()
+            && !token.is_empty()
+        {
+            return Some(token.to_string());
         }
     }
     None
@@ -554,10 +555,10 @@ fn live_owner_channel_id(next: &Value) -> Option<String> {
         .as_array()?;
     for c in results {
         let owner = &c["videoSecondaryInfoRenderer"]["owner"]["videoOwnerRenderer"];
-        if let Some(id) = owner["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str() {
-            if !id.is_empty() {
-                return Some(id.to_string());
-            }
+        if let Some(id) = owner["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()
+            && !id.is_empty()
+        {
+            return Some(id.to_string());
         }
     }
     None

@@ -6,7 +6,7 @@ use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{tungstenite::Message as WsMessage, WebSocketStream};
+use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct PusherFrame {
@@ -201,7 +201,7 @@ where
 mod tests {
     use super::*;
     use tokio::io::DuplexStream;
-    use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame, Role};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, frame::coding::CloseCode};
 
     async fn sockets() -> (WebSocketStream<DuplexStream>, WebSocketStream<DuplexStream>) {
         let (client, server) = tokio::io::duplex(8192);

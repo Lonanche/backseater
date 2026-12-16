@@ -238,13 +238,10 @@ mod tests {
             let elements = build_privmsg_elements_with_gifs("[Hi]", "", tag, None);
             assert_eq!(texts_and_emotes(&elements), ["T:[Hi]"], "{tag}");
         }
-        assert!(build_privmsg_elements_with_gifs(
-            "",
-            "",
-            "0-3|id|https://media.giphy.com/a.gif",
-            None,
-        )
-        .is_empty());
+        assert!(
+            build_privmsg_elements_with_gifs("", "", "0-3|id|https://media.giphy.com/a.gif", None,)
+                .is_empty()
+        );
     }
 
     #[test]

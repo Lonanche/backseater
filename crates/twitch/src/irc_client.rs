@@ -329,10 +329,11 @@ mod tests {
             .await;
         };
         let (res, ()) = tokio::join!(IrcClient::from_socket(client_ws, Some(auth)), server_task);
-        assert!(res
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("authentication failed"));
+        assert!(
+            res.err()
+                .unwrap()
+                .to_string()
+                .contains("authentication failed")
+        );
     }
 }

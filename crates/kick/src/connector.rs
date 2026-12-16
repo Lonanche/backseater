@@ -9,14 +9,14 @@
 
 use anyhow::Context;
 use async_trait::async_trait;
-use bks_core::{plural, Message, Platform};
+use bks_core::{Message, Platform, plural};
 use bks_platform::{
     ChannelMeta, ChatEvent, ChatModes, ChatSink, ChatSource, ChatStream, EventDetails, EventKind,
 };
 use serde::Deserialize;
 
-use crate::api::{self, parse_kick_time, PinnedInfo, Realtime, SubscriberBadge};
-use crate::builder::{build_message, renewal_months, KickChatMessage};
+use crate::api::{self, PinnedInfo, Realtime, SubscriberBadge, parse_kick_time};
+use crate::builder::{KickChatMessage, build_message, renewal_months};
 use crate::feed::Feed;
 use crate::feed_manager::FeedEvent;
 
@@ -853,10 +853,9 @@ async fn run_client(
             "GiftedSubscriptionsEvent" => {
                 if let Some(ev) =
                     parse_kick_event::<GiftedSubscriptionsEvent>(event, &envelope.data)
+                    && let Some(ev) = gift_chunks.add(ev)
                 {
-                    if let Some(ev) = gift_chunks.add(ev) {
-                        send_gift(&tx, ev).await;
-                    }
+                    send_gift(&tx, ev).await;
                 }
             }
             // Host: another channel hosting this one (Kick's equivalent of a raid).
@@ -1514,10 +1513,11 @@ mod tests {
         );
         assert_eq!(msg.author.display_name, "Alice");
         assert_eq!(msg.raw_text, "[emote:42:KEKW] love it");
-        assert!(msg
-            .elements
-            .iter()
-            .any(|e| matches!(e, bks_core::MessageElement::Emote(_))));
+        assert!(
+            msg.elements
+                .iter()
+                .any(|e| matches!(e, bks_core::MessageElement::Emote(_)))
+        );
     }
 
     #[test]
@@ -1525,12 +1525,13 @@ mod tests {
         // A subscribe action with no message → nothing to buffer.
         let empty = r#"{"message":{"action":"subscribe","optional_message":null},"user":{"id":1,"username":"Bob"}}"#;
         let ev: ChatMessageSentEvent = serde_json::from_str(empty).unwrap();
-        assert!(ev
-            .message
-            .optional_message
-            .unwrap_or_default()
-            .trim()
-            .is_empty());
+        assert!(
+            ev.message
+                .optional_message
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+        );
     }
 
     #[test]

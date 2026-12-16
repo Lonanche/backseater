@@ -20,7 +20,7 @@ use bks_core::{Badge, NamePaint, PaintKind, PaintStop};
 use serde::Deserialize;
 
 use crate::http::shared_client;
-use crate::seventv::{largest_url, Host};
+use crate::seventv::{Host, largest_url};
 
 const USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const GQL_URL: &str = "https://7tv.io/v3/gql";

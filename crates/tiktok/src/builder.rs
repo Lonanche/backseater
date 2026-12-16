@@ -276,14 +276,16 @@ mod tests {
         assert_eq!(msg.author.badges[0].id, "moderator");
         assert_eq!(msg.timestamp.timestamp(), 1_800_000_000);
         assert!(msg.historical);
-        assert!(msg
-            .elements
-            .iter()
-            .any(|e| matches!(e, MessageElement::Link(_))));
-        assert!(msg
-            .elements
-            .iter()
-            .any(|e| matches!(e, MessageElement::Mention { .. })));
+        assert!(
+            msg.elements
+                .iter()
+                .any(|e| matches!(e, MessageElement::Link(_)))
+        );
+        assert!(
+            msg.elements
+                .iter()
+                .any(|e| matches!(e, MessageElement::Mention { .. }))
+        );
         assert_eq!(msg.raw_text, input.comment);
     }
 

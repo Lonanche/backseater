@@ -8,8 +8,8 @@ use bks_core::{
 };
 use bks_platform::{AutoModStatus, EventKind};
 use gpui::prelude::*;
-use gpui::{div, img, px, rgb, AnyView, App, FontWeight, MouseButton, SharedString, Window};
-use gpui_component::{h_flex, tooltip::Tooltip, v_flex, WindowExt};
+use gpui::{AnyView, App, FontWeight, MouseButton, SharedString, Window, div, img, px, rgb};
+use gpui_component::{WindowExt, h_flex, tooltip::Tooltip, v_flex};
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -177,11 +177,7 @@ pub(crate) fn palette() -> Palette {
     if let Some(p) = custom {
         return p;
     }
-    if dark {
-        DARK
-    } else {
-        LIGHT
-    }
+    if dark { DARK } else { LIGHT }
 }
 
 /// The curated set of colors a custom theme lets the user pick, and the base
@@ -1568,10 +1564,10 @@ fn push_link(
                 .when(hovered, |s| s.underline())
                 .on_hover(move |entered, window, cx| {
                     let id = entered.then_some(link_id);
-                    if hover_sel.set_hovered_link(id) {
-                        if let Some(cb) = &on_hover {
-                            cb(cx); // ask the view to repaint with the new state
-                        }
+                    if hover_sel.set_hovered_link(id)
+                        && let Some(cb) = &on_hover
+                    {
+                        cb(cx); // ask the view to repaint with the new state
                     }
                     // Drive the link preview (fetch + tooltip) on enter/leave.
                     if let Some(cb) = &preview_hover {
@@ -1832,11 +1828,10 @@ pub fn render_message(
     let mut trim_reply_gap = false;
     if let (Some(parent), Some(MessageElement::Mention { login })) =
         (reply_prefix, elements.first())
+        && login.eq_ignore_ascii_case(parent.trim_start_matches('@'))
     {
-        if login.eq_ignore_ascii_case(parent.trim_start_matches('@')) {
-            elements = &elements[1..];
-            trim_reply_gap = true;
-        }
+        elements = &elements[1..];
+        trim_reply_gap = true;
     }
     let mut first_text = true;
 
@@ -3712,9 +3707,9 @@ fn stable_id(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        break_long_word, contrast_ratio, emote_tooltip_text, event_name_login, lerp_color,
-        readable_color_on, resolved_badges, resolved_paint, sample_gradient, seventv_emote_id,
-        split_words, strip_reply_prefix, DARK, LIGHT, LONG_WORD_CHARS, MIN_NAME_CONTRAST,
+        DARK, LIGHT, LONG_WORD_CHARS, MIN_NAME_CONTRAST, break_long_word, contrast_ratio,
+        emote_tooltip_text, event_name_login, lerp_color, readable_color_on, resolved_badges,
+        resolved_paint, sample_gradient, seventv_emote_id, split_words, strip_reply_prefix,
     };
     use bks_core::PaintStop;
     use bks_core::{Author, Badge, Emote, EmoteTooltip, NamePaint, PaintKind};

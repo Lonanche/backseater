@@ -8,12 +8,12 @@ mod seventv;
 mod seventv_api;
 
 pub use bttv::BttvProvider;
-pub use event_api::{register_channel, register_emote_set, EmoteSetDelta, SeventvRegistration};
+pub use event_api::{EmoteSetDelta, SeventvRegistration, register_channel, register_emote_set};
 pub use ffz::FfzProvider;
 pub use http::invalidate_url;
 pub use paints::{
-    enabled as paints_enabled, resolve as resolve_cosmetics, set_enabled as set_paints_enabled,
-    Cosmetics, COSMETICS_TTL,
+    COSMETICS_TTL, Cosmetics, enabled as paints_enabled, resolve as resolve_cosmetics,
+    set_enabled as set_paints_enabled,
 };
 pub use registry::{EmoteMap, EmoteRegistry};
 pub use seventv::{SeventvChannelMeta, SeventvProvider};

@@ -126,12 +126,10 @@ fn parse_history_line(channel: &str, line: &str, historical: bool) -> Option<Cha
         }
         tmi::Message::UserNotice(un) => {
             let mut event = usernotice_event(&un, &irc)?;
-            if historical {
-                if let ChatEvent::Event(ev) = &mut event {
-                    ev.details.historical = true;
-                    if let Some(msg) = &mut ev.message {
-                        std::sync::Arc::make_mut(msg).historical = true;
-                    }
+            if historical && let ChatEvent::Event(ev) = &mut event {
+                ev.details.historical = true;
+                if let Some(msg) = &mut ev.message {
+                    std::sync::Arc::make_mut(msg).historical = true;
                 }
             }
             Some(event)

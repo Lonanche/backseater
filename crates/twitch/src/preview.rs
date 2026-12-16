@@ -193,9 +193,10 @@ mod tests {
         // A plain channel page is not a clip.
         assert!(p.match_url("https://www.twitch.tv/somestreamer").is_none());
         // A VOD is not a clip.
-        assert!(p
-            .match_url("https://www.twitch.tv/videos/123456789")
-            .is_none());
+        assert!(
+            p.match_url("https://www.twitch.tv/videos/123456789")
+                .is_none()
+        );
         // A `/clip/` path on some other host must not be claimed.
         assert!(p.match_url("https://example.com/clip/whatever").is_none());
         // A YouTube link is the other provider's job.

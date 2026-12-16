@@ -13,8 +13,8 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 /// The keyring service name credentials are filed under.
 #[cfg(windows)]
@@ -213,7 +213,7 @@ pub fn load_secret<T: DeserializeOwned>(name: &str) -> anyhow::Result<Option<T>>
             Ok(json) => {
                 return Ok(Some(
                     serde_json::from_str(&json).context("parsing saved credentials")?,
-                ))
+                ));
             }
             Err(keyring::Error::NoEntry) => {}
             Err(e) => {

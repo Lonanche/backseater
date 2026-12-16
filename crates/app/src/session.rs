@@ -24,7 +24,7 @@ use bks_platform::ChatEvent;
 use bks_twitch::{EventsubAuth, TwitchActions, TwitchAuth, TwitchSource};
 use bks_youtube::YoutubeActions;
 use tokio::runtime::Handle;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{Mutex, watch};
 
 use crate::source_hub::EventSink as Sink;
 

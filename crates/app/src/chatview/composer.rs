@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{div, img, px, App, Context, Entity, MouseButton, SharedString, Window};
+use gpui::{App, Context, Entity, MouseButton, SharedString, Window, div, img, px};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 
-use super::types::*;
 use super::ChatView;
+use super::types::*;
 use crate::{commands, controller, render, usercard};
 
 impl ChatView {
@@ -315,11 +315,12 @@ impl ChatView {
 
         // Continue an active cycle only if the text is exactly what we last wrote
         // (otherwise the user edited it — start fresh from the new word).
-        if let Some(c) = &self.completion {
-            if c.last_text == text && c.candidates.len() > 1 {
-                let next = (c.index + 1) % c.candidates.len();
-                return self.apply_completion(next, &text, window, cx);
-            }
+        if let Some(c) = &self.completion
+            && c.last_text == text
+            && c.candidates.len() > 1
+        {
+            let next = (c.index + 1) % c.candidates.len();
+            return self.apply_completion(next, &text, window, cx);
         }
 
         // Start a new cycle: find the word ending at the cursor.

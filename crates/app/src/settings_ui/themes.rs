@@ -342,16 +342,15 @@ impl SettingsView {
         field.set(draft, color);
         let draft = draft.clone();
         self.with_app(cx, |app, cx| {
-            if app.settings.theme.custom_name() == Some(draft.name.as_str()) {
-                if let Some(saved) = app
+            if app.settings.theme.custom_name() == Some(draft.name.as_str())
+                && let Some(saved) = app
                     .settings
                     .custom_themes
                     .iter_mut()
                     .find(|t| t.name == draft.name)
-                {
-                    *saved = draft;
-                    app.save_settings(cx);
-                }
+            {
+                *saved = draft;
+                app.save_settings(cx);
             }
             app.reapply_theme_colors(cx);
         });

@@ -15,12 +15,12 @@ mod resolve;
 mod seen;
 mod streams;
 
-pub use actions::{AuthExpired, OnRefreshed, YoutubeActions, MAX_MESSAGE_CHARS};
+pub use actions::{AuthExpired, MAX_MESSAGE_CHARS, OnRefreshed, YoutubeActions};
 pub use connector::YouTubeSource;
 pub use preview::YoutubePreviewProvider;
 pub use seen::{
-    author_roles, channel_id_for, last_chat_time, live_video, login_for, set_official_chat,
-    AuthorRoles,
+    AuthorRoles, author_roles, channel_id_for, last_chat_time, live_video, login_for,
+    set_official_chat,
 };
 
 // Re-exported for unit testing the resolver + renderer parser in isolation.

@@ -10,7 +10,7 @@
 //! `BKS_YOUTUBE_CLIENT_ID` / `BKS_YOUTUBE_CLIENT_SECRET` env vars override it
 //! at runtime (how a local dev build, which has none built in, logs in).
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

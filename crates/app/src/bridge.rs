@@ -129,24 +129,24 @@ fn normalize_youtube(channel: &str) -> String {
     } else {
         format!("https://{channel}")
     };
-    if let Ok(url) = reqwest::Url::parse(&candidate) {
-        if matches!(
+    if let Ok(url) = reqwest::Url::parse(&candidate)
+        && matches!(
             url.host_str(),
             Some("youtube.com" | "www.youtube.com" | "m.youtube.com")
-        ) {
-            let path = url.path().trim_end_matches('/');
-            if let Some(handle) = path.strip_prefix("/@") {
-                return format!(
-                    "@{}",
-                    handle.split('/').next().unwrap_or_default().to_lowercase()
-                );
-            }
-            if let Some(id) = path.strip_prefix("/channel/") {
-                return format!(
-                    "https://www.youtube.com/channel/{}",
-                    id.split('/').next().unwrap_or_default()
-                );
-            }
+        )
+    {
+        let path = url.path().trim_end_matches('/');
+        if let Some(handle) = path.strip_prefix("/@") {
+            return format!(
+                "@{}",
+                handle.split('/').next().unwrap_or_default().to_lowercase()
+            );
+        }
+        if let Some(id) = path.strip_prefix("/channel/") {
+            return format!(
+                "https://www.youtube.com/channel/{}",
+                id.split('/').next().unwrap_or_default()
+            );
         }
     }
     if channel.starts_with("UC") && channel.len() == 24 {
@@ -323,7 +323,10 @@ async fn forward_source(source: Arc<SharedSource>, tx: smol::channel::Sender<Del
                     delivered = event.sequence;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                    let notice = format!("{}: this feed fell behind by {count} updates; restoring recent chat and channel state", source.key.channel);
+                    let notice = format!(
+                        "{}: this feed fell behind by {count} updates; restoring recent chat and channel state",
+                        source.key.channel
+                    );
                     if tx
                         .send(DeliveredEvent::live(ChatEvent::Error(notice)))
                         .await
@@ -721,12 +724,11 @@ pub async fn run_twitch(
                     };
                     let emote_fut = load_emotes(&mut registry, &emote_providers, &meta);
                     let cheer_fut = async {
-                        if let Some(auth) = eventsub.as_ref() {
-                            if let Err(err) =
+                        if let Some(auth) = eventsub.as_ref()
+                            && let Err(err) =
                                 bks_twitch::load_cheermotes(auth, &meta.name, &meta.id).await
-                            {
-                                tracing::warn!("failed to load Twitch cheermotes: {err:#}");
-                            }
+                        {
+                            tracing::warn!("failed to load Twitch cheermotes: {err:#}");
                         }
                     };
                     let load_all =
@@ -753,20 +755,20 @@ pub async fn run_twitch(
                 }
                 // Hand the loaded emotes to the UI for the picker's Twitch tab
                 // (text-only — they aren't shown in chat).
-                if seventv_live.is_none() {
-                    if let Some(st_meta) = SeventvProvider::new().cached_channel_meta(&meta.id) {
-                        let reg = bks_emotes::register_channel(
-                            st_meta.emote_set_id,
-                            st_meta.user_id,
-                            delta_tx.clone(),
-                        );
-                        seventv_live = Some(SeventvLiveState {
-                            reg,
-                            channel_name: meta.name.clone(),
-                            channel_id: meta.id.clone(),
-                            cache_url: st_meta.cache_url,
-                        });
-                    }
+                if seventv_live.is_none()
+                    && let Some(st_meta) = SeventvProvider::new().cached_channel_meta(&meta.id)
+                {
+                    let reg = bks_emotes::register_channel(
+                        st_meta.emote_set_id,
+                        st_meta.user_id,
+                        delta_tx.clone(),
+                    );
+                    seventv_live = Some(SeventvLiveState {
+                        reg,
+                        channel_name: meta.name.clone(),
+                        channel_id: meta.id.clone(),
+                        cache_url: st_meta.cache_url,
+                    });
                 }
                 let _ = tx
                     .send(ChatEvent::Emotes {
@@ -1156,11 +1158,11 @@ fn harvest_emotes(
 ) -> bool {
     let mut added = false;
     for element in &msg.elements {
-        if let bks_core::MessageElement::Emote(emote) = element {
-            if seen.insert(emote.name.clone()) {
-                set.push(Arc::clone(emote));
-                added = true;
-            }
+        if let bks_core::MessageElement::Emote(emote) = element
+            && seen.insert(emote.name.clone())
+        {
+            set.push(Arc::clone(emote));
+            added = true;
         }
     }
     added
@@ -1259,21 +1261,20 @@ async fn run_kick(source: Arc<KickSource>, channel: String, tx: Sink, controller
                 let seventv_fut = load_emotes(&mut registry, &emote_providers, &meta);
                 let (_, native) = tokio::join!(seventv_fut, native_fut);
 
-                if seventv_live.is_none() {
-                    if let Some(st_meta) = SeventvProvider::for_kick().cached_channel_meta(&meta.id)
-                    {
-                        let reg = bks_emotes::register_channel(
-                            st_meta.emote_set_id,
-                            st_meta.user_id,
-                            delta_tx.clone(),
-                        );
-                        seventv_live = Some(SeventvLiveState {
-                            reg,
-                            channel_name: meta.name.clone(),
-                            channel_id: meta.id.clone(),
-                            cache_url: st_meta.cache_url,
-                        });
-                    }
+                if seventv_live.is_none()
+                    && let Some(st_meta) = SeventvProvider::for_kick().cached_channel_meta(&meta.id)
+                {
+                    let reg = bks_emotes::register_channel(
+                        st_meta.emote_set_id,
+                        st_meta.user_id,
+                        delta_tx.clone(),
+                    );
+                    seventv_live = Some(SeventvLiveState {
+                        reg,
+                        channel_name: meta.name.clone(),
+                        channel_id: meta.id.clone(),
+                        cache_url: st_meta.cache_url,
+                    });
                 }
                 match native {
                     Ok(natives) => {
@@ -1348,10 +1349,10 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
     let initial_login = login.borrow_and_update().clone();
     let mut last_yt_gen = initial_login.youtube_generation;
     let mut mod_status = YoutubeModStatus::default();
-    if let Some(status) = mod_status.login_changed(initial_login.youtube_channel_id) {
-        if tx.send(status).await.is_err() {
-            return;
-        }
+    if let Some(status) = mod_status.login_changed(initial_login.youtube_channel_id)
+        && tx.send(status).await.is_err()
+    {
+        return;
     }
     let mut registry = EmoteRegistry::with_globals(youtube_globals().await);
     let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
@@ -1414,11 +1415,10 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                 // A different (or no) account: drop the feed bound to the old one.
                 official.stop(&channel, &tx).await;
                 official.reset();
-                if let Some(status) = mod_status.login_changed(me) {
-                    if tx.send(status).await.is_err() {
+                if let Some(status) = mod_status.login_changed(me)
+                    && tx.send(status).await.is_err() {
                         break;
                     }
-                }
                 official.reconcile(&channel, &session, &mod_status, &tx).await;
                 continue;
             }
@@ -1460,22 +1460,21 @@ async fn run_youtube(source: Arc<YouTubeSource>, channel: String, tx: Sink, sess
                     let _ = tx.send(status).await;
                 }
                 load_emotes(&mut registry, &emote_providers, &meta).await;
-                if seventv_live.is_none() {
-                    if let Some(st_meta) =
+                if seventv_live.is_none()
+                    && let Some(st_meta) =
                         SeventvProvider::for_youtube().cached_channel_meta(&meta.id)
-                    {
-                        let reg = bks_emotes::register_channel(
-                            st_meta.emote_set_id,
-                            st_meta.user_id,
-                            delta_tx.clone(),
-                        );
-                        seventv_live = Some(SeventvLiveState {
-                            reg,
-                            channel_name: meta.name.clone(),
-                            channel_id: meta.id.clone(),
-                            cache_url: st_meta.cache_url,
-                        });
-                    }
+                {
+                    let reg = bks_emotes::register_channel(
+                        st_meta.emote_set_id,
+                        st_meta.user_id,
+                        delta_tx.clone(),
+                    );
+                    seventv_live = Some(SeventvLiveState {
+                        reg,
+                        channel_name: meta.name.clone(),
+                        channel_id: meta.id.clone(),
+                        cache_url: st_meta.cache_url,
+                    });
                 }
                 let merged = merge_picker_emotes(&registry, &meta.name, &native_emotes);
                 emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
@@ -1749,15 +1748,16 @@ async fn run_tiktok(channel: String, tx: Sink) {
     let mut emotes = Vec::new();
     let mut seen = std::collections::HashSet::new();
     while let Some(event) = stream.recv().await {
-        if let ChatEvent::Message(msg) = &event {
-            if emotes.len() < 1024 && harvest_emotes(msg, &mut emotes, &mut seen) {
-                emit_emotes(
-                    bks_core::Platform::TikTok,
-                    Arc::from(emotes.as_slice()),
-                    &tx,
-                )
-                .await;
-            }
+        if let ChatEvent::Message(msg) = &event
+            && emotes.len() < 1024
+            && harvest_emotes(msg, &mut emotes, &mut seen)
+        {
+            emit_emotes(
+                bks_core::Platform::TikTok,
+                Arc::from(emotes.as_slice()),
+                &tx,
+            )
+            .await;
         }
         if tx.send(event).await.is_err() {
             break;

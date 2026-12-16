@@ -26,8 +26,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    px, App, Bounds, Corners, Element, ElementId, EntityId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, RenderImage, SharedString, Style, Window,
+    App, Bounds, Corners, Element, ElementId, EntityId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, Pixels, RenderImage, SharedString, Style, Window, px,
 };
 
 /// Every animated image wakes on multiples of this tick measured from a shared
@@ -229,11 +229,11 @@ impl Element for AnimatedImage {
             if frame.height.0 > 0 {
                 let aspect = frame.width.0 as f32 / frame.height.0 as f32;
                 size.width = self.height * aspect;
-                if let Some(max_w) = self.max_width {
-                    if size.width > max_w {
-                        size.height = self.height * (max_w / size.width);
-                        size.width = max_w;
-                    }
+                if let Some(max_w) = self.max_width
+                    && size.width > max_w
+                {
+                    size.height = self.height * (max_w / size.width);
+                    size.width = max_w;
                 }
             }
         }
@@ -266,12 +266,11 @@ impl Element for AnimatedImage {
         cx: &mut App,
     ) {
         let _ = cx;
-        if let Some((data, frame_index)) = request_layout.image.take() {
-            if let Err(err) =
+        if let Some((data, frame_index)) = request_layout.image.take()
+            && let Err(err) =
                 window.paint_image(bounds, Corners::default(), data, frame_index, false)
-            {
-                tracing::debug!("animated image paint failed for {}: {err:#}", self.url);
-            }
+        {
+            tracing::debug!("animated image paint failed for {}: {err:#}", self.url);
         }
     }
 }

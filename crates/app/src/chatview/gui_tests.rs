@@ -124,13 +124,14 @@ impl Harness {
 
     fn assert_composer_focused(&mut self) {
         self.cx.update(|window, cx| {
-            assert!(self
-                .view
-                .read(cx)
-                .input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window));
+            assert!(
+                self.view
+                    .read(cx)
+                    .input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            );
         });
     }
 
@@ -265,14 +266,15 @@ fn gui_send_error_preserves_draft_and_failed_message_for_retry(cx: &mut TestAppC
     });
     app.draw();
     app.cx.update(|_, cx| {
-        assert!(app
-            .view
-            .read(cx)
-            .channel
-            .read(cx)
-            .rows
-            .iter()
-            .any(|row| matches!(row, Row::Error(text) if text == reason)));
+        assert!(
+            app.view
+                .read(cx)
+                .channel
+                .read(cx)
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Error(text) if text == reason))
+        );
     });
     assert_eq!(app.text(), "new draft");
     app.keys("up");

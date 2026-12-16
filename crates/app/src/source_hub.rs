@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bks_platform::ChatEvent;
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{Notify, broadcast};
 
 const HISTORY_CAPACITY: usize = 1000;
 const STATE_CAPACITY: usize = 4096;
@@ -375,10 +375,12 @@ mod tests {
         ));
         let recovered = hub.subscribe(seen);
         assert_eq!(recovered.seed.len(), 10);
-        assert!(recovered
-            .seed
-            .iter()
-            .all(|event| matches!(&*event.event, ChatEvent::DeleteMessage { .. })));
+        assert!(
+            recovered
+                .seed
+                .iter()
+                .all(|event| matches!(&*event.event, ChatEvent::DeleteMessage { .. }))
+        );
     }
 
     #[test]
@@ -397,10 +399,12 @@ mod tests {
         }
         let replay = hub.subscribe(0);
         assert!(replay.seed.len() <= HISTORY_CAPACITY + STATE_CAPACITY);
-        assert!(replay
-            .seed
-            .iter()
-            .any(|event| matches!(&*event.event, ChatEvent::Emotes { .. })));
+        assert!(
+            replay
+                .seed
+                .iter()
+                .any(|event| matches!(&*event.event, ChatEvent::Emotes { .. }))
+        );
     }
 
     #[test]

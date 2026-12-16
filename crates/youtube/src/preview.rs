@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use bks_preview::{LinkPreview, LinkPreviewProvider, PreviewKind, PreviewTarget};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::api::{InnertubeContext, PLAYER_URL};
 use crate::resolve::is_video_id;
@@ -162,9 +162,10 @@ mod tests {
         assert!(p.match_url("dQw4w9WgXcQ").is_none());
         assert!(p.match_url("https://twitch.tv/somechannel").is_none());
         // A channel/handle page has no video id.
-        assert!(p
-            .match_url("https://www.youtube.com/@somechannel")
-            .is_none());
+        assert!(
+            p.match_url("https://www.youtube.com/@somechannel")
+                .is_none()
+        );
     }
 
     #[test]

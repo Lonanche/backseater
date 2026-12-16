@@ -143,7 +143,7 @@ impl FilteredMessages {
 mod tests {
     use super::*;
     use bks_core::{Author, Platform};
-    use gpui::{px, ListAlignment};
+    use gpui::{ListAlignment, px};
     use std::cell::Cell;
 
     fn message(id: &str, text: &str) -> Arc<Message> {

@@ -34,8 +34,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::eventsub::{
-    delete_subscription, is_transport_limit, notification_events, subscribe, EventsubAuth, Frame,
-    SubResult, EVENTSUB_URL,
+    EVENTSUB_URL, EventsubAuth, Frame, SubResult, delete_subscription, is_transport_limit,
+    notification_events, subscribe,
 };
 
 /// Commands the socket task reacts to.
@@ -405,13 +405,12 @@ async fn run_session(
                     } else {
                         false
                     };
-                    if remove_channel {
-                        if let Some(ch) = channels.remove(&broadcaster_id) {
+                    if remove_channel
+                        && let Some(ch) = channels.remove(&broadcaster_id) {
                             for sub_id in ch.sub_ids {
                                 delete_subscription(&client, auth, &sub_id).await;
                             }
                         }
-                    }
                 }
             },
             _ = tokio::time::sleep_until(frame_deadline) => {
@@ -643,7 +642,7 @@ where
     W: SinkExt<WsMessage> + Unpin,
     R: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    use anyhow::{bail, Context};
+    use anyhow::{Context, bail};
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let frame = tokio::time::timeout_at(deadline, read.next())

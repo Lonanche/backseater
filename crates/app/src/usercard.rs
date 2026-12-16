@@ -10,9 +10,9 @@ use bks_core::Platform;
 use bks_kick::KickUserInfo;
 use bks_twitch::{SubAge, TwitchUserCard};
 use gpui::prelude::*;
-use gpui::{div, img, px, rgb, FontWeight, SharedString};
+use gpui::{FontWeight, SharedString, div, img, px, rgb};
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 /// Async-loaded account stats for the card header.
 pub enum Stats {
@@ -385,7 +385,7 @@ fn friendly_date(rfc3339: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{friendly_date, kick_sub_line, sub_line, UserCard};
+    use super::{UserCard, friendly_date, kick_sub_line, sub_line};
     use bks_core::{Badge, Platform};
     use bks_twitch::SubAge;
 

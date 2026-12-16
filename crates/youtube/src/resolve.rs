@@ -81,10 +81,10 @@ pub fn extract_video_id(source: &str) -> Option<String> {
     }
     // /live/<id>, /shorts/<id>, /embed/<id>
     for marker in ["/live/", "/shorts/", "/embed/"] {
-        if let Some(rest) = split_after(&lower, s, marker) {
-            if let Some(id) = first_id_segment(rest) {
-                return Some(id);
-            }
+        if let Some(rest) = split_after(&lower, s, marker)
+            && let Some(id) = first_id_segment(rest)
+        {
+            return Some(id);
         }
     }
     None
@@ -184,10 +184,9 @@ pub async fn resolve_live_video_id(source: &str) -> Option<String> {
         // endpoint (covers channels whose /live page didn't carry the canonical).
         if let Some(channel_id) =
             first_match(&html, &CHANNEL_ID_HTML_RES).filter(|id| is_channel_id(id))
+            && let Some(id) = probe_live_video_id(&channel_id).await
         {
-            if let Some(id) = probe_live_video_id(&channel_id).await {
-                return Some(id);
-            }
+            return Some(id);
         }
     }
     None
@@ -262,12 +261,12 @@ fn capture_query_param(s: &str, key: &str) -> Option<String> {
     let (_, query) = s.split_once('?')?;
     let query = query.split('#').next().unwrap_or(query);
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                let seg = v.split('/').next().unwrap_or("");
-                if is_video_id(seg) {
-                    return Some(seg.to_string());
-                }
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            let seg = v.split('/').next().unwrap_or("");
+            if is_video_id(seg) {
+                return Some(seg.to_string());
             }
         }
     }

@@ -21,17 +21,17 @@ mod videos;
 mod viewers;
 
 pub use actions::{TwitchActions, TwitchUserCard};
-pub use badges::{fetch_badges, BadgeMap};
+pub use badges::{BadgeMap, fetch_badges};
 pub use cheers::{load_cheermotes, resolve_cheermotes};
 pub use connector::{TwitchAuth, TwitchSource};
 pub use eventsub::EventsubAuth;
-pub use eventsub_manager::{register as register_eventsub, Registration as EventsubRegistration};
-pub use helix::{fetch_pinned_message, Chatter, Chatters, UserInfo};
+pub use eventsub_manager::{Registration as EventsubRegistration, register as register_eventsub};
+pub use helix::{Chatter, Chatters, UserInfo, fetch_pinned_message};
 pub use history::{fetch_gap, fetch_recent};
-pub use ivr::{fetch_live_status, LiveStatus, SubAge};
+pub use ivr::{LiveStatus, SubAge, fetch_live_status};
 pub use preview::TwitchClipPreviewProvider;
-pub use pubsub::{register as register_pubsub, PubsubRegistration};
-pub use shared_chat::{load_shared_source, shared_source, SharedSource};
+pub use pubsub::{PubsubRegistration, register as register_pubsub};
+pub use shared_chat::{SharedSource, load_shared_source, shared_source};
 pub use videos::fetch_last_stream;
 pub use viewers::fetch_viewer_count;
 

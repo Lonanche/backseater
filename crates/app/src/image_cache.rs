@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use futures::FutureExt;
 use gpui::{
-    hash, App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImageCacheItem,
-    ImgResourceLoader, RenderImage, Resource, Window,
+    App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImageCacheItem, ImgResourceLoader,
+    RenderImage, Resource, Window, hash,
 };
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -205,23 +205,23 @@ impl Entry {
                         _pin: self.pin.clone(),
                         retry: None,
                     });
-                if let Slot::Failed(failed_at) = &self.slot {
-                    if state.retry.as_ref().is_none_or(|(at, _)| at != failed_at) {
-                        let delay =
-                            FAILED_RETRY_COOLDOWN.saturating_sub(now.duration_since(*failed_at));
-                        let timer = cx.background_executor().timer(delay);
-                        // Element state owns the task: scrolling away or closing
-                        // the window cancels it. Refreshing the live window also
-                        // retries static images inside cached views, without
-                        // retaining or notifying a potentially released view.
-                        state.retry = Some((
-                            *failed_at,
-                            window.spawn(cx, async move |cx| {
-                                timer.await;
-                                let _ = cx.update(|window, _| window.refresh());
-                            }),
-                        ));
-                    }
+                if let Slot::Failed(failed_at) = &self.slot
+                    && state.retry.as_ref().is_none_or(|(at, _)| at != failed_at)
+                {
+                    let delay =
+                        FAILED_RETRY_COOLDOWN.saturating_sub(now.duration_since(*failed_at));
+                    let timer = cx.background_executor().timer(delay);
+                    // Element state owns the task: scrolling away or closing
+                    // the window cancels it. Refreshing the live window also
+                    // retries static images inside cached views, without
+                    // retaining or notifying a potentially released view.
+                    state.retry = Some((
+                        *failed_at,
+                        window.spawn(cx, async move |cx| {
+                            timer.await;
+                            let _ = cx.update(|window, _| window.refresh());
+                        }),
+                    ));
                 }
                 ((), state)
             });
@@ -336,12 +336,11 @@ impl LruImageCache {
     /// in every window. Visible element-state pins override both eviction rules.
     fn sweep(&mut self, cx: &mut App) {
         for entry in self.entries.values_mut() {
-            if entry.decoded_bytes == 0 {
-                if let Slot::Image(item) = &mut entry.slot {
-                    if let Some(Ok(image)) = item.get() {
-                        self.decoded_bytes += entry.account_image(&image);
-                    }
-                }
+            if entry.decoded_bytes == 0
+                && let Slot::Image(item) = &mut entry.slot
+                && let Some(Ok(image)) = item.get()
+            {
+                self.decoded_bytes += entry.account_image(&image);
             }
         }
         let now = Instant::now();
@@ -387,10 +386,10 @@ impl LruImageCache {
 /// Frees a slot's decoded image (from every window), if it holds one that finished
 /// loading. A failed slot has nothing to free.
 fn drop_slot(slot: Slot, window: Option<&mut Window>, cx: &mut App) {
-    if let Slot::Image(mut item) = slot {
-        if let Some(Ok(image)) = item.get() {
-            cx.drop_image(image, window);
-        }
+    if let Slot::Image(mut item) = slot
+        && let Some(Ok(image)) = item.get()
+    {
+        cx.drop_image(image, window);
     }
 }
 
@@ -593,12 +592,12 @@ async fn load_poster(
     let bytes = image_bytes(&url, cache.clone()).await?;
     let _permit = poster_decode_semaphore().acquire().await;
     let result = decode_poster(&bytes);
-    if result.is_err() {
-        if let Some(path) = cache {
-            crate::bridge::runtime().spawn_blocking(move || {
-                let _ = std::fs::remove_file(path);
-            });
-        }
+    if result.is_err()
+        && let Some(path) = cache
+    {
+        crate::bridge::runtime().spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
     }
     result
 }
@@ -620,15 +619,13 @@ const TMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// Best-effort mtime bump so the prune sees this file as recently used.
 fn touch(path: &std::path::Path) {
     let now = std::time::SystemTime::now();
-    if let Ok(meta) = std::fs::metadata(path) {
-        if let Ok(mtime) = meta.modified() {
-            if now
-                .duration_since(mtime)
-                .is_ok_and(|age| age < TOUCH_MIN_AGE)
-            {
-                return;
-            }
-        }
+    if let Ok(meta) = std::fs::metadata(path)
+        && let Ok(mtime) = meta.modified()
+        && now
+            .duration_since(mtime)
+            .is_ok_and(|age| age < TOUCH_MIN_AGE)
+    {
+        return;
     }
     if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
         let _ = f.set_modified(now);
@@ -724,12 +721,12 @@ async fn load_cached(
     let bytes = image_bytes(&url, cache.clone()).await?;
     let _permit = decode_semaphore().acquire().await;
     let result = decode_frames(&bytes, &url);
-    if result.is_err() {
-        if let Some(path) = cache {
-            crate::bridge::runtime().spawn_blocking(move || {
-                let _ = std::fs::remove_file(path);
-            });
-        }
+    if result.is_err()
+        && let Some(path) = cache
+    {
+        crate::bridge::runtime().spawn_blocking(move || {
+            let _ = std::fs::remove_file(path);
+        });
     }
     result.inspect_err(|err| tracing::warn!("image: decode failed for {url} ({err:#})"))
 }
@@ -1605,11 +1602,13 @@ mod tests {
             vec![],
         )
         .await;
-        assert!(read_response_bytes(resp)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("too large"));
+        assert!(
+            read_response_bytes(resp)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
         let mut body = format!("{:x}\r\n", MAX_IMAGE_BYTES + 1).into_bytes();
         body.resize(body.len() + MAX_IMAGE_BYTES + 1, b'x');
         body.extend_from_slice(b"\r\n0\r\n\r\n");
@@ -1618,11 +1617,13 @@ mod tests {
             body,
         )
         .await;
-        assert!(read_response_bytes(resp)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("exceeds"));
+        assert!(
+            read_response_bytes(resp)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
         let resp = response(
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".into(),
             b"ok".to_vec(),

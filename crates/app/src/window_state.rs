@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use gpui::{px, App, Bounds, Pixels, Point, Size, WindowBounds, WindowOptions};
+use gpui::{App, Bounds, Pixels, Point, Size, WindowBounds, WindowOptions, px};
 use gpui_component::TitleBar;
 use serde::{Deserialize, Serialize};
 

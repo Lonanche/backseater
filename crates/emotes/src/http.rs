@@ -72,14 +72,14 @@ pub(crate) fn cache_get(url: &str) -> Option<Vec<Emote>> {
 pub(crate) fn cache_put(url: &str, emotes: &[Emote]) {
     let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-    if !map.contains_key(url) && map.len() >= MAX_CACHE_ENTRIES {
-        if let Some(oldest_key) = map
+    if !map.contains_key(url)
+        && map.len() >= MAX_CACHE_ENTRIES
+        && let Some(oldest_key) = map
             .iter()
             .min_by_key(|(_, (at, _))| *at)
             .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest_key);
-        }
+    {
+        map.remove(&oldest_key);
     }
     map.insert(url.to_string(), (Instant::now(), emotes.to_vec()));
 }

@@ -21,11 +21,11 @@
 
 use gpui::prelude::*;
 use gpui::{
-    div, image_cache, list, px, App, Context, FollowMode, FontWeight, MouseButton, Pixels, Point,
-    SharedString, WeakEntity, Window,
+    App, Context, FollowMode, FontWeight, MouseButton, Pixels, Point, SharedString, WeakEntity,
+    Window, div, image_cache, list, px,
 };
 use gpui_component::scroll::ScrollableElement;
-use gpui_component::{h_flex, v_flex, ActiveTheme};
+use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use super::popups::{
     mention_click_for, mention_click_for_platform, mod_click_for, name_click_for,
@@ -33,7 +33,7 @@ use super::popups::{
 };
 use super::{ChatView, EmotePopup, Row};
 use crate::channel_store::ChannelModel;
-use crate::{render, ORDINAL_STRIDE, SCROLLBAR_WIDTH};
+use crate::{ORDINAL_STRIDE, SCROLLBAR_WIDTH, render};
 use bks_core::Message;
 
 /// A row's local calendar date, when it has one (messages and events carry a
@@ -545,7 +545,7 @@ impl Render for LogView {
                         .into_any_element()
                 }
                 Row::Event { .. } if hide_events_in_log => {
-                    return divider_only(&divider, &trailing)
+                    return divider_only(&divider, &trailing);
                 }
                 Row::Event {
                     platform,

@@ -4,11 +4,7 @@
 /// → `"month"`, `plural(2, …)` → `"months"`. Connectors use it for sub/gift/
 /// viewer/Kick counts so the "is it 1?" check isn't hand-written everywhere.
 pub fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
-    if n == 1 {
-        one
-    } else {
-        many
-    }
+    if n == 1 { one } else { many }
 }
 
 /// Formats a count with thousands separators (`1234567` → `"1,234,567"`) —

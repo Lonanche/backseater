@@ -33,7 +33,7 @@ use gpui::{App, Context, Entity, EventEmitter, Global, Task, WeakEntity};
 
 use bks_platform::EventKind;
 
-use crate::chatview::{history_insert_index, row_key, ActivePin, LiveInfo, Row};
+use crate::chatview::{ActivePin, LiveInfo, Row, history_insert_index, row_key};
 use crate::controller::Controller;
 use crate::session::Session;
 use crate::source_hub::DeliveredEvent;
@@ -617,10 +617,10 @@ impl ChannelModel {
             }
             // A trimmed row's suspicious mark goes with it (the side-table
             // otherwise only grows).
-            if let Row::Message { msg, .. } = &row {
-                if let Some(ids) = self.suspicious_ids.get_mut(&msg.platform) {
-                    ids.remove(msg.id.as_str());
-                }
+            if let Row::Message { msg, .. } = &row
+                && let Some(ids) = self.suspicious_ids.get_mut(&msg.platform)
+            {
+                ids.remove(msg.id.as_str());
             }
             self.rows_generation += 1;
             cx.emit(ChannelEvent::RemovedFront {
@@ -792,21 +792,21 @@ impl ChannelModel {
         // it's already waiting, attach it so it renders under this header;
         // otherwise remember that the event showed first, so the message
         // (arriving shortly) renders as a normal row below it.
-        if kind == EventKind::Reward {
-            if let Some(name) = details.actor.as_deref() {
-                let key = name.to_lowercase();
-                let want = details.redeem_input.as_deref();
-                if let Some(reward_msg) = self.take_pending_reward_msg(&key, want) {
-                    message = Some(reward_msg);
-                } else {
-                    // Drop entries whose message never arrived so the map
-                    // can't grow unbounded (a text reward should always
-                    // emit a message, but be defensive).
-                    self.recent_reward_events
-                        .retain(|_, at| at.elapsed() < REWARD_PAIR_WINDOW);
-                    self.recent_reward_events
-                        .insert(key, std::time::Instant::now());
-                }
+        if kind == EventKind::Reward
+            && let Some(name) = details.actor.as_deref()
+        {
+            let key = name.to_lowercase();
+            let want = details.redeem_input.as_deref();
+            if let Some(reward_msg) = self.take_pending_reward_msg(&key, want) {
+                message = Some(reward_msg);
+            } else {
+                // Drop entries whose message never arrived so the map
+                // can't grow unbounded (a text reward should always
+                // emit a message, but be defensive).
+                self.recent_reward_events
+                    .retain(|_, at| at.elapsed() < REWARD_PAIR_WINDOW);
+                self.recent_reward_events
+                    .insert(key, std::time::Instant::now());
             }
         }
         // Retain the event in its own buffer (survives chat-ring trimming)
@@ -819,12 +819,11 @@ impl ChannelModel {
         );
         // The first grouped child marks its announcement, so the panel knows the
         // summary row is expandable without rescanning the buffer at render.
-        if let Some(g) = group {
-            if let Some(ix) = g.checked_sub(self.events_base) {
-                if let Some(summary) = self.events.get_mut(ix as usize) {
-                    summary.has_grouped_children = true;
-                }
-            }
+        if let Some(g) = group
+            && let Some(ix) = g.checked_sub(self.events_base)
+            && let Some(summary) = self.events.get_mut(ix as usize)
+        {
+            summary.has_grouped_children = true;
         }
         let accent = details.accent;
         let actor = details.actor.clone();
@@ -908,15 +907,14 @@ impl ChannelModel {
                 resolved,
                 ..
             } = row
+                && id == message_id
             {
-                if id == message_id {
-                    *resolved = Some((status, moderator));
-                    cx.emit(ChannelEvent::RowsChanged(RowChange::Message(
-                        Platform::Twitch,
-                        message_id.to_string(),
-                    )));
-                    break;
-                }
+                *resolved = Some((status, moderator));
+                cx.emit(ChannelEvent::RowsChanged(RowChange::Message(
+                    Platform::Twitch,
+                    message_id.to_string(),
+                )));
+                break;
             }
         }
     }
@@ -1446,12 +1444,11 @@ pub fn get_or_create(
         cx.set_global(ChannelStore::default());
     }
     // Reuse a live model for this key.
-    if !key.is_empty() {
-        if let Some(weak) = cx.global::<ChannelStore>().channels.get(&key) {
-            if let Some(model) = weak.upgrade() {
-                return model;
-            }
-        }
+    if !key.is_empty()
+        && let Some(weak) = cx.global::<ChannelStore>().channels.get(&key)
+        && let Some(model) = weak.upgrade()
+    {
+        return model;
     }
 
     let model = build_model(
@@ -1587,15 +1584,15 @@ fn gift_group(
         }
         return None;
     }
-    if details.recipient.is_some() {
-        if let Some((seq, remaining)) = pending.get_mut(&key) {
-            let group = Some(*seq);
-            *remaining -= 1;
-            if *remaining == 0 {
-                pending.remove(&key);
-            }
-            return group;
+    if details.recipient.is_some()
+        && let Some((seq, remaining)) = pending.get_mut(&key)
+    {
+        let group = Some(*seq);
+        *remaining -= 1;
+        if *remaining == 0 {
+            pending.remove(&key);
         }
+        return group;
     }
     None
 }

@@ -9,7 +9,7 @@
 #[cfg(test)]
 use std::sync::Arc;
 
-use bks_core::{contains_ci, Message};
+use bks_core::{Message, contains_ci};
 
 #[cfg(test)]
 use crate::chatview::Row;

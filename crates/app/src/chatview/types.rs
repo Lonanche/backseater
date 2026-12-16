@@ -2,7 +2,7 @@ use bks_core::Message;
 use bks_platform::EventKind;
 use gpui::prelude::*;
 use gpui::{
-    px, Context, Entity, FollowMode, ListAlignment, ListState, Pixels, Point, SharedString, Window,
+    Context, Entity, FollowMode, ListAlignment, ListState, Pixels, Point, SharedString, Window, px,
 };
 use gpui_component::menu::PopupMenu;
 

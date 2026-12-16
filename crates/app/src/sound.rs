@@ -17,8 +17,8 @@ pub(crate) fn play_ping() {
 
 #[cfg(windows)]
 fn play_ping_raw() {
-    use windows::core::PCWSTR;
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    use windows::core::PCWSTR;
 
     static PING: &[u8] = include_bytes!("../assets/sounds/ping.wav");
     // SND_MEMORY reinterprets the "name" pointer as the in-memory wav; ASYNC

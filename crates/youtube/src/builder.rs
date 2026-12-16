@@ -378,10 +378,10 @@ fn emoji_fallback_text(emoji: &Value) -> String {
     {
         return shortcut.to_string();
     }
-    if let Some(id) = emoji.get("emojiId").and_then(Value::as_str) {
-        if !id.is_empty() {
-            return id.to_string();
-        }
+    if let Some(id) = emoji.get("emojiId").and_then(Value::as_str)
+        && !id.is_empty()
+    {
+        return id.to_string();
     }
     emoji["image"]["accessibility"]["accessibilityData"]["label"]
         .as_str()

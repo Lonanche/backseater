@@ -45,20 +45,20 @@ use std::sync::Arc;
 use bks_platform::EventKind;
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, AnyWindowHandle, App, Context, Div, ElementId, Entity, FontWeight, MouseButton,
-    Pixels, Point, SharedString, Size, Stateful, Subscription, Task, WeakEntity, Window,
+    AnyWindowHandle, App, Context, Div, ElementId, Entity, FontWeight, MouseButton, Pixels, Point,
+    SharedString, Size, Stateful, Subscription, Task, WeakEntity, Window, div, img, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme, IconName, Root, Sizable, TitleBar, WindowExt};
+use gpui_component::{ActiveTheme, IconName, Root, Sizable, TitleBar, WindowExt, h_flex, v_flex};
 
 use chatview::{ChatView, LiveInfo};
 use controller::Controller;
 use mentions::MentionStore;
 use session::Session;
 use settings::Settings;
-use settings_ui::{card_divider, Panel, SettingsView, TermKind, TermList, TermScope};
+use settings_ui::{Panel, SettingsView, TermKind, TermList, TermScope, card_divider};
 use tabs::TabConfig;
 
 const SYSTEM_FONT_FAMILY: &str = ".SystemUIFont";
@@ -478,18 +478,20 @@ impl BackseaterApp {
         // and closing. Runs regardless of the current setting (so switching to
         // Auto applies instantly and the settings panel can show the detection
         // state); the scan itself runs off the main thread.
-        let _obs_watch = cx.spawn(async move |weak, cx| loop {
-            cx.background_executor()
-                .timer(streamer_mode::POLL_INTERVAL)
-                .await;
-            let running = cx
-                .background_executor()
-                .spawn(async { streamer_mode::broadcast_software_running() })
-                .await;
-            tracing::debug!("broadcast-software poll: running={running}");
-            let ok = weak.update(cx, |this, cx| this.set_obs_running(running, cx));
-            if ok.is_err() {
-                break;
+        let _obs_watch = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(streamer_mode::POLL_INTERVAL)
+                    .await;
+                let running = cx
+                    .background_executor()
+                    .spawn(async { streamer_mode::broadcast_software_running() })
+                    .await;
+                tracing::debug!("broadcast-software poll: running={running}");
+                let ok = weak.update(cx, |this, cx| this.set_obs_running(running, cx));
+                if ok.is_err() {
+                    break;
+                }
             }
         });
 
@@ -1040,11 +1042,11 @@ impl BackseaterApp {
             if self.chip_tip == Some(ix) {
                 return; // already showing this chip's tooltip
             }
-            let gen = self.chip_tip_gen;
+            let generation = self.chip_tip_gen;
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(CHIP_TIP_SHOW_DELAY).await;
                 this.update(cx, |this, cx| {
-                    if this.chip_tip_gen == gen && this.chip_hovered == Some(ix) {
+                    if this.chip_tip_gen == generation && this.chip_hovered == Some(ix) {
                         this.chip_tip = Some(ix);
                         this.chip_tip_hovered = false;
                         cx.notify();
@@ -1227,12 +1229,12 @@ impl BackseaterApp {
     /// The deferred half of [`pop_out_mentions`], run from a plain `App` context.
     fn open_mentions_window(app: Entity<Self>, cx: &mut App) {
         // Only one Mentions window: focus the existing one if it's still open.
-        if let Some(handle) = app.read(cx).mentions_window {
-            if child_window::focus_existing(handle, None, cx) {
-                return;
-            }
-            // The window closed under us — fall through and open a fresh one.
+        if let Some(handle) = app.read(cx).mentions_window
+            && child_window::focus_existing(handle, None, cx)
+        {
+            return;
         }
+        // The window closed under us — fall through and open a fresh one.
         let (parent, display) = child_window::parent_bounds(app.read(cx).main_window, cx);
         let bounds = child_window::centered_on(parent, popout::MENTIONS_WINDOW_SIZE);
         let mention_store = app.read(cx).mention_store.clone();
@@ -1275,8 +1277,8 @@ impl BackseaterApp {
             .settings_view
             .as_ref()
             .and_then(WeakEntity::upgrade);
-        if let (Some((handle, _)), Some(view)) = (existing, view) {
-            if handle
+        if let (Some((handle, _)), Some(view)) = (existing, view)
+            && handle
                 .update(cx, |_, window, cx| {
                     window.set_window_title(panel.title());
                     view.update(cx, |view, cx| view.set_panel(panel, window, cx));
@@ -1284,9 +1286,8 @@ impl BackseaterApp {
                     window.activate_window();
                 })
                 .is_ok()
-            {
-                return;
-            }
+        {
+            return;
         }
         let parent = app.read(cx).main_window;
         let host = app.clone();
@@ -1409,10 +1410,10 @@ impl BackseaterApp {
             self.popout_views
                 .retain(|(_, weak)| weak.upgrade().is_some());
             for (pop_id, weak) in &self.popout_views {
-                if *pop_id == id {
-                    if let Some(pop_view) = weak.upgrade() {
-                        pop_view.update(cx, |v, cx| v.reconnect(config.clone(), false, cx));
-                    }
+                if *pop_id == id
+                    && let Some(pop_view) = weak.upgrade()
+                {
+                    pop_view.update(cx, |v, cx| v.reconnect(config.clone(), false, cx));
                 }
             }
         } else {
@@ -1472,10 +1473,10 @@ impl BackseaterApp {
         self.popout_views
             .retain(|(_, weak)| weak.upgrade().is_some());
         for (id, weak) in &self.popout_views {
-            if *id == tab_id {
-                if let Some(view) = weak.upgrade() {
-                    view.update(cx, |view, cx| f(view, cx));
-                }
+            if *id == tab_id
+                && let Some(view) = weak.upgrade()
+            {
+                view.update(cx, |view, cx| f(view, cx));
             }
         }
     }
@@ -2133,22 +2134,24 @@ impl BackseaterApp {
     /// Velopack call (network + disk) runs off the main thread. Finding one
     /// downloads it, shows the banner, and ends the loop.
     fn spawn_update_watch(cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |weak, cx| loop {
-            let version = cx
-                .background_executor()
-                .spawn(async { updater::check_and_download() })
-                .await;
-            if let Some(version) = version {
-                weak.update(cx, |this, cx| {
-                    this.update_ready = Some(version);
-                    cx.notify();
-                })
-                .ok();
-                break;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                let version = cx
+                    .background_executor()
+                    .spawn(async { updater::check_and_download() })
+                    .await;
+                if let Some(version) = version {
+                    weak.update(cx, |this, cx| {
+                        this.update_ready = Some(version);
+                        cx.notify();
+                    })
+                    .ok();
+                    break;
+                }
+                cx.background_executor()
+                    .timer(updater::CHECK_INTERVAL)
+                    .await;
             }
-            cx.background_executor()
-                .timer(updater::CHECK_INTERVAL)
-                .await;
         })
     }
 
@@ -3079,7 +3082,7 @@ fn init_logging() {
 
     #[cfg(all(windows, not(debug_assertions)))]
     unsafe {
-        use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {

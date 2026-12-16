@@ -1,15 +1,15 @@
 use bks_core::Message;
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, App, Context, Entity, FontWeight, MouseButton, Pixels, Point, SharedString,
-    Window,
+    App, Context, Entity, FontWeight, MouseButton, Pixels, Point, SharedString, Window, div, img,
+    px,
 };
 use gpui_component::button::Button;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use gpui_component::{v_flex, ActiveTheme, Sizable};
+use gpui_component::{ActiveTheme, Sizable, v_flex};
 
-use super::types::*;
 use super::ChatView;
+use super::types::*;
 use crate::render;
 
 impl ChatView {
@@ -196,7 +196,7 @@ impl ChatView {
             return;
         }
         self.link_preview_gen += 1;
-        let gen = self.link_preview_gen;
+        let generation = self.link_preview_gen;
         self.link_preview = Some(LinkPreviewHover {
             url: url.clone(),
             anchor,
@@ -226,11 +226,11 @@ impl ChatView {
                 .timer(LINK_PREVIEW_SHOW_DELAY)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.link_preview_gen == gen {
-                    if let Some(p) = &mut this.link_preview {
-                        p.shown = true;
-                        cx.notify();
-                    }
+                if this.link_preview_gen == generation
+                    && let Some(p) = &mut this.link_preview
+                {
+                    p.shown = true;
+                    cx.notify();
                 }
             });
         })

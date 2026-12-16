@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
 
-use crate::http::{fetch_cached, shared_client};
 use crate::EmoteProvider;
+use crate::http::{fetch_cached, shared_client};
 
 const GLOBAL_URL: &str = "https://7tv.io/v3/emote-sets/global";
 const TWITCH_USER_URL: &str = "https://7tv.io/v3/users/twitch/";

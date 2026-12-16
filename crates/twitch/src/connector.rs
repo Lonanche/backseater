@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use bks_core::{plural, Author, Badge, Color, Message, MessageElement, Platform, ReplyParent};
+use bks_core::{Author, Badge, Color, Message, MessageElement, Platform, ReplyParent, plural};
 use bks_platform::{ChannelMeta, ChatEvent, ChatSource, ChatStream, EventDetails, EventKind};
 use std::sync::Mutex;
 
@@ -187,12 +187,11 @@ pub(crate) fn usernotice_event(
     let mut text = un.system_message()?.to_string();
     let mut details = usernotice_details(un, irc);
     if let tmi::msg::user_notice::Event::SubOrResub(sub) = un.event() {
-        if let Some(advance_months) = multimonth_advance(irc) {
-            if !text.to_ascii_lowercase().contains("in advance") {
-                if let Some(formatted) = format_multimonth_sub_text(un, sub, irc, advance_months) {
-                    text = formatted;
-                }
-            }
+        if let Some(advance_months) = multimonth_advance(irc)
+            && !text.to_ascii_lowercase().contains("in advance")
+            && let Some(formatted) = format_multimonth_sub_text(un, sub, irc, advance_months)
+        {
+            text = formatted;
         }
     } else if un.event_id() == "modiversary" {
         // Unlike most USERNOTICEs, the modiversary system text omits the name.

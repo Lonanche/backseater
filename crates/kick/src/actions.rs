@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
@@ -351,7 +351,10 @@ mod tests {
                     }
                 }
             }
-            let response = format!("HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let response = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
             socket.write_all(response.as_bytes()).await.unwrap();
             String::from_utf8(request).unwrap()
         });
@@ -376,10 +379,12 @@ mod tests {
         second.unwrap();
         assert_eq!(actions.access_token().await, "new");
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(server
-            .await
-            .unwrap()
-            .contains(r#""refresh_token":"refresh""#));
+        assert!(
+            server
+                .await
+                .unwrap()
+                .contains(r#""refresh_token":"refresh""#)
+        );
     }
 
     #[tokio::test]
@@ -397,12 +402,14 @@ mod tests {
     async fn invalid_grant_requires_login_again() {
         let (url, server) = broker(400, r#"{"error":"invalid_grant"}"#).await;
         let actions = KickActions::new("old".into(), "refresh".into(), url);
-        assert!(actions
-            .refresh("old")
-            .await
-            .unwrap_err()
-            .downcast_ref::<AuthExpired>()
-            .is_some());
+        assert!(
+            actions
+                .refresh("old")
+                .await
+                .unwrap_err()
+                .downcast_ref::<AuthExpired>()
+                .is_some()
+        );
         server.await.unwrap();
     }
 }

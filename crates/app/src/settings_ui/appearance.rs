@@ -409,8 +409,8 @@ impl SettingsView {
     /// project links, and the install location. The version lives here (not
     /// chat/window chrome).
     pub(super) fn about_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui_component::switch::Switch;
         use gpui_component::Icon;
+        use gpui_component::switch::Switch;
         let link = |id: &'static str, label: &'static str, url: String, cx: &Context<Self>| {
             h_flex()
                 .id(id)

@@ -1,14 +1,14 @@
 use bks_core::Message;
 use gpui::prelude::*;
-use gpui::{div, px, App, Context, Entity, FontWeight, MouseButton, SharedString, Window};
+use gpui::{App, Context, Entity, FontWeight, MouseButton, SharedString, Window, div, px};
 use gpui_component::button::Button;
 use gpui_component::dialog::DialogButtonProps;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex, ActiveTheme, Sizable, WindowExt};
+use gpui_component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
 
+use super::ChatView;
 use super::popups::*;
 use super::types::*;
-use super::ChatView;
 use crate::{commands, controller, render, selectable};
 
 impl ChatView {
