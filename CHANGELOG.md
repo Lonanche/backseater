@@ -3,6 +3,46 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.8.5
+
+**TL;DR:** Live 7TV emote updates right in chat, multi-month Twitch sub notices,
+faster rendering and lower memory/network usage, plus a big batch of reliability,
+window, and security fixes.
+
+### New
+
+- **Live 7TV emote updates:** When a channel adds, removes, renames, or switches
+  its 7TV emotes mid-stream, chat, the emote picker, and `:` autocomplete update
+  on the spot without rejoining. You'll also get a quick `[7TV]` notice in chat
+  (which you can turn off in Settings → Appearance → Chat).
+- **Multi-month Twitch sub notices:** Twitch sub and resub notices now show when
+  someone subscribes for multiple months in advance.
+
+### Improvements
+
+- **Smoother & faster chat:** Upgraded the UI engine and sped up chat rendering,
+  animated emotes, and image caching so scrolling and busy chats feel smoother
+  and use less memory.
+- **Lighter multi-tab connections:** Open tabs now share connections behind the
+  scenes (for Twitch, Kick, and 7TV), cutting down on duplicate network traffic
+  and reconnects.
+- **Stronger security & safer saving:** Tightened image/link loading checks,
+  login/token requests, and how your settings and logins are saved so they stay
+  safe and don't get overwritten or lost.
+
+### Fixes
+
+- **More reliable popout & settings windows:** Fixed duplicate windows opening
+  on fast clicks, font-size changes staying in sync across popouts, `Escape`
+  always closing child windows, theme edit/delete buttons not accidentally
+  switching themes, and link preview popups not flashing after you move the
+  mouse away.
+- **Better Twitch, Kick, YouTube & TikTok stability:** Fixed reconnect loops,
+  dropped messages, wrong Twitch subscriber badge labels, Kick emote/mode
+  refreshes, YouTube VOD-replay mix-ups, and TikTok retry timing.
+- **Better text & highlight matching:** Fixed edge cases with non-English /
+  Unicode names and keywords.
+
 ## v0.8.0
 
 **TL;DR:** Fixed missing Twitch badges, clip previews, viewer seeds, and offline
