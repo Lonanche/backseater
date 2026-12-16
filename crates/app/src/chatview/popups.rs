@@ -228,6 +228,7 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 if this.link_preview_gen == generation
                     && let Some(p) = &mut this.link_preview
+                    && p.hovering
                 {
                     p.shown = true;
                     cx.notify();

@@ -33,15 +33,18 @@ const OP_UNSUBSCRIBE: u64 = 36;
 #[derive(Clone, Debug)]
 pub enum EmoteSetDelta {
     Added {
+        emote_set_id: String,
         emote: Emote,
         actor: Option<String>,
     },
     Removed {
+        emote_set_id: String,
         id: String,
         name: Option<String>,
         actor: Option<String>,
     },
     Renamed {
+        emote_set_id: String,
         id: String,
         old_name: Option<String>,
         new_name: String,
@@ -52,6 +55,19 @@ pub enum EmoteSetDelta {
         new_set_name: Option<String>,
         actor: Option<String>,
     },
+}
+
+impl EmoteSetDelta {
+    /// The emote set this delta applies to, or `None` for user-level
+    /// [`SetSwitched`](Self::SetSwitched) dispatches.
+    pub fn emote_set_id(&self) -> Option<&str> {
+        match self {
+            Self::Added { emote_set_id, .. }
+            | Self::Removed { emote_set_id, .. }
+            | Self::Renamed { emote_set_id, .. } => Some(emote_set_id.as_str()),
+            Self::SetSwitched { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -243,6 +259,10 @@ async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
         let shutdown = run_session(&mut subs, &mut commands).await;
         if shutdown {
             break;
+        }
+        if subs.is_empty() {
+            attempt = 0;
+            continue;
         }
         if started.elapsed() > Duration::from_secs(60) {
             attempt = 0;
@@ -579,6 +599,7 @@ fn parse_emote_set_dispatch(
             && let Some(emote) = to_emote(active)
         {
             deltas.push(EmoteSetDelta::Added {
+                emote_set_id: body.id.clone(),
                 emote,
                 actor: actor.clone(),
             });
@@ -591,6 +612,7 @@ fn parse_emote_set_dispatch(
                 .and_then(|v| serde_json::from_value::<EmoteIdentity>(v).ok())
         {
             deltas.push(EmoteSetDelta::Removed {
+                emote_set_id: body.id.clone(),
                 id: old.id,
                 name: old.name.filter(|n| !n.is_empty()),
                 actor: actor.clone(),
@@ -608,8 +630,10 @@ fn parse_emote_set_dispatch(
                 .value
                 .and_then(|v| serde_json::from_value::<EmoteIdentity>(v).ok())
                 && let Some(new_name) = new_val.name.filter(|n| !n.is_empty())
+                && old_name.as_deref() != Some(new_name.as_str())
             {
                 deltas.push(EmoteSetDelta::Renamed {
+                    emote_set_id: body.id.clone(),
                     id: new_val.id,
                     old_name,
                     new_name,
@@ -770,18 +794,25 @@ mod tests {
         assert_eq!(deltas.len(), 3);
         assert!(matches!(
             &deltas[0],
-            EmoteSetDelta::Added { emote, actor }
-                if emote.name == "catJam" && emote.id == "e1" && actor.as_deref() == Some("ModUser")
+            EmoteSetDelta::Added { emote_set_id, emote, actor }
+                if emote_set_id == "set_abc"
+                    && emote.name == "catJam"
+                    && emote.id == "e1"
+                    && actor.as_deref() == Some("ModUser")
         ));
         assert!(matches!(
             &deltas[1],
-            EmoteSetDelta::Removed { id, name, actor }
-                if id == "e2" && name.as_deref() == Some("OldEmote") && actor.as_deref() == Some("ModUser")
+            EmoteSetDelta::Removed { emote_set_id, id, name, actor }
+                if emote_set_id == "set_abc"
+                    && id == "e2"
+                    && name.as_deref() == Some("OldEmote")
+                    && actor.as_deref() == Some("ModUser")
         ));
         assert!(matches!(
             &deltas[2],
-            EmoteSetDelta::Renamed { id, old_name, new_name, actor }
-                if id == "e3"
+            EmoteSetDelta::Renamed { emote_set_id, id, old_name, new_name, actor }
+                if emote_set_id == "set_abc"
+                    && id == "e3"
                     && old_name.as_deref() == Some("Before")
                     && new_name == "After"
                     && actor.as_deref() == Some("ModUser")
@@ -804,8 +835,11 @@ mod tests {
         let (_, deltas) = parse_dispatch(with_username).unwrap();
         assert!(matches!(
             &deltas[0],
-            EmoteSetDelta::Removed { id, name, actor }
-                if id == "e2" && name.as_deref() == Some("Gone") && actor.as_deref() == Some("fallback_editor")
+            EmoteSetDelta::Removed { emote_set_id, id, name, actor }
+                if emote_set_id == "set_1"
+                    && id == "e2"
+                    && name.as_deref() == Some("Gone")
+                    && actor.as_deref() == Some("fallback_editor")
         ));
 
         let no_actor = serde_json::json!({
@@ -815,14 +849,19 @@ mod tests {
                 "updated": [{
                     "key": "emotes",
                     "value": {"id": "e3", "name": "Renamed"}
+                }, {
+                    "key": "emotes",
+                    "old_value": {"id": "e4", "name": "SameName"},
+                    "value": {"id": "e4", "name": "SameName"}
                 }]
             }
         });
         let (_, deltas) = parse_dispatch(no_actor).unwrap();
+        assert_eq!(deltas.len(), 1);
         assert!(matches!(
             &deltas[0],
-            EmoteSetDelta::Renamed { id, old_name: None, new_name, actor: None }
-                if id == "e3" && new_name == "Renamed"
+            EmoteSetDelta::Renamed { emote_set_id, id, old_name: None, new_name, actor: None }
+                if emote_set_id == "set_1" && id == "e3" && new_name == "Renamed"
         ));
     }
 

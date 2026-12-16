@@ -101,7 +101,7 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::
 
     {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         if secret {
             use std::os::unix::fs::OpenOptionsExt;
@@ -110,8 +110,12 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::
         #[cfg(not(unix))]
         let _ = secret;
         let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        let res = f.write_all(bytes).and_then(|()| f.sync_all());
+        drop(f);
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
 
     if let Err(err) = std::fs::rename(&tmp, path) {
@@ -235,4 +239,35 @@ pub fn clear_secret(name: &str) -> anyhow::Result<()> {
         }
     }
     clear(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_succeeds_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "bks-auth-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+
+        write_atomic(&target, b"{\"ok\":true}\n", false).unwrap();
+        write_atomic(&target, b"{\"ok\":2}\n", false).unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"ok\":2}\n");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

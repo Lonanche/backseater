@@ -101,6 +101,9 @@ impl EmoteRegistry {
             .iter()
             .find(|(_, e)| e.id == id && e.tooltip.provider == provider)
             .map(|(k, _)| k.clone())?;
+        if old_key == new_name {
+            return None;
+        }
         if let Some(old_arc) = map.remove(&old_key) {
             let mut updated = (*old_arc).clone();
             updated.name = new_name.to_string();
@@ -259,9 +262,7 @@ impl EmoteRegistry {
             match result {
                 Ok(channel_emotes) => {
                     let count = channel_emotes.len();
-                    for emote in channel_emotes {
-                        self.insert_channel(channel, emote);
-                    }
+                    self.replace_provider_channel_emotes(channel, provider.name(), channel_emotes);
                     tracing::debug!(
                         "loaded {count} channel {} emotes for {channel}",
                         provider.name()

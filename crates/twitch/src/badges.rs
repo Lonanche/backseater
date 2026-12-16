@@ -72,14 +72,19 @@ impl BadgeMap {
         if let Some(cached) = self.resolved.lock().unwrap().get(set_and_version).cloned() {
             return Some(cached);
         }
-        let base = self.best_subscriber_tier(version)?;
+        let (same_tier, base) = self.best_subscriber_tier(version)?;
+        let title = if same_tier {
+            base.title.clone()
+        } else {
+            Some(format_subscriber_title(
+                base.title.as_deref().unwrap_or_default(),
+                Some(version / 1000),
+            ))
+        };
         let badge = Arc::new(bks_core::Badge {
             id: set_and_version.to_string(),
             url: base.url.clone(),
-            title: Some(format_subscriber_title(
-                base.title.as_deref().unwrap_or_default(),
-                Some(version / 1000),
-            )),
+            title,
         });
         self.resolved
             .lock()
@@ -114,14 +119,14 @@ impl BadgeMap {
         let months = set_and_version
             .strip_prefix("subscriber/")
             .and_then(|v| v.parse::<u64>().ok())?;
-        self.best_subscriber_tier(months)
+        self.best_subscriber_tier(months).map(|(_, info)| info)
     }
 
     /// The info for the highest defined `subscriber/V` badge at or below
     /// `version` within the same tier (`version / 1000`, where Tier 1 = 0,
-    /// Tier 2 = 2, Tier 3 = 3), falling back to Tier 1 (`0`) when a channel
-    /// defines no badges for Tier 2/3.
-    fn best_subscriber_tier(&self, version: u64) -> Option<&bks_core::Badge> {
+    /// Tier 2 = 2, Tier 3 = 3), returning `(true, badge)` on an in-tier match
+    /// or `(false, badge)` when falling back to Tier 1 (`0`).
+    fn best_subscriber_tier(&self, version: u64) -> Option<(bool, &bks_core::Badge)> {
         let tier = version / 1000;
         let months = version % 1000;
         let best_in_tier = |target_tier: u64| {
@@ -135,7 +140,13 @@ impl BadgeMap {
                 .max_by_key(|(m, _)| *m)
                 .map(|(_, info)| info)
         };
-        best_in_tier(tier).or_else(|| (tier > 0).then(|| best_in_tier(0)).flatten())
+        if let Some(info) = best_in_tier(tier) {
+            Some((true, info))
+        } else if tier > 0 {
+            best_in_tier(0).map(|info| (false, info))
+        } else {
+            None
+        }
     }
 
     /// Inserts each badge set keyed on `set_id/version`, picking the image size
@@ -371,7 +382,9 @@ mod tests {
                 {"set_id":"moderator","versions":[{"id":"1","title":"Moderator","image_url_2x":"m"}]},
                 {"set_id":"subscriber","versions":[
                     {"id":"0","title":"Subscriber","image_url_2x":"s0"},
-                    {"id":"12","title":"1-Year Subscriber","image_url_2x":"s12"}
+                    {"id":"6","title":"6-Month Subscriber","image_url_2x":"s6"},
+                    {"id":"12","title":"1-Year Subscriber","image_url_2x":"s12"},
+                    {"id":"2000","title":"Subscriber","image_url_2x":"s2000"}
                 ]}
             ]"#,
             None,
@@ -386,6 +399,16 @@ mod tests {
             Some("1-Year Subscriber")
         ); // → ≤ 30
         assert_eq!(map.title("subscriber/3").as_deref(), Some("Subscriber")); // → tier 0
+        // In-tier fallback must NOT double-append " · Tier 2".
+        assert_eq!(
+            map.title("subscriber/2003").as_deref(),
+            Some("Subscriber · Tier 2")
+        );
+        // Cross-tier fallback from Tier 3 → Tier 1 appends " · Tier 3" once.
+        assert_eq!(
+            map.title("subscriber/3006").as_deref(),
+            Some("6-Month Subscriber · Tier 3")
+        );
         assert_eq!(map.title("vip/1"), None);
     }
 }

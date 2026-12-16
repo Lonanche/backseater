@@ -124,10 +124,14 @@ pub(crate) struct ChatView {
     viewer_anim_tick_pending: bool,
     usercard_window: Option<gpui::AnyWindowHandle>,
     usercard_view: Option<gpui::WeakEntity<card::UserCardView>>,
+    usercard_opening: bool,
+    pending_usercard: Option<usercard::UserCard>,
     viewer_list_window: Option<gpui::AnyWindowHandle>,
     viewer_list_view: Option<gpui::WeakEntity<viewers::ViewerListView>>,
+    viewer_list_opening: bool,
     search_window: Option<gpui::AnyWindowHandle>,
     search_view: Option<gpui::WeakEntity<search_view::SearchView>>,
+    search_opening: bool,
     /// The main window this tab renders in — the usercard window positions
     /// itself near it.
     parent_window: gpui::AnyWindowHandle,
@@ -462,10 +466,14 @@ impl ChatView {
             viewer_anim_tick_pending: false,
             usercard_window: None,
             usercard_view: None,
+            usercard_opening: false,
+            pending_usercard: None,
             viewer_list_window: None,
             viewer_list_view: None,
+            viewer_list_opening: false,
             search_window: None,
             search_view: None,
+            search_opening: false,
             parent_window: window.window_handle(),
             emote_popup: None,
             link_preview: None,
@@ -862,6 +870,14 @@ impl ChatView {
         // the new model's (each model counts from 0).
         self.mentions_panel.invalidate();
         self.mentions_list_state.reset(0);
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        let picker_platforms = self.picker_platforms();
+        if !picker_platforms.contains(&self.picker_tab) {
+            self.picker_tab = picker_platforms
+                .first()
+                .copied()
+                .unwrap_or(bks_core::Platform::Twitch);
+        }
         *self.thread_cache.borrow_mut() = None;
         self._channel_sub = cx.subscribe(&channel, Self::on_channel_event);
         self.channel_key = key;
@@ -897,6 +913,9 @@ impl ChatView {
         // set + its follower emotes) — refetch them for the new one.
         self.refresh_personal_emotes(cx);
         self.rebuild_events_shown(cx);
+        if self.picker_open {
+            self.refresh_picker_filter(cx);
+        }
         self.refresh_log(cx);
         self.update_search_options(true, cx);
         cx.notify();
@@ -1383,7 +1402,32 @@ impl ChatView {
     /// Shows `card` in the usercard window (shared by name clicks in chat and
     /// the viewer list) and starts the async account-stats fetch for it.
     fn show_usercard(&mut self, card: usercard::UserCard, cx: &mut Context<Self>) {
-        let view = cx.entity();
+        if let Some((handle, view)) = self.usercard_window.zip(
+            self.usercard_view
+                .as_ref()
+                .and_then(gpui::WeakEntity::upgrade),
+        ) && child_window::focus_existing(
+            handle,
+            Some(&format!("{}'s Usercard", card.display_name)),
+            cx,
+        ) {
+            let channel = self.channel.clone();
+            let font_size = self.font_size;
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.bind_channel(channel, font_size, cx);
+                    view.set_card(card, window, cx);
+                });
+            });
+            return;
+        }
+        if self.usercard_opening {
+            self.pending_usercard = Some(card);
+            return;
+        }
+        self.usercard_opening = true;
+        self.pending_usercard = None;
+        let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             card::open(view, card, cx).await;
         })

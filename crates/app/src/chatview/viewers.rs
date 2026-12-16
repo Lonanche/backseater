@@ -196,36 +196,61 @@ impl ChatView {
         if self.config.twitch_channel.is_empty() {
             return;
         }
-        let view = cx.entity();
+        if let Some(handle) = self.viewer_list_window
+            && child_window::focus_existing(
+                handle,
+                Some(&format!("Viewer List - {}", self.config.twitch_channel)),
+                cx,
+            )
+        {
+            if let Some(content) = self.viewer_list_view.as_ref().and_then(|v| v.upgrade()) {
+                content.update(cx, |this, cx| this.refresh(cx));
+            }
+            return;
+        }
+        if self.viewer_list_opening {
+            return;
+        }
+        self.viewer_list_opening = true;
+        let view = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             Self::show_viewer_list_window(view, cx).await;
         })
         .detach();
     }
 
-    async fn show_viewer_list_window(view: Entity<Self>, cx: &mut gpui::AsyncApp) {
-        let (title, parent_window, focused) = cx.update(|cx| {
-            let title = format!("Viewer List - {}", view.read(cx).config.twitch_channel);
-            let parent_window = view.read(cx).parent_window;
-            if let Some(handle) = view.read(cx).viewer_list_window
+    async fn show_viewer_list_window(view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let next = cx.update(|cx| {
+            let view_entity = view.upgrade()?;
+            let (channel_name, existing_window, existing_view, parent_window) = {
+                let v = view_entity.read(cx);
+                (
+                    v.config.twitch_channel.clone(),
+                    v.viewer_list_window,
+                    v.viewer_list_view.as_ref().and_then(|c| c.upgrade()),
+                    v.parent_window,
+                )
+            };
+            if channel_name.is_empty() {
+                view_entity.update(cx, |this, _| this.viewer_list_opening = false);
+                return None;
+            }
+            let title = format!("Viewer List - {channel_name}");
+            if let Some(handle) = existing_window
                 && child_window::focus_existing(handle, Some(&title), cx)
             {
-                if let Some(content) = view
-                    .read(cx)
-                    .viewer_list_view
-                    .as_ref()
-                    .and_then(|v| v.upgrade())
-                {
+                if let Some(content) = existing_view {
                     content.update(cx, |this, cx| this.refresh(cx));
                 }
-                return (title, parent_window, true);
+                view_entity.update(cx, |this, _| this.viewer_list_opening = false);
+                return None;
             }
-            (title, parent_window, false)
+            Some((channel_name, title, parent_window, view_entity))
         });
-        if focused {
+        let Some((opened_channel, title, parent_window, view_entity)) = next else {
             return;
-        }
-        let host = view.clone();
+        };
+        let host = view_entity.clone();
         let Ok((handle, content)) = child_window::open_owned(
             &title,
             VIEWERLIST_WINDOW_SIZE,
@@ -237,11 +262,36 @@ impl ChatView {
         )
         .await
         else {
+            cx.update(|cx| {
+                if let Some(view_entity) = view.upgrade() {
+                    view_entity.update(cx, |this, _| this.viewer_list_opening = false);
+                }
+            });
             return;
         };
         cx.update(|cx| {
-            content.update(cx, |this, cx| this.refresh(cx));
-            view.update(cx, |this, cx| {
+            let Some(view_entity) = view.upgrade() else {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            };
+            let (current_channel, controller) = view_entity.update(cx, |this, _| {
+                this.viewer_list_opening = false;
+                (this.config.twitch_channel.clone(), this.controller.clone())
+            });
+            if current_channel.is_empty() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            }
+            if current_channel != opened_channel {
+                let new_title = format!("Viewer List - {current_channel}");
+                let _ = handle.update(cx, |_, window, _| window.set_window_title(&new_title));
+                content.update(cx, |this, cx| {
+                    this.reconnect(&current_channel, controller, cx)
+                });
+            } else {
+                content.update(cx, |this, cx| this.refresh(cx));
+            }
+            view_entity.update(cx, |this, cx| {
                 this.viewer_list_window = Some(handle);
                 this.viewer_list_view = Some(content.downgrade());
                 cx.observe_release(&content, move |this, _, _| {

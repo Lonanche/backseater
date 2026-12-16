@@ -132,6 +132,8 @@ impl State {
     }
 }
 
+/// Serializes disk read-modify-write for Twitch login/logout.
+static TWITCH_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serializes disk read-modify-write for Kick token refreshes vs. login/logout.
 static KICK_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Serializes disk read-modify-write for YouTube token refreshes vs. login/logout.
@@ -146,6 +148,7 @@ pub struct Session {
     changes: watch::Sender<LoginState>,
     /// Built-in/overridable Twitch app id (Twitch needs no secret).
     twitch_client_id: String,
+    twitch_gen: Arc<AtomicU64>,
     kick_gen: Arc<AtomicU64>,
     youtube_gen: Arc<AtomicU64>,
 }
@@ -159,6 +162,7 @@ impl Session {
             rt: Handle::current(),
             changes,
             twitch_client_id: "test-client".into(),
+            twitch_gen: Arc::new(AtomicU64::new(0)),
             kick_gen: Arc::new(AtomicU64::new(0)),
             youtube_gen: Arc::new(AtomicU64::new(0)),
         }
@@ -168,9 +172,12 @@ impl Session {
     /// race at startup).
     pub fn new(rt: Handle, twitch_client_id: String) -> Self {
         let mut state = State::default();
+        let twitch_gen = Arc::new(AtomicU64::new(0));
         let kick_gen = Arc::new(AtomicU64::new(0));
         let youtube_gen = Arc::new(AtomicU64::new(0));
         if let Ok(Some(creds)) = bks_auth::twitch::load() {
+            state.twitch_generation = 1;
+            twitch_gen.store(1, Ordering::Release);
             set_twitch_scopes(Some(&creds.scopes));
             state.twitch_auth = Some(TwitchAuth {
                 login: creds.login.clone(),
@@ -217,6 +224,7 @@ impl Session {
             rt,
             changes,
             twitch_client_id,
+            twitch_gen,
             kick_gen,
             youtube_gen,
         }
@@ -288,12 +296,18 @@ impl Session {
                     return;
                 }
             };
-            let save_creds = creds.clone();
+            // Apply + bump generation BEFORE saving so any concurrent refresh/logout
+            // sees the new generation under `YOUTUBE_PERSIST_LOCK`.
+            let expected_gen = this.apply_youtube(creds.clone()).await;
+            let youtube_gen = Arc::clone(&this.youtube_gen);
             if let Err(err) = tokio::task::spawn_blocking(move || {
                 let _guard = YOUTUBE_PERSIST_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                bks_auth::youtube::save(&save_creds)
+                if youtube_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
+                bks_auth::youtube::save(&creds)
             })
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
@@ -304,7 +318,6 @@ impl Session {
                     )))
                     .await;
             }
-            this.apply_youtube(creds).await;
         });
     }
 
@@ -314,7 +327,7 @@ impl Session {
             // Bump generation and clear active state BEFORE clearing disk storage so
             // any in-flight token refresh either finishes before `load()+clear()` (and
             // gets revoked) or observes the generation change under `YOUTUBE_PERSIST_LOCK`.
-            {
+            let expected_gen = {
                 let mut s = this.state.lock().await;
                 s.youtube_actions = None;
                 s.youtube_account = None;
@@ -322,11 +335,16 @@ impl Session {
                 this.youtube_gen
                     .store(s.youtube_generation, Ordering::Release);
                 this.publish_locked(&s, "logged out of YouTube");
-            }
-            let stored = tokio::task::spawn_blocking(|| {
+                s.youtube_generation
+            };
+            let youtube_gen = Arc::clone(&this.youtube_gen);
+            let stored = tokio::task::spawn_blocking(move || {
                 let _guard = YOUTUBE_PERSIST_LOCK
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if youtube_gen.load(Ordering::Acquire) != expected_gen {
+                    return None;
+                }
                 let stored = bks_auth::youtube::load().ok().flatten();
                 let _ = bks_auth::youtube::clear();
                 stored
@@ -363,11 +381,19 @@ impl Session {
                     return;
                 }
             };
-            let save_creds = creds.clone();
-            if let Err(err) =
-                tokio::task::spawn_blocking(move || bks_auth::twitch::save(&save_creds))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            let expected_gen = this.apply_twitch(creds.clone()).await;
+            let twitch_gen = Arc::clone(&this.twitch_gen);
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                let _guard = TWITCH_PERSIST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if twitch_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
+                bks_auth::twitch::save(&creds)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
             {
                 let _ = events
                     .send(ChatEvent::Error(format!(
@@ -375,25 +401,37 @@ impl Session {
                     )))
                     .await;
             }
-            this.apply_twitch(creds).await;
         });
     }
 
     pub fn twitch_logout(&self) {
         let this = self.clone();
         self.rt.spawn(async move {
-            let _ = tokio::task::spawn_blocking(bks_auth::twitch::clear).await;
-            {
+            let expected_gen = {
                 let mut s = this.state.lock().await;
                 s.twitch_actions = None;
                 s.twitch_auth = None;
                 s.twitch_eventsub = None;
                 s.twitch_generation += 1;
+                this.twitch_gen
+                    .store(s.twitch_generation, Ordering::Release);
                 // Updated under the state lock so concurrent login/logout
                 // cannot interleave `TWITCH_SCOPES` out of sync with `state`.
                 set_twitch_scopes(None);
                 this.publish_locked(&s, "logged out of Twitch");
-            }
+                s.twitch_generation
+            };
+            let twitch_gen = Arc::clone(&this.twitch_gen);
+            let _ = tokio::task::spawn_blocking(move || {
+                let _guard = TWITCH_PERSIST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if twitch_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
+                bks_auth::twitch::clear()
+            })
+            .await;
         });
     }
 
@@ -411,10 +449,16 @@ impl Session {
                     return;
                 }
             };
-            let save_creds = creds.clone();
+            // Apply + bump generation BEFORE saving so any concurrent refresh/logout
+            // sees the new generation under `KICK_PERSIST_LOCK`.
+            let expected_gen = this.apply_kick(creds.clone()).await;
+            let kick_gen = Arc::clone(&this.kick_gen);
             if let Err(err) = tokio::task::spawn_blocking(move || {
                 let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                bks_auth::kick::save(&save_creds)
+                if kick_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
+                bks_auth::kick::save(&creds)
             })
             .await
             .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
@@ -425,7 +469,6 @@ impl Session {
                     )))
                     .await;
             }
-            this.apply_kick(creds).await;
         });
     }
 
@@ -433,24 +476,29 @@ impl Session {
         let this = self.clone();
         self.rt.spawn(async move {
             // Invalidate the generation before clearing stored tokens so a racing
-            // background refresh cannot re-write cleared credentials.
-            {
+            // background refresh or login cannot interleave out of order.
+            let expected_gen = {
                 let mut s = this.state.lock().await;
                 s.kick_actions = None;
                 s.kick_login = None;
                 s.kick_generation += 1;
                 this.kick_gen.store(s.kick_generation, Ordering::Release);
                 this.publish_locked(&s, "logged out of Kick");
-            }
-            let _ = tokio::task::spawn_blocking(|| {
+                s.kick_generation
+            };
+            let kick_gen = Arc::clone(&this.kick_gen);
+            let _ = tokio::task::spawn_blocking(move || {
                 let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if kick_gen.load(Ordering::Acquire) != expected_gen {
+                    return Ok(());
+                }
                 bks_auth::kick::clear()
             })
             .await;
         });
     }
 
-    async fn apply_twitch(&self, creds: bks_auth::twitch::Credentials) {
+    async fn apply_twitch(&self, creds: bks_auth::twitch::Credentials) -> u64 {
         let scopes = creds.scopes.clone();
         let auth = TwitchAuth {
             login: creds.login.clone(),
@@ -467,22 +515,23 @@ impl Session {
             creds.access_token,
             creds.user_id,
         ));
-        {
-            let mut s = self.state.lock().await;
-            s.twitch_auth = Some(auth);
-            s.twitch_eventsub = Some(eventsub);
-            s.twitch_actions = Some(actions);
-            s.twitch_generation += 1;
-            set_twitch_scopes(Some(&scopes));
-            this_publish_locked(
-                &self.changes,
-                &s,
-                &format!("logged in to Twitch as {}", creds.login),
-            );
-        }
+        let mut s = self.state.lock().await;
+        s.twitch_auth = Some(auth);
+        s.twitch_eventsub = Some(eventsub);
+        s.twitch_actions = Some(actions);
+        s.twitch_generation += 1;
+        self.twitch_gen
+            .store(s.twitch_generation, Ordering::Release);
+        set_twitch_scopes(Some(&scopes));
+        this_publish_locked(
+            &self.changes,
+            &s,
+            &format!("logged in to Twitch as {}", creds.login),
+        );
+        s.twitch_generation
     }
 
-    async fn apply_kick(&self, creds: bks_auth::kick::Credentials) {
+    async fn apply_kick(&self, creds: bks_auth::kick::Credentials) -> u64 {
         let mut s = self.state.lock().await;
         s.kick_generation += 1;
         let generation = s.kick_generation;
@@ -496,9 +545,10 @@ impl Session {
         s.kick_actions = Some(actions);
         s.kick_login = Some(creds.username.clone());
         self.publish_locked(&s, &format!("logged in to Kick as {}", creds.username));
+        generation
     }
 
-    async fn apply_youtube(&self, creds: bks_auth::youtube::Credentials) {
+    async fn apply_youtube(&self, creds: bks_auth::youtube::Credentials) -> u64 {
         let mut s = self.state.lock().await;
         s.youtube_generation += 1;
         let generation = s.youtube_generation;
@@ -513,6 +563,7 @@ impl Session {
         s.youtube_actions = Some(actions);
         s.youtube_account = Some((creds.channel_title, creds.channel_id));
         self.publish_locked(&s, &format!("logged in to YouTube as {title}"));
+        generation
     }
 
     /// Pushes the new login snapshot to subscribers while the caller holds

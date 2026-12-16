@@ -499,6 +499,37 @@ enum Transport {
     },
 }
 
+async fn emit_channel_state(info: &api::ChannelInfo, tx: &ChatSink) {
+    let _ = tx
+        .send(ChatEvent::ChatModes {
+            platform: Platform::Kick,
+            modes: info.chat_modes,
+        })
+        .await;
+
+    let last_stream = info
+        .last_stream
+        .as_ref()
+        .map(|ls| bks_platform::LastStream {
+            started_at: ls.started_at,
+            ended_at: Some(ls.ended_at),
+            title: ls.title.clone(),
+            game: ls.category.clone(),
+        });
+    let _ = tx
+        .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
+            platform: Platform::Kick,
+            historical: false,
+            live: info.is_live,
+            title: info.livestream_title.clone(),
+            game: info.livestream_category.clone(),
+            started_at: info.livestream_started_at,
+            last_stream,
+            link: None,
+        })))
+        .await;
+}
+
 /// One connection attempt: resolve the channel, subscribe to its feed, pump
 /// events until the socket dies (`Err`, retried by the caller) or closes/the
 /// tab is gone (`Ok`). The first successful join (`first_attempt`) fetches the full
@@ -570,44 +601,9 @@ async fn run_client(
             .await;
     }
 
-    // `ChatroomUpdatedEvent` only reports changes, so seed the modes active at join.
-    let _ = tx
-        .send(ChatEvent::ChatModes {
-            platform: Platform::Kick,
-            modes: info.chat_modes,
-        })
-        .await;
-
-    // Seed the initial live state from the join lookup: when live, so opening a tab
-    // on an already-live stream shows it immediately (the live poll's first check
-    // used to do this); when offline, to carry the last-stream info (most recent
-    // VOD) the tooltip shows. After this, `StreamerIsLive`/`StopStreamBroadcast` on
-    // the `channel.{id}` Pusher subscription drive transitions with no polling.
-    // This offline seed is the only Live event with no live↔offline flip, so the UI
-    // updates the stored status without pushing a duplicate "offline" notice row.
-    {
-        let last_stream = info
-            .last_stream
-            .as_ref()
-            .map(|ls| bks_platform::LastStream {
-                started_at: ls.started_at,
-                ended_at: Some(ls.ended_at),
-                title: ls.title.clone(),
-                game: ls.category.clone(),
-            });
-        let _ = tx
-            .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
-                platform: Platform::Kick,
-                historical: false,
-                live: info.is_live,
-                title: info.livestream_title.clone(),
-                game: info.livestream_category.clone(),
-                started_at: info.livestream_started_at,
-                last_stream,
-                link: None,
-            })))
-            .await;
-    }
+    // `ChatroomUpdatedEvent` only reports changes, so seed the modes and live
+    // status active at join (and refresh them after Centrifugo reconnects).
+    emit_channel_state(&info, &tx).await;
 
     // The pinned banner is seeded from the history payload's `pinned_message`
     // (Kick has no anonymous pin GET endpoint) — see `history::fetch_recent`. A pin
@@ -698,14 +694,11 @@ async fn run_client(
                         let channel_id = info.channel_id;
                         let after = *last_seen - chrono::Duration::seconds(30);
                         tokio::spawn(async move {
-                            match crate::history::fetch_gap(
-                                &channel,
-                                channel_id,
-                                &sub_badges,
-                                after,
-                            )
-                            .await
-                            {
+                            let (gap_res, info_res) = tokio::join!(
+                                crate::history::fetch_gap(&channel, channel_id, &sub_badges, after),
+                                api::fetch_channel_info(&channel),
+                            );
+                            match gap_res {
                                 Ok(events) => {
                                     for event in events {
                                         if tx.send(event).await.is_err() {
@@ -715,6 +708,12 @@ async fn run_client(
                                 }
                                 Err(err) => {
                                     tracing::warn!("kick gap history fetch failed: {err:#}");
+                                }
+                            }
+                            match info_res {
+                                Ok(fresh) => emit_channel_state(&fresh, &tx).await,
+                                Err(err) => {
+                                    tracing::debug!("kick channel state refresh failed: {err:#}");
                                 }
                             }
                         });

@@ -248,6 +248,8 @@ pub(crate) struct BackseaterApp {
     /// panel it shows (app-wide settings or a specific tab's settings).
     settings_window: Option<(AnyWindowHandle, Panel)>,
     settings_view: Option<WeakEntity<SettingsView>>,
+    settings_opening: bool,
+    pending_settings_panel: Option<Panel>,
     /// The main window, where tabs live: child windows position themselves near
     /// it, and tab rebuilds bind their views to it (not to the settings window
     /// the rebuild was triggered from).
@@ -271,6 +273,7 @@ pub(crate) struct BackseaterApp {
     /// Live content entity for `mentions_window`, so global font/layout changes
     /// can remeasure its dedicated `FeedList`.
     mentions_window_view: Option<WeakEntity<popout::MentionsWindow>>,
+    mentions_opening: bool,
     /// Watches the session so the account UI re-renders when login changes
     /// (e.g. after the browser OAuth round-trip completes).
     _login_watch: Task<()>,
@@ -520,12 +523,15 @@ impl BackseaterApp {
 
             settings_window: None,
             settings_view: None,
+            settings_opening: false,
+            pending_settings_panel: None,
             main_window: window.window_handle(),
             focus_handle: cx.focus_handle(),
             popouts: Vec::new(),
             popout_views: Vec::new(),
             mentions_window: None,
             mentions_window_view: None,
+            mentions_opening: false,
             _login_watch,
             obs_running,
             _obs_watch,
@@ -1226,6 +1232,15 @@ impl BackseaterApp {
     /// already open). Deferred like [`pop_out_tab`] — windows must open from a
     /// plain `App` context, not a leased listener.
     fn pop_out_mentions(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mentions_window
+            && child_window::focus_existing(handle, None, cx)
+        {
+            return;
+        }
+        if self.mentions_opening {
+            return;
+        }
+        self.mentions_opening = true;
         let app = cx.entity();
         cx.spawn(async move |_, cx| {
             Self::open_mentions_window(app, cx).await;
@@ -1240,6 +1255,7 @@ impl BackseaterApp {
             if let Some(handle) = app.read(cx).mentions_window
                 && child_window::focus_existing(handle, None, cx)
             {
+                app.update(cx, |this, _| this.mentions_opening = false);
                 return None;
             }
             // The window closed under us — fall through and open a fresh one.
@@ -1254,10 +1270,12 @@ impl BackseaterApp {
         let Ok((handle, content)) =
             popout::open_mentions(app.clone(), mention_store, bounds, display, cx).await
         else {
+            cx.update(|cx| app.update(cx, |this, _| this.mentions_opening = false));
             return;
         };
         cx.update(|cx| {
             app.update(cx, |this, cx| {
+                this.mentions_opening = false;
                 this.mentions_window = Some(handle);
                 this.mentions_window_view = Some(content.downgrade());
                 cx.observe_release(&content, move |this, _, _| {
@@ -1276,6 +1294,12 @@ impl BackseaterApp {
     /// opening a window draws it synchronously and that draw re-enters this
     /// entity for the body — which would double-lease it from inside a listener.
     fn show_settings_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if self.settings_opening {
+            self.pending_settings_panel = Some(panel);
+            return;
+        }
+        self.settings_opening = true;
+        self.pending_settings_panel = None;
         let app = cx.entity();
         cx.spawn(async move |_, cx| {
             Self::show_settings_window(app, panel, cx).await;
@@ -1298,7 +1322,11 @@ impl BackseaterApp {
                     .update(cx, |_, window, cx| {
                         window.set_window_title(panel.title());
                         view.update(cx, |view, cx| view.set_panel(panel, window, cx));
-                        app.update(cx, |app, _| app.settings_window = Some((handle, panel)));
+                        app.update(cx, |app, _| {
+                            app.settings_window = Some((handle, panel));
+                            app.settings_opening = false;
+                            app.pending_settings_panel = None;
+                        });
                         window.activate_window();
                     })
                     .is_ok()
@@ -1322,11 +1350,20 @@ impl BackseaterApp {
         )
         .await
         else {
+            cx.update(|cx| {
+                app.update(cx, |app, _| {
+                    app.settings_opening = false;
+                    app.pending_settings_panel = None;
+                });
+            });
             return;
         };
         cx.update(|cx| {
-            app.update(cx, |app, cx| {
-                app.settings_window = Some((handle, panel));
+            let pending = app.update(cx, |app, cx| {
+                app.settings_opening = false;
+                let pending = app.pending_settings_panel.take().filter(|&p| p != panel);
+                let active_panel = pending.unwrap_or(panel);
+                app.settings_window = Some((handle, active_panel));
                 app.settings_view = Some(view.downgrade());
                 cx.observe_release(&view, move |app, _, cx| {
                     if app.settings_window.map(|(handle, _)| handle) == Some(handle) {
@@ -1337,7 +1374,14 @@ impl BackseaterApp {
                 })
                 .detach();
                 cx.notify();
+                pending
             });
+            if let Some(pending) = pending {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.set_window_title(pending.title());
+                    view.update(cx, |view, cx| view.set_panel(pending, window, cx));
+                });
+            }
         });
     }
 
@@ -1581,6 +1625,9 @@ impl BackseaterApp {
     /// rebuilt from the app entity each render, so it reflects live login/size
     /// changes (the window stays open across an OAuth round-trip).
     fn open_app_settings(&mut self, cx: &mut Context<Self>) {
+        if self.settings_opening {
+            return;
+        }
         match self.settings_window {
             // Toggle: clicking the gear again closes the window.
             Some((handle, Panel::App)) => {
@@ -1801,6 +1848,13 @@ impl BackseaterApp {
         self.settings.font_size = size;
         self.save_settings(cx);
         self.for_each_view(cx, |view, cx| view.set_font_size(size, cx));
+        if let Some(view) = self
+            .mentions_window_view
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+        {
+            view.update(cx, |w, cx| w.remeasure(cx));
+        }
         cx.notify();
     }
 
@@ -2999,7 +3053,7 @@ fn apply_theme_surfaces(settings: &settings::Settings, cx: &mut App) {
 /// (`render::set_font_metrics`).
 fn apply_font(family: Option<&str>, cx: &mut App) {
     let family = SharedString::from(family.unwrap_or(SYSTEM_FONT_FAMILY).to_string());
-    gpui_component::Theme::global_mut(cx).font_family = family.clone();
+    gpui_component::Theme::update(cx, |theme| theme.font_family = family.clone());
     let text_system = cx.text_system();
     let font_id = text_system.resolve_font(&gpui::font(family));
     // Query at a big size and divide: metrics scale linearly with the size.

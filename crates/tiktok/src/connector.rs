@@ -224,8 +224,8 @@ async fn run(channel: &str, tx: &ChatSink) {
     let mut attempt = 0u32;
     let mut last_error = String::new();
     loop {
-        let started = Instant::now();
-        let result = session(channel, tx, &mut state).await;
+        let mut connected_at: Option<Instant> = None;
+        let result = session(channel, tx, &mut state, &mut connected_at).await;
         let result = match result {
             Err(err)
                 if matches!(
@@ -240,7 +240,7 @@ async fn run(channel: &str, tx: &ChatSink) {
         if tx.is_closed() {
             return;
         }
-        if started.elapsed() >= Duration::from_secs(30) {
+        if connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(30)) {
             attempt = 0;
         }
         let delay = match result {
@@ -271,7 +271,12 @@ async fn run(channel: &str, tx: &ChatSink) {
     }
 }
 
-async fn session(channel: &str, tx: &ChatSink, state: &mut State) -> anyhow::Result<()> {
+async fn session(
+    channel: &str,
+    tx: &ChatSink,
+    state: &mut State,
+    connected_at: &mut Option<Instant>,
+) -> anyhow::Result<()> {
     let mut stream = tokio::time::timeout(
         Duration::from_secs(20),
         TikTokLive::builder(channel)
@@ -295,6 +300,9 @@ async fn session(channel: &str, tx: &ChatSink, state: &mut State) -> anyhow::Res
                 let Some(event) = event? else { return Err(TikTokLiveError::ConnectionClosed.into()); };
                 match event {
                     TikTokLiveEvent::Connected { room_id } => {
+                        if !connected {
+                            *connected_at = Some(Instant::now());
+                        }
                         connected = true;
                         if state.room_id != room_id {
                             state.title.clear();

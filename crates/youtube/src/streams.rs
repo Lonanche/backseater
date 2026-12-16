@@ -52,6 +52,9 @@ async fn resolve_channel_id(ctx: &InnertubeContext, source: &str) -> Option<Stri
     if is_channel_id(s) {
         return Some(s.to_string());
     }
+    if crate::resolve::extract_video_id(s).is_some() {
+        return None;
+    }
     let url = channel_page_url(s)?;
     let resp = ctx
         .post(RESOLVE_URL_URL, "", json!({ "url": url }))

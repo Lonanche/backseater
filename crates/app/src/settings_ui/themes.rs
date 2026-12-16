@@ -195,6 +195,8 @@ impl SettingsView {
                     row.child(
                         h_flex()
                             .gap_1()
+                            // Stop row mouse-down selection when clicking Edit/Delete.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 Button::new(SharedString::from(format!("edit-{name}")))
                                     .label("Edit")

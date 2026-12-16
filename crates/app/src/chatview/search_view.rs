@@ -125,31 +125,14 @@ impl Render for SearchView {
 
 impl ChatView {
     pub(crate) fn open_search(&mut self, cx: &mut Context<Self>) {
-        let view = cx.entity();
-        cx.spawn(async move |_, cx| {
-            Self::show_search_window(view, cx).await;
-        })
-        .detach();
-    }
-
-    async fn show_search_window(view: Entity<Self>, cx: &mut gpui::AsyncApp) {
-        let (title, existing, parent_window) = cx.update(|cx| {
-            let v = view.read(cx);
-            (
-                format!("Search - {}", v.config.display_name()),
-                v.search_window
-                    .zip(v.search_view.as_ref().and_then(|v| v.upgrade())),
-                v.parent_window,
+        if let Some(handle) = self.search_window
+            && child_window::focus_existing(
+                handle,
+                Some(&format!("Search - {}", self.config.display_name())),
+                cx,
             )
-        });
-        let focused = cx.update(|cx| {
-            let Some(handle) = view.read(cx).search_window else {
-                return false;
-            };
-            if !child_window::focus_existing(handle, Some(&title), cx) {
-                return false;
-            }
-            if let Some((_, search)) = &existing {
+        {
+            if let Some(search) = self.search_view.as_ref().and_then(|v| v.upgrade()) {
                 let _ = handle.update(cx, |_, window, cx| {
                     search
                         .read(cx)
@@ -158,12 +141,52 @@ impl ChatView {
                         .update(cx, |input, cx| input.focus(window, cx));
                 });
             }
-            true
-        });
-        if focused {
             return;
         }
-        let host = view.clone();
+        if self.search_opening {
+            return;
+        }
+        self.search_opening = true;
+        let view = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            Self::show_search_window(view, cx).await;
+        })
+        .detach();
+    }
+
+    async fn show_search_window(view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let next = cx.update(|cx| {
+            let view_entity = view.upgrade()?;
+            let (title, existing_window, existing_search, parent_window) = {
+                let v = view_entity.read(cx);
+                (
+                    format!("Search - {}", v.config.display_name()),
+                    v.search_window,
+                    v.search_view.as_ref().and_then(|s| s.upgrade()),
+                    v.parent_window,
+                )
+            };
+            if let Some(handle) = existing_window
+                && child_window::focus_existing(handle, Some(&title), cx)
+            {
+                if let Some(search) = existing_search {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        search
+                            .read(cx)
+                            .input
+                            .clone()
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    });
+                }
+                view_entity.update(cx, |this, _| this.search_opening = false);
+                return None;
+            }
+            Some((title, parent_window, view_entity))
+        });
+        let Some((title, parent_window, view_entity)) = next else {
+            return;
+        };
+        let host = view_entity.clone();
         let Ok((handle, content)) = child_window::open_owned(
             &title,
             SEARCH_WINDOW_SIZE,
@@ -175,10 +198,20 @@ impl ChatView {
         )
         .await
         else {
+            cx.update(|cx| {
+                if let Some(view_entity) = view.upgrade() {
+                    view_entity.update(cx, |this, _| this.search_opening = false);
+                }
+            });
             return;
         };
         cx.update(|cx| {
-            view.update(cx, |this, cx| {
+            let Some(view_entity) = view.upgrade() else {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            };
+            view_entity.update(cx, |this, cx| {
+                this.search_opening = false;
                 this.search_window = Some(handle);
                 this.search_view = Some(content.downgrade());
                 cx.observe_release(&content, move |this, _, _| {
@@ -188,6 +221,13 @@ impl ChatView {
                     }
                 })
                 .detach();
+                let current_title = format!("Search - {}", this.config.display_name());
+                if current_title != title {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.set_window_title(&current_title);
+                    });
+                }
+                content.update(cx, |search, cx| search.update_options(this, true, cx));
             });
         });
     }

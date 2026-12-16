@@ -853,6 +853,17 @@ fn image_client() -> &'static reqwest::Client {
         reqwest::Client::builder()
             .use_rustls_tls()
             .user_agent("backseater/0.1")
+            // Validate every redirect hop so a public CDN URL cannot 302 to
+            // loopback, link-local, or private network addresses.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("too many image redirects");
+                }
+                if let Err(err) = validate_remote_image_url(attempt.url().as_str()) {
+                    return attempt.error(err);
+                }
+                attempt.follow()
+            }))
             // Timeouts, since reqwest's default has none: a hung download would
             // otherwise hold one of the MAX_CONCURRENT_FETCHES permits forever —
             // 32 hung fetches and all image loading stops for the session.
@@ -861,6 +872,41 @@ fn image_client() -> &'static reqwest::Client {
             .build()
             .expect("building image http client")
     })
+}
+
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_private()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+}
+
+fn validate_image_host(parsed: &reqwest::Url) -> anyhow::Result<()> {
+    match parsed.host() {
+        Some(gpui::http_client::Host::Domain(host)) => {
+            let h = host.to_ascii_lowercase();
+            anyhow::ensure!(
+                h != "localhost" && !h.ends_with(".localhost"),
+                "refusing loopback image host"
+            );
+        }
+        Some(gpui::http_client::Host::Ipv4(ip)) => {
+            anyhow::ensure!(is_public_ipv4(ip), "refusing non-public IPv4 image host");
+        }
+        Some(gpui::http_client::Host::Ipv6(ip)) => {
+            anyhow::ensure!(
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_unique_local()
+                    && !ip.is_unicast_link_local()
+                    && ip.to_ipv4_mapped().is_none_or(is_public_ipv4),
+                "refusing non-public IPv6 image host"
+            );
+        }
+        None => anyhow::bail!("image url missing host"),
+    }
+    Ok(())
 }
 
 /// Defense-in-depth URL validation for remote image fetches: allows only
@@ -878,35 +924,7 @@ fn validate_remote_image_url(url: &str) -> anyhow::Result<()> {
         "image url must not contain credentials"
     );
     #[cfg(not(test))]
-    match parsed.host() {
-        Some(gpui::http_client::Host::Domain(host)) => {
-            let h = host.to_ascii_lowercase();
-            anyhow::ensure!(
-                h != "localhost" && !h.ends_with(".localhost"),
-                "refusing loopback image host"
-            );
-        }
-        Some(gpui::http_client::Host::Ipv4(ip)) => {
-            anyhow::ensure!(
-                !ip.is_loopback()
-                    && !ip.is_private()
-                    && !ip.is_link_local()
-                    && !ip.is_unspecified()
-                    && !ip.is_broadcast(),
-                "refusing non-public IPv4 image host"
-            );
-        }
-        Some(gpui::http_client::Host::Ipv6(ip)) => {
-            anyhow::ensure!(
-                !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_unique_local()
-                    && !ip.is_unicast_link_local(),
-                "refusing non-public IPv6 image host"
-            );
-        }
-        None => anyhow::bail!("image url missing host"),
-    }
+    validate_image_host(&parsed)?;
     Ok(())
 }
 
@@ -1724,5 +1742,24 @@ mod tests {
         assert_eq!(tl.frame_at(119), (1, Duration::from_millis(1)));
         // Loops cleanly at total_ms.
         assert_eq!(tl.frame_at(120), (0, Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn validate_image_host_blocks_private_and_ipv4_mapped_ipv6() {
+        for blocked in [
+            "http://localhost/a.png",
+            "https://sub.localhost/a.png",
+            "http://127.0.0.1/a.png",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/a.png",
+            "http://[::ffff:127.0.0.1]/a.png",
+            "http://[::ffff:169.254.169.254]/a.png",
+            "http://[::ffff:10.0.0.1]/a.png",
+        ] {
+            let url = reqwest::Url::parse(blocked).unwrap();
+            assert!(validate_image_host(&url).is_err(), "should block {blocked}");
+        }
+        let ok = reqwest::Url::parse("https://cdn.7tv.app/emote/abc/1x.webp").unwrap();
+        assert!(validate_image_host(&ok).is_ok());
     }
 }

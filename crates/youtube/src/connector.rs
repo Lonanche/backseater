@@ -85,6 +85,8 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
     // stream ending — not on every retry poll, so waiting offline costs no extra
     // requests.
     let fixed_video = crate::resolve::extract_video_id(&source).is_some();
+    let mut fixed_was_live = false;
+    let mut fixed_ended_once = false;
     let mut offline_sent = false;
     let mut offline_attempt: u32 = 0;
     let mut error_attempt: u32 = 0;
@@ -107,20 +109,36 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                 continue;
             }
         };
-        offline_sent = false;
-        offline_attempt = 0;
 
-        match watch_live_chat(&source, &video_id, &tx).await {
+        let started = tokio::time::Instant::now();
+        let mut went_live = false;
+        let outcome = watch_live_chat(&source, &video_id, &tx, &mut went_live).await;
+        if went_live {
+            offline_sent = false;
+            offline_attempt = 0;
+            fixed_was_live = true;
+            fixed_ended_once = false;
+        }
+        match outcome {
             Ok(Outcome::StreamEnded) => {
                 error_attempt = 0;
+                // On a fixed video, a transient continuation expiry or
+                // scheduled → live transition can yield null liveChatContinuation
+                // once while the broadcast is live; re-probe `next` before
+                // declaring the video permanently offline.
+                if fixed_video && !fixed_ended_once {
+                    fixed_ended_once = true;
+                    if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 if !offline_sent {
                     offline_sent = true;
                     let last = crate::streams::fetch_last_stream(&source).await;
                     let _ = tx.send(offline_live(last)).await;
                 }
-                // A fixed video URL (`watch?v=...`) whose live broadcast has
-                // actually ended will never go live again; stop polling.
-                if fixed_video {
+                if fixed_video && fixed_was_live {
                     tx.closed().await;
                     return Ok(());
                 }
@@ -138,6 +156,10 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                     let last = crate::streams::fetch_last_stream(&source).await;
                     let _ = tx.send(offline_live(last)).await;
                 }
+                if fixed_video && fixed_was_live {
+                    tx.closed().await;
+                    return Ok(());
+                }
                 let wait = if fixed_video {
                     MAX_OFFLINE_RETRY
                 } else {
@@ -153,6 +175,9 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
             Err(err) => {
                 tracing::warn!("youtube live chat error for {source}: {err:#}");
                 InnertubeContext::invalidate().await;
+                if went_live && started.elapsed() >= Duration::from_secs(30) {
+                    error_attempt = 0;
+                }
                 let wait = bks_core::reconnect_delay(error_attempt);
                 error_attempt = error_attempt.saturating_add(1);
                 if sleep_or_stop(&tx, wait).await {
@@ -181,7 +206,12 @@ impl Drop for AbortOnDrop {
 }
 
 /// Connects to one live session and polls its chat until it ends or the UI drops.
-async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow::Result<Outcome> {
+async fn watch_live_chat(
+    source: &str,
+    video_id: &str,
+    tx: &ChatSink,
+    went_live: &mut bool,
+) -> anyhow::Result<Outcome> {
     let ctx = InnertubeContext::shared().await?;
 
     // `next` gives the initial continuation + live metadata.
@@ -218,6 +248,7 @@ async fn watch_live_chat(source: &str, video_id: &str, tx: &ChatSink) -> anyhow:
     {
         return Ok(Outcome::Stopped);
     }
+    *went_live = true;
     let _ = tx
         .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
             platform: Platform::YouTube,
@@ -426,6 +457,9 @@ fn moderation_event(action: &Value) -> Option<ChatEvent> {
 /// (verified live). Switching to unfiltered "Live chat" happens from the first
 /// `get_live_chat` response's header instead ([`live_chat_view`]).
 fn initial_continuation(renderer: &Value) -> Option<String> {
+    if renderer["isReplay"].as_bool() == Some(true) {
+        return None;
+    }
     renderer["continuations"]
         .as_array()?
         .iter()
@@ -528,7 +562,6 @@ fn continuation_token(c: &Value) -> Option<String> {
         "timedContinuationData",
         "invalidationContinuationData",
         "reloadContinuationData",
-        "liveChatReplayContinuationData",
     ] {
         if let Some(token) = c[key]["continuation"].as_str()
             && !token.is_empty()
@@ -874,5 +907,30 @@ mod tests {
             }
         });
         assert_eq!(live_chat_view(&three_unknown), None);
+    }
+
+    #[test]
+    fn initial_continuation_rejects_vod_chat_replay() {
+        let replay = json!({
+            "isReplay": true,
+            "continuations": [{
+                "reloadContinuationData": { "continuation": "LIVE_RELOAD" }
+            }]
+        });
+        assert_eq!(initial_continuation(&replay), None);
+
+        let replay_only_token = json!({
+            "continuations": [{
+                "liveChatReplayContinuationData": { "continuation": "REPLAY_TOKEN" }
+            }]
+        });
+        assert_eq!(initial_continuation(&replay_only_token), None);
+
+        let live = json!({
+            "continuations": [{
+                "reloadContinuationData": { "continuation": "LIVE_TOKEN" }
+            }]
+        });
+        assert_eq!(initial_continuation(&live), Some("LIVE_TOKEN".to_string()));
     }
 }

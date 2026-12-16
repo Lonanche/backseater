@@ -8,6 +8,7 @@
 //! cache keys on the full request URL, which never collides across providers.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -84,9 +85,18 @@ pub(crate) fn cache_put(url: &str, emotes: &[Emote]) {
     map.insert(url.to_string(), (Instant::now(), emotes.to_vec()));
 }
 
-/// Evicts `url` from the process-wide emote cache (e.g. after live EventAPI
-/// updates so the next full reload sees fresh state).
+/// Bumped on every cache invalidation so an in-flight fetch that started
+/// before `invalidate_url` cannot repopulate the cache with stale data.
+static INVALIDATION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Evicts `url` from both the response cache and any in-flight coalescing slot
+/// (e.g. after live EventAPI updates so the next reload fetches fresh state).
 pub fn invalidate_url(url: &str) {
+    INVALIDATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+    in_flight()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(url);
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -104,6 +114,16 @@ pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
     url: &str,
     not_found_is_empty: bool,
     map: impl FnOnce(Resp) -> Vec<Emote>,
+) -> anyhow::Result<Vec<Emote>> {
+    fetch_cached_with(client, url, not_found_is_empty, map, || {}).await
+}
+
+pub(crate) async fn fetch_cached_with<Resp: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    not_found_is_empty: bool,
+    map: impl FnOnce(Resp) -> Vec<Emote>,
+    on_not_found: impl FnOnce(),
 ) -> anyhow::Result<Vec<Emote>> {
     if let Some(cached) = cache_get(url) {
         return Ok(cached);
@@ -123,14 +143,20 @@ pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
         if let Some(cached) = cache_get(url) {
             return Ok(cached);
         }
+        let epoch = INVALIDATION_EPOCH.load(Ordering::Acquire);
         let resp = client.get(url).send().await?;
         if not_found_is_empty && resp.status() == reqwest::StatusCode::NOT_FOUND {
-            cache_put(url, &[]);
+            on_not_found();
+            if INVALIDATION_EPOCH.load(Ordering::Acquire) == epoch {
+                cache_put(url, &[]);
+            }
             return Ok(Vec::new());
         }
         let body: Resp = resp.error_for_status()?.json().await?;
         let emotes = map(body);
-        cache_put(url, &emotes);
+        if INVALIDATION_EPOCH.load(Ordering::Acquire) == epoch {
+            cache_put(url, &emotes);
+        }
         Ok(emotes)
     })
     .await

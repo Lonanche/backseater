@@ -164,6 +164,10 @@ struct RegEntry {
     primary: String,
     channels: Vec<String>,
     tx: mpsc::Sender<FeedEvent>,
+    /// True once this registration has completed at least one live socket connect
+    /// and subscribe, so subsequent reconnects trigger `FeedEvent::Reconnected`
+    /// only for previously connected tabs.
+    ever_connected: bool,
 }
 
 #[derive(Default)]
@@ -199,6 +203,7 @@ impl State {
                 primary,
                 channels,
                 tx,
+                ever_connected: false,
             },
         );
         newly_added
@@ -222,28 +227,33 @@ impl State {
     }
 }
 
+enum SessionOutcome {
+    Shutdown,
+    Idle,
+    Disconnected(anyhow::Error),
+}
+
 async fn socket_task(broker_url: String, mut commands: mpsc::UnboundedReceiver<Command>) {
     let mut state = State::default();
     let mut attempt: u32 = 0;
-    let mut had_connected = false;
 
     loop {
         if state.regs.is_empty() && wait_for_reg(&mut state, &mut commands).await {
             break;
         }
         let started = Instant::now();
-        let res = run_session(&broker_url, &mut state, &mut commands, had_connected).await;
-        had_connected = true;
-        match res {
-            Ok(()) => break,
-            Err(err) => {
+        match run_session(&broker_url, &mut state, &mut commands).await {
+            SessionOutcome::Shutdown => break,
+            SessionOutcome::Idle => {
+                attempt = 0;
+            }
+            SessionOutcome::Disconnected(err) => {
                 tracing::debug!("kick centrifugo manager ({broker_url}) disconnected: {err:#}");
                 if started.elapsed() > Duration::from_secs(60) {
                     attempt = 0;
-                } else {
-                    attempt = attempt.saturating_add(1);
                 }
                 let delay = bks_core::reconnect_delay(attempt);
+                attempt = attempt.saturating_add(1);
                 if sleep_or_shutdown(delay, &mut state, &mut commands).await {
                     break;
                 }
@@ -304,8 +314,18 @@ async fn run_session(
     broker_url: &str,
     state: &mut State,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-    notify_reconnected: bool,
-) -> anyhow::Result<()> {
+) -> SessionOutcome {
+    match run_session_inner(broker_url, state, commands).await {
+        Ok(outcome) => outcome,
+        Err(err) => SessionOutcome::Disconnected(err),
+    }
+}
+
+async fn run_session_inner(
+    broker_url: &str,
+    state: &mut State,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> anyhow::Result<SessionOutcome> {
     let client_id = uuid::Uuid::new_v4().to_string();
     let token = api::fetch_realtime_token(&client_id).await?;
     let mut request = broker_url
@@ -327,17 +347,25 @@ async fn run_session(
     let channel_refs: Vec<&str> = initial_channels.iter().map(String::as_str).collect();
     session.subscribe_many(&channel_refs).await?;
 
-    if notify_reconnected {
-        let mut dead = Vec::new();
-        for (&id, reg) in &state.regs {
-            if reg.tx.send(FeedEvent::Reconnected).await.is_err() {
-                dead.push(id);
+    let mut dead = Vec::new();
+    for (&id, reg) in &mut state.regs {
+        if reg.ever_connected {
+            match reg.tx.try_send(FeedEvent::Reconnected) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::debug!("skipping Kick Reconnected notice for stalled sink {id}");
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    dead.push(id);
+                }
             }
+        } else {
+            reg.ever_connected = true;
         }
-        for id in dead {
-            for ch in state.remove_reg(id) {
-                let _ = session.unsubscribe(&ch).await;
-            }
+    }
+    for id in dead {
+        for ch in state.remove_reg(id) {
+            let _ = session.unsubscribe(&ch).await;
         }
     }
 
@@ -350,7 +378,7 @@ async fn run_session(
             if let Some(handle) = refresh_task.take() {
                 handle.abort();
             }
-            return Err(anyhow::anyhow!("no active Kick registrations"));
+            return Ok(SessionOutcome::Idle);
         }
         if let Some(new_ttl) = session.take_refreshed_ttl() {
             ttl = Some(new_ttl);
@@ -383,7 +411,9 @@ async fn run_session(
                     continue;
                 }
                 cmd = commands.recv() => {
-                    handle_command(cmd, state, &mut session).await?;
+                    if !handle_command(cmd, state, &mut session).await? {
+                        return Ok(SessionOutcome::Shutdown);
+                    }
                     continue;
                 }
                 ev = session.next_multi_event_until(due) => ev?,
@@ -391,7 +421,9 @@ async fn run_session(
         } else {
             tokio::select! {
                 cmd = commands.recv() => {
-                    handle_command(cmd, state, &mut session).await?;
+                    if !handle_command(cmd, state, &mut session).await? {
+                        return Ok(SessionOutcome::Shutdown);
+                    }
                     continue;
                 }
                 ev = session.next_multi_event_until(due) => ev?,
@@ -407,6 +439,8 @@ async fn run_session(
                     }));
                 }
             }
+            MultiEvent::ServerPing => session.send_server_pong().await?,
+            MultiEvent::WsPing(data) => session.send_ws_pong(data).await?,
             MultiEvent::Closed => {
                 if let Some(handle) = refresh_task.take() {
                     handle.abort();
@@ -436,7 +470,7 @@ async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
     cmd: Option<Command>,
     state: &mut State,
     session: &mut Session<S>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     match cmd {
         Some(Command::Register {
             id,
@@ -447,15 +481,18 @@ async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
             let new_chs = state.insert_reg(id, primary, aliases, tx);
             let refs: Vec<&str> = new_chs.iter().map(String::as_str).collect();
             session.subscribe_many(&refs).await?;
-            Ok(())
+            if let Some(reg) = state.regs.get_mut(&id) {
+                reg.ever_connected = true;
+            }
+            Ok(true)
         }
         Some(Command::Unregister { id }) => {
             for ch in state.remove_reg(id) {
                 let _ = session.unsubscribe(&ch).await;
             }
-            Ok(())
+            Ok(true)
         }
-        None => anyhow::bail!("feed_manager shutting down"),
+        None => Ok(false),
     }
 }
 
@@ -482,8 +519,14 @@ async fn route_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         } else {
             FeedEvent::Frame(frame.as_ref().unwrap().clone())
         };
-        if reg.tx.send(payload).await.is_err() {
-            dead.push(id);
+        match reg.tx.try_send(payload) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("dropping Kick frame for stalled sink {id}");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                dead.push(id);
+            }
         }
     }
     for id in dead {

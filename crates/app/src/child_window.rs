@@ -26,10 +26,34 @@ struct ChildWindowShell<V: Render + 'static> {
 }
 
 impl<V: Render + 'static> Render for ChildWindowShell<V> {
-    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        // Keep focus anchored inside this child shell so Escape still triggers
+        // `CloseWindow` when an inner control (e.g. a category input) unmounts
+        // or focus is cleared after a modal closes.
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus_handle, cx);
+        } else {
+            let focus_handle = self.focus_handle.clone();
+            window.defer(cx, move |window, cx| {
+                let stale = window
+                    .focused(cx)
+                    .is_none_or(|cur| !cur.is_rendered(window));
+                if stale {
+                    window.focus(&focus_handle, cx);
+                }
+            });
+        }
         div()
             .key_context("ChildWindow")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if window.focused(cx).is_none() {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .size_full()
             .child(self.view.clone())
@@ -210,6 +234,76 @@ mod tests {
             cx.update(|cx| cx.windows().len()),
             1,
             "Escape in the child window should trigger CloseWindow"
+        );
+    }
+
+    struct SwapFocusView {
+        show_input: bool,
+        child_focus: FocusHandle,
+    }
+
+    impl Render for SwapFocusView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let mut root = div().size_full();
+            if self.show_input {
+                root = root.child(div().track_focus(&self.child_focus));
+            }
+            root
+        }
+    }
+
+    #[gpui::test]
+    async fn escape_still_closes_child_window_after_focused_control_unmounts(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let parent = cx.add_window(|window, cx| {
+            let view = cx.new(|_| DummyView);
+            Root::new(view, window, cx)
+        });
+        let child_focus = cx.update(|cx| cx.focus_handle());
+        let focus_clone = child_focus.clone();
+        let mut async_cx = cx.to_async();
+        let (child_handle, child_view) = open_owned(
+            "Child",
+            gpui::size(px(300.), px(200.)),
+            gpui::size(px(200.), px(150.)),
+            parent.into(),
+            None,
+            move |window, cx| {
+                focus_clone.focus(window, cx);
+                SwapFocusView {
+                    show_input: true,
+                    child_focus: focus_clone,
+                }
+            },
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+
+        let mut child_visual = VisualTestContext::from_window(child_handle, cx);
+        child_visual.update(|window, cx| window.draw(cx).clear(cx));
+        child_visual.update(|window, cx| {
+            assert!(child_focus.is_focused(window));
+            child_view.update(cx, |v, cx| {
+                v.show_input = false;
+                cx.notify();
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        child_visual.run_until_parked();
+        child_visual.simulate_keystrokes("escape");
+        child_visual.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            1,
+            "Escape should still close the child window after its focused child unmounted"
         );
     }
 }

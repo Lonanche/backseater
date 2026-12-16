@@ -149,7 +149,7 @@ pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
 /// Validates a Kick OAuth broker base URL before sending auth codes or refresh
 /// tokens to it: must be `https://`, have a host, and carry no credentials or
 /// query/fragment.
-fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
+pub fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     let parsed = reqwest::Url::parse(trimmed).context("invalid Kick broker URL")?;
     anyhow::ensure!(
@@ -165,7 +165,7 @@ fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
         parsed.query().is_none() && parsed.fragment().is_none(),
         "Kick broker URL must not contain query or fragment"
     );
-    Ok(trimmed.to_string())
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Refreshes an expired access token via the broker. Returns updated credentials
@@ -249,7 +249,11 @@ pub fn save(creds: &Credentials) -> anyhow::Result<()> {
 }
 
 pub fn load() -> anyhow::Result<Option<Credentials>> {
-    crate::store::load_secret(STORE_NAME)
+    let Some(mut creds) = crate::store::load_secret::<Credentials>(STORE_NAME)? else {
+        return Ok(None);
+    };
+    creds.broker_url = validate_broker_url(&creds.broker_url)?;
+    Ok(Some(creds))
 }
 
 pub fn clear() -> anyhow::Result<()> {

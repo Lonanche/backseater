@@ -116,9 +116,16 @@ async function exchange(env, grantFields) {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body,
+      redirect: "manual",
+      signal: AbortSignal.timeout(15_000),
     });
   } catch {
     return json({ error: "upstream_unreachable" }, 502);
+  }
+
+  if (resp.status >= 300 && resp.status < 400) {
+    await resp.body?.cancel();
+    return json({ error: "upstream_redirect", status: resp.status }, 502);
   }
 
   const upstreamCt = resp.headers.get("content-type") || "";
@@ -145,14 +152,32 @@ async function readJsonBody(request) {
   if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
     return { error: "payload_too_large", status: 413 };
   }
+  if (!request.body) {
+    return { error: "invalid_body", status: 400 };
+  }
 
   let raw;
   try {
-    const buf = await request.arrayBuffer();
-    if (buf.byteLength > MAX_BODY_BYTES) {
-      return { error: "payload_too_large", status: 413 };
+    const reader = request.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return { error: "payload_too_large", status: 413 };
+      }
+      chunks.push(value);
     }
-    raw = new TextDecoder().decode(buf);
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    raw = new TextDecoder().decode(merged);
   } catch {
     return { error: "invalid_body", status: 400 };
   }

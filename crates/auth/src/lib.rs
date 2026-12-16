@@ -20,8 +20,16 @@ pub mod twitch;
 pub mod youtube;
 
 /// The `reqwest::Client` for all auth-side requests (token validation, broker
-/// exchange/refresh, user lookup), with timeouts — reqwest's default has none,
-/// so a stalled connection would hang a login/refresh forever.
+/// exchange/refresh, user lookup), with timeouts and redirects disabled so OAuth
+/// tokens/codes/verifiers are never replayed across redirects.
 pub(crate) fn http_client() -> reqwest::Client {
-    bks_core::http::shared_client().clone()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            bks_core::http::client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("building auth http client")
+        })
+        .clone()
 }

@@ -10,7 +10,7 @@
 //! the window falls back to its default placement.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -81,7 +81,8 @@ static STATE: OnceLock<Mutex<WindowStates>> = OnceLock::new();
 /// Bumped per change; a debounced save task only writes if it's still the
 /// latest, so a burst schedules many tasks but lands one write.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-static DIRTY: AtomicBool = AtomicBool::new(false);
+/// Highest [`GENERATION`] confirmed written to disk under [`SAVE_LOCK`].
+static PERSISTED_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn state() -> &'static Mutex<WindowStates> {
     STATE.get_or_init(|| {
@@ -181,30 +182,26 @@ pub fn child_changed(key: &'static str, bounds: Bounds<Pixels>, cx: &mut App) {
 /// Serializes disk writes so a debounced background save never races `flush()` on quit.
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
-fn persist_snapshot(snapshot: &WindowStates) {
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(err) = bks_auth::store::save(STORE_NAME, snapshot) {
-        tracing::warn!("failed to save window bounds: {err:#}");
-    }
-}
-
 fn save_soon(cx: &mut App) {
-    DIRTY.store(true, Ordering::Relaxed);
-    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     cx.spawn(async move |cx| {
         cx.background_executor().timer(SAVE_DEBOUNCE).await;
-        if GENERATION.load(Ordering::Relaxed) == generation && DIRTY.swap(false, Ordering::Relaxed)
+        if GENERATION.load(Ordering::Acquire) == generation
+            && PERSISTED_GEN.load(Ordering::Acquire) < generation
         {
-            let snapshot = state().lock().unwrap().clone();
             cx.background_executor()
                 .spawn(async move {
                     let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     // Abort if a newer move/flush landed while waiting for SAVE_LOCK.
-                    if GENERATION.load(Ordering::Relaxed) != generation {
+                    if GENERATION.load(Ordering::Acquire) != generation
+                        || PERSISTED_GEN.load(Ordering::Acquire) >= generation
+                    {
                         return;
                     }
-                    if let Err(err) = bks_auth::store::save(STORE_NAME, &snapshot) {
-                        tracing::warn!("failed to save window bounds: {err:#}");
+                    let snapshot = state().lock().unwrap().clone();
+                    match bks_auth::store::save(STORE_NAME, &snapshot) {
+                        Ok(()) => PERSISTED_GEN.store(generation, Ordering::Release),
+                        Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
                     }
                 })
                 .await;
@@ -213,14 +210,23 @@ fn save_soon(cx: &mut App) {
     .detach();
 }
 
-/// Writes the snapshot to disk now if anything changed since the last write.
+/// Writes the snapshot to disk now if anything changed since the last completed
+/// write, waiting under [`SAVE_LOCK`] for any in-flight background save first.
 /// Called on every window close so a close (or the quit it triggers) can't
 /// outrun the debounce.
 pub fn flush() {
-    if !DIRTY.swap(false, Ordering::Relaxed) {
+    let target = GENERATION.load(Ordering::Acquire);
+    if PERSISTED_GEN.load(Ordering::Acquire) >= target {
         return;
     }
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let latest = GENERATION.load(Ordering::Acquire);
+    if PERSISTED_GEN.load(Ordering::Acquire) >= latest {
+        return;
+    }
     let snapshot = state().lock().unwrap().clone();
-    persist_snapshot(&snapshot);
+    match bks_auth::store::save(STORE_NAME, &snapshot) {
+        Ok(()) => PERSISTED_GEN.store(latest, Ordering::Release),
+        Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
+    }
 }

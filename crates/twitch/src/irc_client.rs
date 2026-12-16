@@ -21,6 +21,13 @@ const TWITCH_IRC_WS_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// An event returned by [`IrcClient::recv`]. WebSocket pings are returned so
+/// callers can send `Pong` outside `tokio::select!` (keeping `recv` cancel-safe).
+pub(crate) enum IrcEvent {
+    Message(tmi::IrcMessage),
+    WsPing(tokio_tungstenite::tungstenite::Bytes),
+}
+
 /// A single Twitch IRC WebSocket connection (either read or write).
 pub(crate) struct IrcClient<S = MaybeTlsStream<TcpStream>> {
     auth: Option<TwitchAuth>,
@@ -94,7 +101,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
         }
 
         loop {
-            let msg = self.recv().await.context("reading IRC handshake")?;
+            let msg = match self.recv().await.context("reading IRC handshake")? {
+                IrcEvent::Message(m) => m,
+                IrcEvent::WsPing(data) => {
+                    self.ws_pong(data).await?;
+                    continue;
+                }
+            };
             match msg.command() {
                 tmi::Command::RplWelcome => return Ok(()),
                 tmi::Command::Capability => {
@@ -104,7 +117,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
                 }
                 tmi::Command::Notice => {
                     let text = msg.text().unwrap_or_default();
-                    if text.to_ascii_lowercase().contains("authentication failed") {
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("authentication failed")
+                        || lower.contains("improperly formatted auth")
+                    {
                         anyhow::bail!("Login authentication failed");
                     }
                     anyhow::bail!("Twitch IRC handshake notice: {text}");
@@ -119,13 +135,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
         }
     }
 
-    /// Reads the next parsed IRC message, automatically answering WebSocket pings
-    /// and splitting multi-line WebSocket text frames into individual IRC lines.
-    pub(crate) async fn recv(&mut self) -> anyhow::Result<tmi::IrcMessage> {
+    /// Reads the next parsed IRC message or WebSocket Ping notification,
+    /// splitting multi-line WebSocket text frames into individual IRC lines.
+    /// Cancel-safe: performs no socket writes while awaiting incoming frames.
+    pub(crate) async fn recv(&mut self) -> anyhow::Result<IrcEvent> {
         loop {
             while let Some(line) = self.lines.pop_front() {
                 if let Some(parsed) = tmi::IrcMessageRef::parse(&line) {
-                    return Ok(parsed.into_owned());
+                    return Ok(IrcEvent::Message(parsed.into_owned()));
                 }
                 tracing::debug!("skipping unparseable Twitch IRC line: {line}");
             }
@@ -142,12 +159,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
                         }
                     }
                 }
-                WsMessage::Ping(data) => {
-                    self.socket
-                        .send(WsMessage::Pong(data))
-                        .await
-                        .context("answering Twitch IRC WebSocket ping")?;
-                }
+                WsMessage::Ping(data) => return Ok(IrcEvent::WsPing(data)),
                 WsMessage::Close(Some(close)) => {
                     anyhow::bail!(
                         "Twitch IRC WebSocket closed ({}): {}",
@@ -163,6 +175,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
         }
     }
 
+    /// Answers a WebSocket Ping frame outside `tokio::select!`.
+    pub(crate) async fn ws_pong(
+        &mut self,
+        data: tokio_tungstenite::tungstenite::Bytes,
+    ) -> anyhow::Result<()> {
+        self.socket
+            .send(WsMessage::Pong(data))
+            .await
+            .context("answering Twitch IRC WebSocket ping")
+    }
+
     /// Sends a raw IRC command line on the WebSocket.
     pub(crate) async fn send_raw(&mut self, raw: &str) -> anyhow::Result<()> {
         self.socket
@@ -171,9 +194,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {
             .context("Twitch IRC WebSocket write error")
     }
 
-    /// Joins `channel` (expects `#name`).
+    /// Joins `channel` (expects `#name`), stripping CR/LF to guard framing.
     pub(crate) async fn join(&mut self, channel: &str) -> anyhow::Result<()> {
-        self.send_raw(&format!("JOIN {channel}\r\n")).await
+        let clean: String = channel
+            .chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | ' '))
+            .collect();
+        self.send_raw(&format!("JOIN {clean}\r\n")).await
     }
 
     /// Answers a server IRC `PING`.
@@ -263,12 +290,16 @@ mod tests {
         let client_task = async {
             let mut client = IrcClient::from_socket(client_ws, None).await.unwrap();
             client.join("#test").await.unwrap();
-            let first = client.recv().await.unwrap();
+            let IrcEvent::Message(first) = client.recv().await.unwrap() else {
+                panic!("expected PING IRC message");
+            };
             let tmi::Message::Ping(ping) = first.as_typed().unwrap() else {
                 panic!("expected PING");
             };
             client.pong(&ping).await.unwrap();
-            let second = client.recv().await.unwrap();
+            let IrcEvent::Message(second) = client.recv().await.unwrap() else {
+                panic!("expected RECONNECT IRC message");
+            };
             assert!(matches!(
                 second.as_typed().unwrap(),
                 tmi::Message::Reconnect

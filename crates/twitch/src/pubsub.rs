@@ -348,6 +348,12 @@ fn unsubscribe_payload(tag: &str, channel_id: &str) -> String {
     .to_string()
 }
 
+enum SessionOutcome {
+    Shutdown,
+    Idle,
+    Disconnected(anyhow::Error),
+}
+
 async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
     let mut channels: HashMap<String, HashMap<u64, ChatSink>> = HashMap::new();
     let mut attempt: u32 = 0;
@@ -358,15 +364,17 @@ async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
         }
         let started = Instant::now();
         match run_session(&mut channels, &mut commands).await {
-            Ok(()) => break,
-            Err(err) => {
+            SessionOutcome::Shutdown => break,
+            SessionOutcome::Idle => {
+                attempt = 0;
+            }
+            SessionOutcome::Disconnected(err) => {
                 tracing::debug!("twitch hermes disconnected: {err:#}");
                 if started.elapsed() > Duration::from_secs(60) {
                     attempt = 0;
-                } else {
-                    attempt = attempt.saturating_add(1);
                 }
                 let delay = bks_core::reconnect_delay(attempt);
+                attempt = attempt.saturating_add(1);
                 if sleep_or_shutdown(delay, &mut channels, &mut commands).await {
                     break;
                 }
@@ -461,7 +469,17 @@ where
 async fn run_session(
     channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
-) -> anyhow::Result<()> {
+) -> SessionOutcome {
+    match run_session_inner(channels, commands).await {
+        Ok(outcome) => outcome,
+        Err(err) => SessionOutcome::Disconnected(err),
+    }
+}
+
+async fn run_session_inner(
+    channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> anyhow::Result<SessionOutcome> {
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(15),
         tokio_tungstenite::connect_async(HERMES_URL),
@@ -477,15 +495,16 @@ async fn run_session(
 
     // Hermes sends periodic keepalive frames; if silent for 90s (half-open TCP
     // after sleep/wake), probe with a WebSocket Ping and bail 30s later.
+    // Track deadline explicitly so Register/Unregister commands do not reset it.
     const IDLE_PING: Duration = Duration::from_secs(90);
     const PONG_GRACE: Duration = Duration::from_secs(30);
     let mut ping_sent = false;
+    let mut deadline = tokio::time::Instant::now() + IDLE_PING;
 
     loop {
         if channels.is_empty() {
-            return Err(anyhow::anyhow!("no active Hermes channels"));
+            return Ok(SessionOutcome::Idle);
         }
-        let wait = if ping_sent { PONG_GRACE } else { IDLE_PING };
         tokio::select! {
             cmd = commands.recv() => match cmd {
                 Some(Command::Register { channel_id, id, sink }) => {
@@ -504,24 +523,26 @@ async fn run_session(
                         }
                     }
                 }
-                None => return Ok(()),
+                None => return Ok(SessionOutcome::Shutdown),
             },
-            frame_res = tokio::time::timeout(wait, read.next()) => {
-                let frame = match frame_res {
-                    Ok(Some(frame)) => {
-                        ping_sent = false;
-                        frame
-                    }
-                    Ok(None) => anyhow::bail!("Twitch Hermes websocket closed"),
-                    Err(_) if !ping_sent => {
-                        write
-                            .send(WsMessage::Ping(Default::default()))
-                            .await
-                            .context("sending Hermes keepalive ping")?;
-                        ping_sent = true;
-                        continue;
-                    }
-                    Err(_) => anyhow::bail!("Twitch Hermes connection timed out"),
+            _ = tokio::time::sleep_until(deadline) => {
+                if !ping_sent {
+                    write
+                        .send(WsMessage::Ping(Default::default()))
+                        .await
+                        .context("sending Hermes keepalive ping")?;
+                    ping_sent = true;
+                    deadline = tokio::time::Instant::now() + PONG_GRACE;
+                } else {
+                    anyhow::bail!("Twitch Hermes connection timed out");
+                }
+            }
+            frame = read.next() => {
+                ping_sent = false;
+                deadline = tokio::time::Instant::now() + IDLE_PING;
+                let frame = match frame {
+                    Some(frame) => frame,
+                    None => anyhow::bail!("Twitch Hermes websocket closed"),
                 };
                 let text = match frame.context("hermes websocket error")? {
                     WsMessage::Text(t) => t,
@@ -584,8 +605,14 @@ where
     if let Some(sinks) = channels.get_mut(&channel_id) {
         let mut dead = Vec::new();
         for (&id, sink) in sinks.iter() {
-            if sink.send(event.clone()).await.is_err() {
-                dead.push(id);
+            match sink.try_send(event.clone()) {
+                Ok(()) => {}
+                Err(bks_platform::TrySendError::Full(_)) => {
+                    tracing::debug!("dropping hermes event for stalled sink {id} on {channel_id}");
+                }
+                Err(bks_platform::TrySendError::Closed(_)) => {
+                    dead.push(id);
+                }
             }
         }
         for id in dead {

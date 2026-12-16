@@ -44,7 +44,7 @@ use crate::connector::{
     SelfState, TwitchAuth, build_channel_meta, clearchat_event, privmsg_to_message,
     usernotice_event,
 };
-use crate::irc_client::IrcClient;
+use crate::irc_client::{IrcClient, IrcEvent};
 
 /// JOIN leaky-bucket (Chatterino's values): at most 18 JOINs per 12.5s window
 /// (Twitch rate-limits joins to ~20/10s; 18/12.5s stays comfortably under).
@@ -79,12 +79,12 @@ enum Command {
 pub struct Registration {
     channel: String,
     id: u64,
-    manager: Arc<ManagerInner>,
+    tx: mpsc::UnboundedSender<Command>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.manager.send(Command::Unregister {
+        let _ = self.tx.send(Command::Unregister {
             channel: std::mem::take(&mut self.channel),
             id: self.id,
         });
@@ -92,9 +92,9 @@ impl Drop for Registration {
 }
 
 impl Registration {
-    /// Enqueues a message to send on the shared write client for this channel.
+    /// Enqueues a message to send on the bound write client for this channel.
     pub fn send(&self, text: String, reply_parent_id: Option<String>) {
-        self.manager.send(Command::Send {
+        let _ = self.tx.send(Command::Send {
             channel: self.channel.clone(),
             text,
             reply_parent_id,
@@ -131,14 +131,6 @@ impl AuthKey {
     }
 }
 
-impl ManagerInner {
-    fn send(&self, cmd: Command) {
-        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
-            let _ = tx.send(cmd);
-        }
-    }
-}
-
 /// The process-wide manager singleton.
 fn manager() -> &'static Arc<ManagerInner> {
     static M: OnceLock<Arc<ManagerInner>> = OnceLock::new();
@@ -159,19 +151,20 @@ pub fn register(auth: Option<TwitchAuth>, channel: String, sink: ChatSink) -> Re
     let manager = manager();
     let key = AuthKey::from_auth(&auth);
 
-    // Bind (or rebind on a login change) the socket task to this auth. A rebind
-    // drops the old command sender, which ends the old task and closes its
-    // sockets; a fresh one starts for the new credentials.
-    {
+    // Bind (or rebind on a login change, or recover if the previous socket_task
+    // retired after AuthFailed) under the mutexes, cloning `tx` before unlocking
+    // so this registration cannot send onto a different auth's socket.
+    let tx = {
         let mut cur = manager.auth_key.lock().unwrap();
         let mut tx_slot = manager.tx.lock().unwrap();
-        if cur.as_ref() != Some(&key) || tx_slot.is_none() {
+        if cur.as_ref() != Some(&key) || tx_slot.as_ref().is_none_or(|tx| tx.is_closed()) {
             let (tx, rx) = mpsc::unbounded_channel::<Command>();
             *tx_slot = Some(tx);
             *cur = Some(key);
             tokio::spawn(async move { socket_task(auth, rx).await });
         }
-    }
+        tx_slot.as_ref().expect("tx bound").clone()
+    };
 
     // Process-unique, so an old guard's deferred drop (its connection winding
     // down after a rebind or tab edit) can never unregister a successor's
@@ -179,17 +172,13 @@ pub fn register(auth: Option<TwitchAuth>, channel: String, sink: ChatSink) -> Re
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    manager.send(Command::Register {
+    let _ = tx.send(Command::Register {
         channel: channel.clone(),
         id,
         sink,
     });
 
-    Registration {
-        channel,
-        id,
-        manager: manager.clone(),
-    }
+    Registration { channel, id, tx }
 }
 
 /// One registration's routing state: its sink plus the per-connection flags
@@ -296,27 +285,29 @@ async fn send_pending_meta(ch: &mut Channel, channel: &str) {
     }
 }
 
-/// Fans one event out to every sink of a channel; the last send moves the event
-/// so the (common) single-sink case clones nothing.
+/// Fans one event out to every sink of a channel without awaiting on slow sinks
+/// inside the shared socket loop (so one stalled tab cannot block all others).
 async fn fan_out(ch: &Channel, event: ChatEvent) {
     let mut event = Some(event);
-    let mut sinks = ch.sinks.values().peekable();
-    while let Some(s) = sinks.next() {
+    let mut sinks = ch.sinks.iter().peekable();
+    while let Some((&id, s)) = sinks.next() {
         let payload = if sinks.peek().is_some() {
             event.clone().expect("payload present until the last sink")
         } else {
             event.take().expect("payload present for the last sink")
         };
-        let _ = s.sink.send(payload).await;
+        if let Err(bks_platform::TrySendError::Full(_)) = s.sink.try_send(payload) {
+            tracing::debug!("dropping Twitch IRC event for stalled sink {id}");
+        }
     }
 }
 
 /// A leaky-bucket rate limiter for JOINs (budget tokens per cooldown
-/// window). `take()` returns how long to wait before
-/// this JOIN may go out; the caller sleeps that long (0 when a token is free).
+/// window). `try_take()` reserves a slot when one is free, or returns the
+/// instant the next slot opens so the caller can drive a non-blocking timer.
 struct JoinBucket {
     /// Instants at which past JOINs were sent, oldest first; entries older than
-    /// one cooldown window are pruned on each `take`.
+    /// one cooldown window are pruned on each attempt.
     sent: std::collections::VecDeque<std::time::Instant>,
 }
 
@@ -327,8 +318,9 @@ impl JoinBucket {
         }
     }
 
-    /// Reserves a JOIN slot, returning the delay to wait before sending it.
-    fn take(&mut self) -> std::time::Duration {
+    /// Consumes a JOIN slot now, or returns the `tokio::time::Instant` when
+    /// the oldest in-window JOIN ages out without blocking the caller loop.
+    fn try_take(&mut self) -> Result<(), tokio::time::Instant> {
         let now = std::time::Instant::now();
         while let Some(&front) = self.sent.front() {
             if now.duration_since(front) >= JOIN_RATELIMIT_COOLDOWN {
@@ -337,15 +329,13 @@ impl JoinBucket {
                 break;
             }
         }
-        let delay = if self.sent.len() >= JOIN_RATELIMIT_BUDGET {
-            // Wait until the oldest in-window JOIN ages out of the window.
+        if self.sent.len() >= JOIN_RATELIMIT_BUDGET {
             let front = *self.sent.front().unwrap();
-            JOIN_RATELIMIT_COOLDOWN.saturating_sub(now.duration_since(front))
-        } else {
-            std::time::Duration::ZERO
-        };
-        self.sent.push_back(now + delay);
-        delay
+            let delay = JOIN_RATELIMIT_COOLDOWN.saturating_sub(now.duration_since(front));
+            return Err(tokio::time::Instant::now() + delay);
+        }
+        self.sent.push_back(now);
+        Ok(())
     }
 }
 
@@ -429,9 +419,10 @@ enum SessionOutcome {
 }
 
 fn is_auth_failure(err: &anyhow::Error) -> bool {
-    err.to_string()
-        .to_ascii_lowercase()
-        .contains("authentication failed")
+    err.chain().any(|cause| {
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("authentication failed") || lower.contains("improperly formatted auth")
+    })
 }
 
 /// Runs one connection session: connect the read (and, when authed, write)
@@ -464,11 +455,12 @@ async fn run_session(
     };
 
     let mut join_bucket = JoinBucket::new();
-    for channel in channels.keys().cloned().collect::<Vec<_>>() {
-        if let Err(err) = join_channel(&mut read, &channel, &mut join_bucket).await {
-            return SessionOutcome::Transient(err);
-        }
-    }
+    let mut pending_joins: std::collections::VecDeque<String> = channels.keys().cloned().collect();
+    let mut next_join_at =
+        match pump_joins(&mut read, &mut pending_joins, &mut join_bucket, channels).await {
+            Ok(due) => due,
+            Err(err) => return SessionOutcome::Transient(err),
+        };
 
     // Proactive IRC keepalive: if a socket is completely silent for 180s
     // (quiet channel, lurking write socket, or half-open TCP after OS sleep),
@@ -489,8 +481,12 @@ async fn run_session(
                 None => return SessionOutcome::Shutdown,
                 Some(Command::Register { channel, id, sink }) => {
                     if add_sink(channels, channel.clone(), id, sink) {
-                        if let Err(err) = join_channel(&mut read, &channel, &mut join_bucket).await {
-                            return SessionOutcome::Transient(err);
+                        if !pending_joins.iter().any(|c| c == &channel) {
+                            pending_joins.push_back(channel);
+                        }
+                        match pump_joins(&mut read, &mut pending_joins, &mut join_bucket, channels).await {
+                            Ok(due) => next_join_at = due,
+                            Err(err) => return SessionOutcome::Transient(err),
                         }
                     } else if let Some(ch) = channels.get_mut(&channel) {
                         // The channel is already joined, so no fresh ROOMSTATE
@@ -502,18 +498,33 @@ async fn run_session(
                             send_pending_meta(ch, &channel).await;
                             if let Some(s) = ch.sinks.get_mut(&id) {
                                 s.modes_synced = true;
-                                let _ = s.sink.send(ChatEvent::ChatModes {
-                                    platform: Platform::Twitch,
-                                    modes: ch.modes,
-                                }).await;
+                                if let Err(bks_platform::TrySendError::Full(_)) =
+                                    s.sink.try_send(ChatEvent::ChatModes {
+                                        platform: Platform::Twitch,
+                                        modes: ch.modes,
+                                    })
+                                {
+                                    tracing::debug!("dropping initial Twitch ChatModes for stalled sink {id}");
+                                }
                             }
                         }
                     }
                 }
                 Some(Command::Unregister { channel, id }) => {
                     if remove_sink(channels, &channel, id) {
-                        let part = format!("PART {channel}\r\n");
-                        let _ = read.send_raw(part.as_str()).await;
+                        let was_pending = pending_joins.iter().any(|c| c == &channel);
+                        pending_joins.retain(|c| c != &channel);
+                        if pending_joins.is_empty() {
+                            next_join_at = None;
+                        }
+                        if !was_pending {
+                            let clean: String = channel
+                                .chars()
+                                .filter(|&c| !matches!(c, '\r' | '\n' | ' '))
+                                .collect();
+                            let part = format!("PART {clean}\r\n");
+                            let _ = read.send_raw(part.as_str()).await;
+                        }
                     }
                 }
                 Some(Command::Send { channel, text, reply_parent_id }) => {
@@ -528,15 +539,39 @@ async fn run_session(
                         }
                 }
             },
-            msg = read.recv() => {
+            _ = sleep_until_opt(next_join_at) => {
+                match pump_joins(&mut read, &mut pending_joins, &mut join_bucket, channels).await {
+                    Ok(due) => next_join_at = due,
+                    Err(err) => return SessionOutcome::Transient(err),
+                }
+            }
+            ev = read.recv() => {
                 ping_sent = false;
                 read_deadline = tokio::time::Instant::now() + IDLE_PING;
-                let msg = match msg.context("receiving message") {
-                    Ok(m) => m,
+                match ev.context("receiving message") {
+                    Ok(IrcEvent::WsPing(data)) => {
+                        if let Err(err) = read.ws_pong(data).await {
+                            return SessionOutcome::Transient(err);
+                        }
+                    }
+                    Ok(IrcEvent::Message(msg)) => {
+                        match handle_read(&mut read, &msg, channels).await {
+                            Ok(true) => {
+                                pending_joins.clear();
+                                pending_joins.extend(channels.keys().cloned());
+                                match pump_joins(&mut read, &mut pending_joins, &mut join_bucket, channels).await {
+                                    Ok(due) => next_join_at = due,
+                                    Err(err) => return SessionOutcome::Transient(err),
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(err) if is_auth_failure(&err) => {
+                                return SessionOutcome::AuthFailed(err);
+                            }
+                            Err(err) => return SessionOutcome::Transient(err),
+                        }
+                    }
                     Err(err) => return SessionOutcome::Transient(err),
-                };
-                if let Err(err) = handle_read(&mut read, &msg, channels).await {
-                    return SessionOutcome::Transient(err);
                 }
             }
             _ = tokio::time::sleep_until(read_deadline) => {
@@ -553,15 +588,25 @@ async fn run_session(
             }
             // Drain the write client's incoming stream (USERSTATE/NOTICE/PONG
             // responses). `recv()` never resolves when there's no write client.
-            msg = recv_opt(write.as_mut()) => {
+            ev = recv_opt(write.as_mut()) => {
                 write_ping_sent = false;
                 write_deadline = Some(tokio::time::Instant::now() + IDLE_PING);
-                let msg = match msg.context("receiving message (write)") {
-                    Ok(m) => m,
+                match ev.context("receiving message (write)") {
+                    Ok(IrcEvent::WsPing(data)) => {
+                        if let Err(err) = write.as_mut().unwrap().ws_pong(data).await {
+                            return SessionOutcome::Transient(err);
+                        }
+                    }
+                    Ok(IrcEvent::Message(msg)) => {
+                        match handle_write(write.as_mut().unwrap(), &msg, channels).await {
+                            Ok(()) => {}
+                            Err(err) if is_auth_failure(&err) => {
+                                return SessionOutcome::AuthFailed(err);
+                            }
+                            Err(err) => return SessionOutcome::Transient(err),
+                        }
+                    }
                     Err(err) => return SessionOutcome::Transient(err),
-                };
-                if let Err(err) = handle_write(write.as_mut().unwrap(), &msg, channels).await {
-                    return SessionOutcome::Transient(err);
                 }
             }
             _ = sleep_until_opt(write_deadline) => {
@@ -595,25 +640,36 @@ async fn connect(auth: &Option<TwitchAuth>) -> anyhow::Result<IrcClient> {
     IrcClient::connect(auth.clone()).await
 }
 
-/// JOINs `channel` on the read client, honoring the join rate-limit bucket.
-async fn join_channel(
+/// Drains as many pending channel JOINs as `bucket` allows without sleeping.
+/// Returns `Some(ready_at)` when rate-limited so the caller can re-enter via timer.
+async fn pump_joins(
     read: &mut IrcClient,
-    channel: &str,
+    pending: &mut std::collections::VecDeque<String>,
     bucket: &mut JoinBucket,
-) -> anyhow::Result<()> {
+    channels: &HashMap<String, Channel>,
+) -> anyhow::Result<Option<tokio::time::Instant>> {
     use anyhow::Context;
-    let delay = bucket.take();
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+    while let Some(channel) = pending.front() {
+        if !channels.contains_key(channel) {
+            pending.pop_front();
+            continue;
+        }
+        match bucket.try_take() {
+            Ok(()) => {
+                let ch = pending.pop_front().expect("front checked");
+                read.join(&ch)
+                    .await
+                    .with_context(|| format!("joining {ch}"))?;
+            }
+            Err(ready_at) => return Ok(Some(ready_at)),
+        }
     }
-    read.join(channel)
-        .await
-        .with_context(|| format!("joining {channel}"))
+    Ok(None)
 }
 
-/// Awaits the next message from an optional write client, never resolving when
+/// Awaits the next event from an optional write client, never resolving when
 /// there is none (so the `select!` branch is effectively disabled).
-async fn recv_opt(write: Option<&mut IrcClient>) -> anyhow::Result<tmi::IrcMessage> {
+async fn recv_opt(write: Option<&mut IrcClient>) -> anyhow::Result<IrcEvent> {
     match write {
         Some(c) => c.recv().await,
         None => std::future::pending().await,
@@ -621,20 +677,21 @@ async fn recv_opt(write: Option<&mut IrcClient>) -> anyhow::Result<tmi::IrcMessa
 }
 
 /// Handles one message off the read connection: route chat/notices to the owning
-/// channel's sink, answer pings, and reconnect on a Twitch RECONNECT.
+/// channel's sink, answer pings, and return `Ok(true)` when Twitch requests a RECONNECT.
 async fn handle_read(
     read: &mut IrcClient,
     msg: &tmi::IrcMessage,
     channels: &mut HashMap<String, Channel>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     use anyhow::Context;
     let typed = match msg.as_typed() {
         Ok(t) => t,
         Err(err) => {
             tracing::debug!("skipping malformed Twitch IRC message: {err}");
-            return Ok(());
+            return Ok(false);
         }
     };
+    let mut reconnected = false;
     match typed {
         tmi::Message::RoomState(rs) => {
             let key = channel_key(rs.channel());
@@ -642,16 +699,17 @@ async fn handle_read(
                 ch.channel_id = Some(rs.channel_id().to_string());
                 send_pending_meta(ch, rs.channel()).await;
                 let changed = merge_roomstate(&mut ch.modes, &rs);
-                for s in ch.sinks.values_mut() {
+                for (&id, s) in &mut ch.sinks {
                     if changed || !s.modes_synced {
                         s.modes_synced = true;
-                        let _ = s
-                            .sink
-                            .send(ChatEvent::ChatModes {
+                        if let Err(bks_platform::TrySendError::Full(_)) =
+                            s.sink.try_send(ChatEvent::ChatModes {
                                 platform: Platform::Twitch,
                                 modes: ch.modes,
                             })
-                            .await;
+                        {
+                            tracing::debug!("dropping Twitch ChatModes for stalled sink {id}");
+                        }
                     }
                 }
             }
@@ -715,8 +773,8 @@ async fn handle_read(
         }
         tmi::Message::Notice(notice) => handle_notice(&notice, channels).await,
         // Twitch asked us to reconnect: reconnect this same read client in place
-        // and re-JOIN every channel on it (a fresh session drops the joins).
-        // Reset per-session flags so ROOMSTATE triggers gap-fill and mode sync.
+        // and re-JOIN every channel via `pending_joins`. Reset per-session flags
+        // so ROOMSTATE triggers gap-fill and mode sync.
         tmi::Message::Reconnect => {
             read.reconnect().await.context("reconnecting")?;
             for ch in channels.values_mut() {
@@ -725,17 +783,14 @@ async fn handle_read(
                     s.modes_synced = false;
                 }
             }
-            let mut bucket = JoinBucket::new();
-            for channel in channels.keys().cloned().collect::<Vec<_>>() {
-                join_channel(read, &channel, &mut bucket).await?;
-            }
+            reconnected = true;
         }
         tmi::Message::Ping(ping) => {
             read.pong(&ping).await.context("ponging")?;
         }
         _ => {}
     }
-    Ok(())
+    Ok(reconnected)
 }
 
 /// Handles write-side keepalives and rejections of our outgoing messages.
@@ -1125,5 +1180,20 @@ mod tests {
         }
         send_pending_meta(&mut ch, "#chan").await;
         assert!(rx_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn is_auth_failure_inspects_wrapped_error_chain() {
+        use anyhow::Context;
+        let inner = anyhow::anyhow!("Login authentication failed");
+        let wrapped: anyhow::Result<()> = Err(inner).context("connecting to Twitch (read)");
+        assert!(is_auth_failure(&wrapped.unwrap_err()));
+
+        let improperly: anyhow::Result<()> = Err(anyhow::anyhow!("Improperly formatted auth"))
+            .context("connecting to Twitch (write)");
+        assert!(is_auth_failure(&improperly.unwrap_err()));
+
+        let transient = anyhow::anyhow!("socket timed out").context("connecting to Twitch (read)");
+        assert!(!is_auth_failure(&transient));
     }
 }

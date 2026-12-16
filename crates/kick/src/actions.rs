@@ -158,10 +158,11 @@ impl KickActions {
             if tokens.access_token != rejected_token {
                 return Ok(());
             }
+            let broker = validate_broker_url(&self.broker_url)?;
             let body = serde_json::json!({ "refresh_token": tokens.refresh_token });
             let response = self
                 .client
-                .post(format!("{}/kick/refresh", self.broker_url))
+                .post(format!("{broker}/kick/refresh"))
                 .json(&body)
                 .send()
                 .await
@@ -306,6 +307,32 @@ impl KickActions {
             .await?;
         ensure_ok(resp, "unban").await
     }
+}
+
+/// Validates a Kick OAuth broker base URL before sending refresh tokens to it.
+fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).context("invalid Kick broker URL")?;
+    #[cfg(not(test))]
+    anyhow::ensure!(
+        parsed.scheme() == "https",
+        "Kick broker URL must use https://"
+    );
+    #[cfg(test)]
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "Kick broker URL must use http:// or https://"
+    );
+    anyhow::ensure!(parsed.host_str().is_some(), "Kick broker URL missing host");
+    anyhow::ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "Kick broker URL must not contain credentials"
+    );
+    anyhow::ensure!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "Kick broker URL must not contain query or fragment"
+    );
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
 /// Turns a non-2xx response into an error carrying the body (Kick puts the

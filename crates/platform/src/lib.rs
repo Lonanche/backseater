@@ -8,6 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bks_core::{Badge, Emote, Message, NamePaint, Platform};
 use tokio::sync::mpsc;
+pub use tokio::sync::mpsc::error::TrySendError;
 
 /// The kind of a public channel event, so the UI can filter events (e.g. an
 /// events panel that only shows subs + raids). Connectors classify each event

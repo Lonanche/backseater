@@ -38,7 +38,7 @@ enum Mod {
 }
 
 pub(super) async fn open(
-    host: Entity<ChatView>,
+    host: gpui::WeakEntity<ChatView>,
     card: usercard::UserCard,
     cx: &mut gpui::AsyncApp,
 ) {
@@ -52,20 +52,18 @@ pub(super) async fn open(
     }
     let mut card = Some(card);
     let next = cx.update(|cx| {
+        let host_entity = host.upgrade()?;
         let existing = {
-            let host = host.read(cx);
-            host.usercard_window.zip(
-                host.usercard_view
-                    .as_ref()
-                    .and_then(gpui::WeakEntity::upgrade),
-            )
+            let h = host_entity.read(cx);
+            h.usercard_window
+                .zip(h.usercard_view.as_ref().and_then(gpui::WeakEntity::upgrade))
         };
         if let Some((handle, view)) = existing
             && child_window::focus_existing(handle, Some(&title), cx)
         {
             let (channel, font_size) = {
-                let host = host.read(cx);
-                (host.channel.clone(), host.font_size)
+                let h = host_entity.read(cx);
+                (h.channel.clone(), h.font_size)
             };
             let card = card.take().expect("card unused");
             let _ = handle.update(cx, |_, window, cx| {
@@ -74,14 +72,18 @@ pub(super) async fn open(
                     view.set_card(card, window, cx);
                 });
             });
+            host_entity.update(cx, |h, _| {
+                h.usercard_opening = false;
+                h.pending_usercard = None;
+            });
             return None;
         }
-        let host = host.read(cx);
+        let h = host_entity.read(cx);
         Some(OpenParams {
-            parent: host.parent_window,
-            channel: host.channel.clone(),
-            image_cache: host.image_cache.clone(),
-            font_size: host.font_size,
+            parent: h.parent_window,
+            channel: h.channel.clone(),
+            image_cache: h.image_cache.clone(),
+            font_size: h.font_size,
             card: card.take().expect("card unused"),
         })
     });
@@ -95,6 +97,7 @@ pub(super) async fn open(
     else {
         return;
     };
+    let opened_channel = channel.clone();
     let opened = child_window::open_owned(
         &title,
         WINDOW_SIZE,
@@ -108,13 +111,50 @@ pub(super) async fn open(
     match opened {
         Ok((handle, view)) => {
             cx.update(|cx| {
-                host.update(cx, |host, _| {
-                    host.usercard_window = Some(handle);
-                    host.usercard_view = Some(view.downgrade());
+                let Some(host_entity) = host.upgrade() else {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                };
+                let (live_channel, live_font_size, pending) = host_entity.update(cx, |h, cx| {
+                    h.usercard_opening = false;
+                    h.usercard_window = Some(handle);
+                    h.usercard_view = Some(view.downgrade());
+                    cx.observe_release(&view, move |this, _, _| {
+                        if this.usercard_window == Some(handle) {
+                            this.usercard_window = None;
+                            this.usercard_view = None;
+                        }
+                    })
+                    .detach();
+                    (h.channel.clone(), h.font_size, h.pending_usercard.take())
                 });
+                if live_channel != opened_channel
+                    || (live_font_size - font_size).abs() > f32::EPSILON
+                {
+                    view.update(cx, |view, cx| {
+                        view.reconnect(live_channel, live_font_size, cx);
+                    });
+                }
+                if let Some(pending) = pending {
+                    let new_title = format!("{}'s Usercard", pending.display_name);
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.set_window_title(&new_title);
+                        view.update(cx, |view, cx| view.set_card(pending, window, cx));
+                    });
+                }
             });
         }
-        Err(error) => tracing::warn!("could not open usercard: {error:#}"),
+        Err(error) => {
+            cx.update(|cx| {
+                if let Some(host_entity) = host.upgrade() {
+                    host_entity.update(cx, |h, _| {
+                        h.usercard_opening = false;
+                        h.pending_usercard = None;
+                    });
+                }
+            });
+            tracing::warn!("could not open usercard: {error:#}");
+        }
     }
 }
 
@@ -180,7 +220,12 @@ impl UserCardView {
         this
     }
 
-    fn set_card(&mut self, card: usercard::UserCard, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_card(
+        &mut self,
+        card: usercard::UserCard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.card = card;
         self.timeout_error = None;
         self.warn_error = None;
@@ -200,7 +245,7 @@ impl UserCardView {
         cx.notify();
     }
 
-    fn bind_channel(
+    pub(super) fn bind_channel(
         &mut self,
         channel: Entity<ChannelModel>,
         font_size: f32,
@@ -889,7 +934,9 @@ impl RecentMessages {
             .enumerate()
             .rev()
             .filter_map(|(index, row)| match row {
-                Row::Message { msg, .. } if Self::matches(card, msg) => Some((index, msg.clone())),
+                Row::Message { msg, historical } if Self::matches(card, *historical, msg) => {
+                    Some((index, msg.clone()))
+                }
                 _ => None,
             })
             .take(USERCARD_MESSAGES)
@@ -901,10 +948,11 @@ impl RecentMessages {
         }
     }
 
-    fn matches(card: &usercard::UserCard, msg: &Message) -> bool {
-        msg.platform == card.platform
-            && msg.author.login.eq_ignore_ascii_case(&card.login)
+    fn matches(card: &usercard::UserCard, historical: bool, msg: &Message) -> bool {
+        !historical
             && !msg.historical
+            && msg.platform == card.platform
+            && msg.author.login.eq_ignore_ascii_case(&card.login)
     }
 
     fn apply(&mut self, event: &ChannelEvent, card: &usercard::UserCard) -> bool {
@@ -923,8 +971,9 @@ impl RecentMessages {
                 index,
                 msg: Some(msg),
                 is_message: true,
+                historical,
                 ..
-            } if Self::matches(card, msg) => {
+            } if Self::matches(card, *historical, msg) => {
                 self.rows.push((*index, msg.clone()));
                 if self.rows.len() > USERCARD_MESSAGES {
                     self.rows.remove(0);
