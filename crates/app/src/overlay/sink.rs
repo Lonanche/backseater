@@ -194,6 +194,25 @@ impl OverlaySink {
                     .push(WireFrame::Ev(wire::encode_event(*seq, ev, cosmetics)));
                 self.schedule_flush(cx);
             }
+            ChannelEvent::EventsGrouped { platform, seqs } => {
+                if !filter::allows_event(*platform, &self.config) {
+                    return;
+                }
+                let p = wire::platform_code(*platform);
+                let mut pushed = false;
+                for &seq in seqs {
+                    if seq < self.events_watermark {
+                        self.pending.push(WireFrame::Del {
+                            p,
+                            id: format!("ev-{seq}"),
+                        });
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    self.schedule_flush(cx);
+                }
+            }
             ChannelEvent::Struck { platform, target } => {
                 let frame = match target {
                     StrikeTarget::Message(id) => WireFrame::Del {

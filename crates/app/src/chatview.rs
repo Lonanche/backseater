@@ -846,10 +846,13 @@ impl ChatView {
                         // many views share the channel (popouts/duplicate tabs).
                         Some(ev) => {
                             let allow_test = self.config.show_test_donations || !ev.details.is_test;
+                            let is_batch_child = ev.details.recipient.is_some()
+                                && ev.details.gift_batch_id.is_some();
                             (
                                 allow_test
                                     && self.config.event_sounds.enabled(ev.kind)
                                     && ev.group.is_none()
+                                    && !is_batch_child
                                     && channel.claim_event_sound(*seq),
                                 allow_test
                                     && self.config.event_kinds.enabled(ev.kind)
@@ -867,6 +870,24 @@ impl ChatView {
                     self.events_shown.push_back(*seq);
                     self.events_list_state.splice(ix..ix, 1);
                     cx.emit(TabActivity);
+                }
+            }
+            ChannelEvent::EventsGrouped { seqs, .. } => {
+                if !self.config.collapse_gift_subs || seqs.is_empty() {
+                    return;
+                }
+                // Remove retroactively-grouped child rows from `events_shown`
+                // in reverse index order so earlier splice indices stay valid.
+                let mut removed = false;
+                for &seq in seqs.iter().rev() {
+                    if let Some(ix) = self.events_shown.iter().rposition(|&s| s == seq) {
+                        self.events_shown.remove(ix);
+                        self.events_list_state.splice(ix..ix + 1, 0);
+                        removed = true;
+                    }
+                }
+                if removed {
+                    cx.notify();
                 }
             }
             ChannelEvent::EventsTrimmed => {

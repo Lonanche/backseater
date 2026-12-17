@@ -202,6 +202,14 @@ pub enum ChannelEvent {
     EventAppended {
         seq: u64,
     },
+    /// Earlier per-recipient gift events were retroactively grouped under a
+    /// mass-gift announcement that arrived after them (Twitch IRC occasionally
+    /// delivers `subgift` notices ahead of `submysterygift`). Views collapsing
+    /// gift subs drop these seqs from their visible events list.
+    EventsGrouped {
+        platform: Platform,
+        seqs: Vec<u64>,
+    },
     /// The events buffer trimmed old entries past `MAX_EVENTS` (`events_base`
     /// advanced). Views drop shown sequence numbers below the new base.
     EventsTrimmed,
@@ -327,10 +335,11 @@ pub struct ChannelModel {
     /// its current index`, so views can reference events across trims (their
     /// virtualized events panels store sequence numbers, not indices).
     pub events_base: u64,
-    /// Mass-gift batches still expecting per-recipient events, keyed by
-    /// `(platform, gifter login)` → batch seq, gifts remaining, and last update
-    /// instant (pruned via TTL + cap in [`prune_side_tables`]). See [`gift_group`].
-    pending_gifts: HashMap<(Platform, String), PendingGift>,
+    /// Mass-gift batches still expecting per-recipient events, keyed by batch
+    /// id when the platform supplies one or else `(platform, gifter login)` →
+    /// batch seq, gifts remaining, and last update instant (pruned via TTL +
+    /// cap in [`prune_side_tables`]). See [`gift_group`].
+    pending_gifts: HashMap<GiftPendingKey, PendingGift>,
     /// Keys of rows present, so a reconnect's refetched history can't duplicate a
     /// row already shown (deduped once here, not per view).
     row_keys: HashSet<u64>,
@@ -886,12 +895,27 @@ impl ChannelModel {
         }
         // Retain the event in its own buffer (survives chat-ring trimming)
         // for the events panel, then also push the inline log row.
+        let next_seq = self.events_base + self.events.len() as u64;
+        let now = std::time::Instant::now();
+        let adopted = if details.gift_count.is_some_and(|c| c > 0) {
+            adopt_preceding_gift_children(
+                &mut self.events,
+                self.events_base,
+                platform,
+                timestamp,
+                &details,
+                next_seq,
+            )
+        } else {
+            Vec::new()
+        };
         let group = gift_group(
             &mut self.pending_gifts,
             &details,
             platform,
-            self.events_base + self.events.len() as u64,
-            std::time::Instant::now(),
+            next_seq,
+            adopted.len() as u32,
+            now,
         );
         // The first grouped child marks its announcement, so the panel knows the
         // summary row is expandable without rescanning the buffer at render.
@@ -912,6 +936,7 @@ impl ChannelModel {
                 is_test: details.is_test,
             })
         });
+        let has_grouped_children = !adopted.is_empty();
         self.events.push_back(RetainedEvent {
             platform,
             kind,
@@ -920,11 +945,15 @@ impl ChannelModel {
             message: message.clone(),
             details,
             group,
-            has_grouped_children: false,
+            has_grouped_children,
         });
-        cx.emit(ChannelEvent::EventAppended {
-            seq: self.events_base + self.events.len() as u64 - 1,
-        });
+        if !adopted.is_empty() {
+            cx.emit(ChannelEvent::EventsGrouped {
+                platform,
+                seqs: adopted,
+            });
+        }
+        cx.emit(ChannelEvent::EventAppended { seq: next_seq });
         let mut trimmed = false;
         while self.events.len() > MAX_EVENTS {
             self.events.pop_front();
@@ -1466,6 +1495,24 @@ const RECORD_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_PENDING_RECORDS: usize = 1024;
 const PENDING_GIFT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_PENDING_GIFTS: usize = 256;
+/// How far back (by event timestamp) a mass-gift announcement looks to
+/// retroactively adopt per-recipient `subgift` rows that arrived ahead of it.
+const RETROACTIVE_GIFT_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(15);
+/// Maximum number of recent retained events scanned during retroactive gift
+/// adoption so a huge burst never walks the entire `MAX_EVENTS` buffer.
+const MAX_RETROACTIVE_GIFT_SCAN: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum GiftPendingKey {
+    Batch {
+        platform: Platform,
+        batch_id: String,
+    },
+    Gifter {
+        platform: Platform,
+        gifter: String,
+    },
+}
 
 struct PendingGift {
     seq: u64,
@@ -1474,7 +1521,7 @@ struct PendingGift {
 }
 
 fn prune_pending_gifts(
-    pending: &mut HashMap<(Platform, String), PendingGift>,
+    pending: &mut HashMap<GiftPendingKey, PendingGift>,
     now: std::time::Instant,
     ttl: std::time::Duration,
     cap: usize,
@@ -1771,44 +1818,130 @@ pub(crate) fn register_for_test(
     model
 }
 
+/// Retroactively groups recent ungrouped per-recipient gift events that
+/// arrived before their mass-gift announcement (Twitch IRC dispatches
+/// `submysterygift` and its `subgift` notices from parallel workers, so some or
+/// all children occasionally land first).
+///
+/// Returns the ascending sequence numbers of the adopted child events.
+fn adopt_preceding_gift_children(
+    events: &mut VecDeque<RetainedEvent>,
+    events_base: u64,
+    platform: Platform,
+    summary_ts: DateTime<Utc>,
+    details: &bks_platform::EventDetails,
+    summary_seq: u64,
+) -> Vec<u64> {
+    let Some(count) = details.gift_count.filter(|&c| c > 0) else {
+        return Vec::new();
+    };
+    let summary_batch = details.gift_batch_id.as_deref();
+    let summary_gifter = details.gifter.as_deref();
+    if summary_batch.is_none() && summary_gifter.is_none() {
+        return Vec::new();
+    }
+
+    let mut adopted = Vec::new();
+    for (scanned, (ix, ev)) in events.iter_mut().enumerate().rev().enumerate() {
+        if scanned >= MAX_RETROACTIVE_GIFT_SCAN || adopted.len() >= count as usize {
+            break;
+        }
+        if ev.platform != platform {
+            continue;
+        }
+        let delta = summary_ts - ev.timestamp;
+        if delta > RETROACTIVE_GIFT_WINDOW {
+            break;
+        }
+        if delta < -RETROACTIVE_GIFT_WINDOW {
+            continue;
+        }
+        // Without a batch id, stop at an earlier batch announcement from the
+        // same gifter so we never reach across a previous bomb's boundary.
+        if summary_batch.is_none()
+            && ev.details.gift_count.is_some()
+            && ev.details.gifter.as_deref() == summary_gifter
+        {
+            break;
+        }
+        if ev.group.is_some() || ev.details.gift_count.is_some() || ev.details.recipient.is_none() {
+            continue;
+        }
+        let matches = match summary_batch {
+            Some(batch_id) => ev.details.gift_batch_id.as_deref() == Some(batch_id),
+            None => summary_gifter.is_some() && ev.details.gifter.as_deref() == summary_gifter,
+        };
+        if matches {
+            ev.group = Some(summary_seq);
+            adopted.push(events_base + ix as u64);
+        }
+    }
+    adopted.reverse();
+    adopted
+}
+
 /// Assigns a mass gift's per-recipient event to its batch announcement.
 ///
-/// Twitch sends a community gift as one "X is gifting 50 subs" USERNOTICE
-/// followed by 50 individual "gifted a sub to Y" USERNOTICEs, with no reliable
-/// id tying them together at the IRC surface — so the store counts instead
-/// (Chatterino does the same): a batch announcement (`gift_count > 1`)
-/// registers `(its seq, count)` under its gifter, and each following
-/// per-recipient gift from that gifter consumes one slot and returns the
-/// announcement's seq as its group. Single gifts (no pending batch) stay
-/// ungrouped; a batch that never completes (missed frames) leaves a stale
-/// pending entry that the gifter's next announcement replaces — harmless.
+/// Twitch sends a community gift as one "X is gifting 50 subs" USERNOTICE and
+/// 50 individual "gifted a sub to Y" USERNOTICEs. When `gift_batch_id`
+/// (`msg-param-community-gift-id`) is present, batches key on it so concurrent
+/// anonymous bombs and direct single gifts never collide; otherwise the store
+/// falls back to counting per `(platform, gifter)` (Chatterino's approach).
+/// `already_adopted` is the number of preceding out-of-order children already
+/// grouped under this announcement by [`adopt_preceding_gift_children`].
 fn gift_group(
-    pending: &mut HashMap<(Platform, String), PendingGift>,
+    pending: &mut HashMap<GiftPendingKey, PendingGift>,
     details: &bks_platform::EventDetails,
     platform: Platform,
     next_seq: u64,
+    already_adopted: u32,
     now: std::time::Instant,
 ) -> Option<u64> {
-    let gifter = details.gifter.clone()?;
-    let key = (platform, gifter);
     if let Some(count) = details.gift_count {
-        // Even a count-1 batch registers: its one per-recipient event must
-        // group under the announcement or both would show.
-        if count > 0 {
+        let key = if let Some(batch_id) = details.gift_batch_id.clone() {
+            GiftPendingKey::Batch { platform, batch_id }
+        } else {
+            let gifter = details.gifter.clone()?;
+            GiftPendingKey::Gifter { platform, gifter }
+        };
+        let remaining = count.saturating_sub(already_adopted);
+        // Even a count-1 batch registers (unless its child already arrived):
+        // its one per-recipient event must group under the announcement or
+        // both would show.
+        if remaining > 0 {
             pending.insert(
                 key,
                 PendingGift {
                     seq: next_seq,
-                    remaining: count,
+                    remaining,
                     updated_at: now,
                 },
             );
+        } else {
+            pending.remove(&key);
         }
         return None;
     }
-    if details.recipient.is_some()
-        && let Some(entry) = pending.get_mut(&key)
-    {
+    details.recipient.as_ref()?;
+    let key = details
+        .gift_batch_id
+        .as_ref()
+        .map(|batch_id| GiftPendingKey::Batch {
+            platform,
+            batch_id: batch_id.clone(),
+        })
+        .filter(|k| pending.contains_key(k))
+        .or_else(|| {
+            details
+                .gifter
+                .as_ref()
+                .map(|gifter| GiftPendingKey::Gifter {
+                    platform,
+                    gifter: gifter.clone(),
+                })
+                .filter(|k| pending.contains_key(k))
+        })?;
+    if let Some(entry) = pending.get_mut(&key) {
         let group = Some(entry.seq);
         entry.remaining -= 1;
         entry.updated_at = now;
@@ -2008,26 +2141,44 @@ mod tests {
         }
     }
 
+    fn summary_with_batch(gifter: &str, count: u32, batch_id: &str) -> EventDetails {
+        EventDetails {
+            gift_count: Some(count),
+            gift_batch_id: Some(batch_id.to_string()),
+            gifter: Some(gifter.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn child_with_batch(gifter: &str, recipient: &str, batch_id: &str) -> EventDetails {
+        EventDetails {
+            gift_batch_id: Some(batch_id.to_string()),
+            gifter: Some(gifter.to_string()),
+            recipient: Some(recipient.to_string()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn gift_children_group_under_their_announcement() {
         let mut pending = HashMap::new();
         let p = Platform::Twitch;
         let now = std::time::Instant::now();
         assert_eq!(
-            gift_group(&mut pending, &summary("rich", 2), p, 10, now),
+            gift_group(&mut pending, &summary("rich", 2), p, 10, 0, now),
             None
         );
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "a"), p, 11, now),
+            gift_group(&mut pending, &child("rich", "a"), p, 11, 0, now),
             Some(10)
         );
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "b"), p, 12, now),
+            gift_group(&mut pending, &child("rich", "b"), p, 12, 0, now),
             Some(10)
         );
         // Batch exhausted: a later single gift from the same gifter is its own row.
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "c"), p, 13, now),
+            gift_group(&mut pending, &child("rich", "c"), p, 13, 0, now),
             None
         );
     }
@@ -2037,17 +2188,31 @@ mod tests {
         let mut pending = HashMap::new();
         let now = std::time::Instant::now();
         assert_eq!(
-            gift_group(&mut pending, &summary("rich", 5), Platform::Twitch, 1, now),
+            gift_group(
+                &mut pending,
+                &summary("rich", 5),
+                Platform::Twitch,
+                1,
+                0,
+                now
+            ),
             None
         );
         // Different gifter: no group.
         assert_eq!(
-            gift_group(&mut pending, &child("other", "a"), Platform::Twitch, 2, now),
+            gift_group(
+                &mut pending,
+                &child("other", "a"),
+                Platform::Twitch,
+                2,
+                0,
+                now
+            ),
             None
         );
         // Same gifter, different platform: no group.
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "a"), Platform::Kick, 3, now),
+            gift_group(&mut pending, &child("rich", "a"), Platform::Kick, 3, 0, now),
             None
         );
         // Events without gift data never touch the map.
@@ -2057,6 +2222,7 @@ mod tests {
                 &EventDetails::default(),
                 Platform::Twitch,
                 4,
+                0,
                 now,
             ),
             None
@@ -2071,12 +2237,87 @@ mod tests {
         // Twitch sends "is gifting 1 sub" + one per-recipient event; the child
         // must fold under the announcement or both rows would show.
         assert_eq!(
-            gift_group(&mut pending, &summary("rich", 1), p, 1, now),
+            gift_group(&mut pending, &summary("rich", 1), p, 1, 0, now),
             None
         );
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "a"), p, 2, now),
+            gift_group(&mut pending, &child("rich", "a"), p, 2, 0, now),
             Some(1)
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn batch_id_isolates_concurrent_anonymous_bombs_and_direct_gifts() {
+        let mut pending = HashMap::new();
+        let p = Platform::Twitch;
+        let now = std::time::Instant::now();
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &summary_with_batch("ananonymousgifter", 2, "b1"),
+                p,
+                10,
+                0,
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &summary_with_batch("ananonymousgifter", 1, "b2"),
+                p,
+                11,
+                0,
+                now
+            ),
+            None
+        );
+        // Direct single gift (no batch id) from the same gifter is not swallowed.
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &child("ananonymousgifter", "direct"),
+                p,
+                12,
+                0,
+                now
+            ),
+            None
+        );
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &child_with_batch("ananonymousgifter", "u2", "b2"),
+                p,
+                13,
+                0,
+                now
+            ),
+            Some(11)
+        );
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &child_with_batch("ananonymousgifter", "u1a", "b1"),
+                p,
+                14,
+                0,
+                now
+            ),
+            Some(10)
+        );
+        assert_eq!(
+            gift_group(
+                &mut pending,
+                &child_with_batch("ananonymousgifter", "u1b", "b1"),
+                p,
+                15,
+                0,
+                now
+            ),
+            Some(10)
         );
         assert!(pending.is_empty());
     }
@@ -2085,17 +2326,37 @@ mod tests {
     fn pending_gifts_prunes_stale_and_over_capacity_batches() {
         let mut pending = HashMap::new();
         let t0 = std::time::Instant::now();
-        gift_group(&mut pending, &summary("stale", 5), Platform::Twitch, 1, t0);
+        gift_group(
+            &mut pending,
+            &summary("stale", 5),
+            Platform::Twitch,
+            1,
+            0,
+            t0,
+        );
         let t1 = t0 + std::time::Duration::from_secs(10);
-        gift_group(&mut pending, &summary("fresh", 5), Platform::Twitch, 2, t1);
+        gift_group(
+            &mut pending,
+            &summary("fresh", 5),
+            Platform::Twitch,
+            2,
+            0,
+            t1,
+        );
         prune_pending_gifts(
             &mut pending,
             t0 + PENDING_GIFT_TTL,
             PENDING_GIFT_TTL,
             MAX_PENDING_GIFTS,
         );
-        assert!(!pending.contains_key(&(Platform::Twitch, "stale".into())));
-        assert!(pending.contains_key(&(Platform::Twitch, "fresh".into())));
+        assert!(!pending.contains_key(&GiftPendingKey::Gifter {
+            platform: Platform::Twitch,
+            gifter: "stale".into(),
+        }));
+        assert!(pending.contains_key(&GiftPendingKey::Gifter {
+            platform: Platform::Twitch,
+            gifter: "fresh".into(),
+        }));
 
         // Over-capacity eviction keeps the newest entries.
         pending.clear();
@@ -2106,6 +2367,7 @@ mod tests {
                 &summary(&format!("g{ix}"), 5),
                 Platform::Twitch,
                 u64::from(ix),
+                0,
                 at,
             );
         }
@@ -2116,8 +2378,167 @@ mod tests {
             4,
         );
         assert_eq!(pending.len(), 4);
-        assert!(!pending.contains_key(&(Platform::Twitch, "g0".into())));
-        assert!(pending.contains_key(&(Platform::Twitch, "g9".into())));
+        assert!(!pending.contains_key(&GiftPendingKey::Gifter {
+            platform: Platform::Twitch,
+            gifter: "g0".into(),
+        }));
+        assert!(pending.contains_key(&GiftPendingKey::Gifter {
+            platform: Platform::Twitch,
+            gifter: "g9".into(),
+        }));
+    }
+
+    #[gpui::test]
+    fn gift_children_arriving_before_summary_group_retroactively(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let model = cx.update(|cx| register_for_test(Session::for_test(), "fixture", cx));
+        let grouped = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Vec<u64>>::new()));
+        let _subscription = cx.update(|cx| {
+            let grouped = grouped.clone();
+            cx.subscribe(&model, move |_, event: &ChannelEvent, _| {
+                if let ChannelEvent::EventsGrouped { seqs, .. } = event {
+                    grouped.borrow_mut().push(seqs.clone());
+                }
+            })
+        });
+
+        let ts = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+        let recipients = ["zatibzz", "tp24zzz", "echofelloff", "MerlKJ", "jackxd47"];
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                // All 5 individual subgifts arrive BEFORE the 5-sub summary.
+                for name in recipients {
+                    model.push(
+                        DeliveredEvent::live(ChatEvent::Event(Box::new(
+                            bks_platform::EventPayload {
+                                platform: Platform::Twitch,
+                                kind: EventKind::Gift,
+                                text: format!("k3yappin gifted a Tier 1 sub to {name}!"),
+                                timestamp: ts,
+                                message: None,
+                                details: child("k3yappin", name),
+                            },
+                        ))),
+                        cx,
+                    );
+                }
+                model.push(
+                    DeliveredEvent::live(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+                        platform: Platform::Twitch,
+                        kind: EventKind::Gift,
+                        text: "k3yappin is gifting 5 Tier 1 Subs!".into(),
+                        timestamp: ts + chrono::TimeDelta::milliseconds(50),
+                        message: None,
+                        details: summary("k3yappin", 5),
+                    }))),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|cx| {
+            let model = model.read(cx);
+            assert_eq!(model.events.len(), 6);
+            for seq in 0..5u64 {
+                assert_eq!(model.event_at(seq).unwrap().group, Some(5));
+            }
+            let summary_ev = model.event_at(5).unwrap();
+            assert_eq!(summary_ev.group, None);
+            assert!(summary_ev.has_grouped_children);
+            assert!(model.pending_gifts.is_empty());
+        });
+        assert_eq!(*grouped.borrow(), vec![vec![0, 1, 2, 3, 4]]);
+    }
+
+    #[gpui::test]
+    fn gift_batch_split_before_and_after_summary_groups_all_children(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let model = cx.update(|cx| register_for_test(Session::for_test(), "fixture", cx));
+        let ts = DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                // Direct single gift without batch id right before the bomb.
+                model.push(
+                    DeliveredEvent::live(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+                        platform: Platform::Twitch,
+                        kind: EventKind::Gift,
+                        text: "k3yappin gifted a sub to direct!".into(),
+                        timestamp: ts,
+                        message: None,
+                        details: child("k3yappin", "direct"),
+                    }))),
+                    cx,
+                );
+                // 2 children of batch "b5" arrive before summary, 3 arrive after.
+                for name in ["a", "b"] {
+                    model.push(
+                        DeliveredEvent::live(ChatEvent::Event(Box::new(
+                            bks_platform::EventPayload {
+                                platform: Platform::Twitch,
+                                kind: EventKind::Gift,
+                                text: format!("k3yappin gifted a sub to {name}!"),
+                                timestamp: ts,
+                                message: None,
+                                details: child_with_batch("k3yappin", name, "b5"),
+                            },
+                        ))),
+                        cx,
+                    );
+                }
+                model.push(
+                    DeliveredEvent::live(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+                        platform: Platform::Twitch,
+                        kind: EventKind::Gift,
+                        text: "k3yappin is gifting 5 Tier 1 Subs!".into(),
+                        timestamp: ts,
+                        message: None,
+                        details: summary_with_batch("k3yappin", 5, "b5"),
+                    }))),
+                    cx,
+                );
+                for name in ["c", "d", "e"] {
+                    model.push(
+                        DeliveredEvent::live(ChatEvent::Event(Box::new(
+                            bks_platform::EventPayload {
+                                platform: Platform::Twitch,
+                                kind: EventKind::Gift,
+                                text: format!("k3yappin gifted a sub to {name}!"),
+                                timestamp: ts,
+                                message: None,
+                                details: child_with_batch("k3yappin", name, "b5"),
+                            },
+                        ))),
+                        cx,
+                    );
+                }
+            });
+        });
+
+        cx.update(|cx| {
+            let model = model.read(cx);
+            // Direct single gift at seq 0 stays ungrouped.
+            assert_eq!(model.event_at(0).unwrap().group, None);
+            // Summary at seq 3 groups seqs 1, 2 (before) and 4, 5, 6 (after).
+            assert_eq!(model.event_at(1).unwrap().group, Some(3));
+            assert_eq!(model.event_at(2).unwrap().group, Some(3));
+            assert_eq!(model.event_at(3).unwrap().group, None);
+            assert!(model.event_at(3).unwrap().has_grouped_children);
+            assert_eq!(model.event_at(4).unwrap().group, Some(3));
+            assert_eq!(model.event_at(5).unwrap().group, Some(3));
+            assert_eq!(model.event_at(6).unwrap().group, Some(3));
+            assert!(model.pending_gifts.is_empty());
+        });
     }
 
     #[test]

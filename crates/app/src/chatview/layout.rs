@@ -238,11 +238,14 @@ impl ChatView {
                 // A one-sub "batch" (Twitch sends "gifted 1 sub" + its single
                 // "gifted a sub to Y") reads like a plain gift: show the
                 // recipient's row in the summary's place, not a collapsible
-                // summary hiding one name. Its child follows it closely in the
-                // buffer, so a short forward look suffices.
+                // summary hiding one name. Its child lands close to the summary
+                // (before or after), so a short neighborhood scan suffices.
                 let ev = if collapse && ev.details.gift_count == Some(1) && ev.has_grouped_children
                 {
-                    (seq + 1..seq + 1 + SINGLE_GIFT_LOOKAHEAD)
+                    let lo = seq.saturating_sub(SINGLE_GIFT_LOOKAHEAD);
+                    let hi = seq.saturating_add(SINGLE_GIFT_LOOKAHEAD);
+                    (lo..=hi)
+                        .filter(|&s| s != seq)
                         .filter_map(|s| model.event_at(s))
                         .find(|e| e.group == Some(seq))
                         .unwrap_or(ev)

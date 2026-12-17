@@ -470,6 +470,7 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_
                 .unwrap_or_else(|| ANON_GIFTER.to_string()),
         )
     };
+    let batch_id = || gift_batch_id(irc);
     match un.event() {
         Event::SubOrResub(sub) => {
             let advance = multimonth_advance(irc)
@@ -497,6 +498,7 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_
                 gift.recipient().name(),
                 tier_suffix(gift.sub_plan())
             )),
+            gift_batch_id: batch_id(),
             gifter: gifter_key(),
             recipient: Some(gift.recipient().name().to_string()),
             ..Default::default()
@@ -519,6 +521,7 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_
                 actor,
                 compact: Some(compact),
                 gift_count: Some(gift.count() as u32),
+                gift_batch_id: batch_id(),
                 gifter: gifter_key(),
                 ..Default::default()
             }
@@ -532,6 +535,7 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_
                 tier_suffix(gift.sub_plan())
             )),
             gift_count: Some(gift.count() as u32),
+            gift_batch_id: batch_id(),
             gifter: Some(ANON_GIFTER.to_string()),
             ..Default::default()
         },
@@ -561,6 +565,14 @@ fn usernotice_details(un: &tmi::msg::UserNotice<'_>, irc: &tmi::IrcMessageRef<'_
             ..Default::default()
         },
     }
+}
+
+/// Extracts Twitch's community-gift correlation id (`msg-param-community-gift-id`)
+/// when present and non-empty. Direct single gifts omit it (or send empty/`0`).
+fn gift_batch_id(irc: &tmi::IrcMessageRef<'_>) -> Option<String> {
+    irc.tag("msg-param-community-gift-id")
+        .filter(|v| !v.is_empty() && *v != "0")
+        .map(str::to_string)
 }
 
 /// " · Tier N" / " · Prime" for a `msg-param-sub-plan` value, empty when
@@ -1478,6 +1490,41 @@ mod tests {
         assert_eq!(details.gifter.as_deref(), Some("rich"));
         assert_eq!(details.recipient.as_deref(), Some("Lucky"));
         assert_eq!(details.gift_count, None);
+        assert_eq!(details.gift_batch_id, None);
+    }
+
+    #[test]
+    fn community_gift_id_is_parsed_on_batch_and_children() {
+        let summary_raw = "@badges=;color=;display-name=Rich;emotes=;flags=;id=abc;\
+                           login=rich;mod=0;msg-id=submysterygift;\
+                           msg-param-community-gift-id=987654321;\
+                           msg-param-mass-gift-count=5;msg-param-origin-id=xyz;\
+                           msg-param-sender-count=5;msg-param-sub-plan=1000;\
+                           room-id=1;subscriber=0;system-msg=gift;\
+                           tmi-sent-ts=1581713640019;user-id=2;user-type= \
+                           :tmi.twitch.tv USERNOTICE #chan";
+        let child_raw = "@badges=;color=;display-name=Rich;emotes=;flags=;id=def;\
+                         login=rich;mod=0;msg-id=subgift;\
+                         msg-param-community-gift-id=987654321;msg-param-months=1;\
+                         msg-param-recipient-display-name=Lucky;\
+                         msg-param-recipient-id=3;msg-param-recipient-user-name=lucky;\
+                         msg-param-sub-plan-name=Channel;msg-param-sub-plan=1000;\
+                         msg-param-gift-months=1;room-id=1;subscriber=0;\
+                         system-msg=gift;tmi-sent-ts=1581713640019;user-id=2;user-type= \
+                         :tmi.twitch.tv USERNOTICE #chan";
+        let zero_raw = child_raw.replace(
+            "msg-param-community-gift-id=987654321;",
+            "msg-param-community-gift-id=0;",
+        );
+        assert_eq!(
+            usernotice_details_raw(summary_raw).gift_batch_id.as_deref(),
+            Some("987654321")
+        );
+        assert_eq!(
+            usernotice_details_raw(child_raw).gift_batch_id.as_deref(),
+            Some("987654321")
+        );
+        assert_eq!(usernotice_details_raw(&zero_raw).gift_batch_id, None);
     }
 
     #[test]

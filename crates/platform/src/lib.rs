@@ -154,6 +154,10 @@ pub struct EventDetails {
     /// On a mass-gift announcement: how many subs were announced. Marks the
     /// event as a batch summary the panel can collapse recipients under.
     pub gift_count: Option<u32>,
+    /// Platform correlation id tying a mass-gift announcement to its
+    /// per-recipient events (Twitch's `msg-param-community-gift-id`). Absent
+    /// for standalone direct gifts and platforms that don't emit one.
+    pub gift_batch_id: Option<String>,
     /// Login key tying a batch announcement to its per-recipient events — the
     /// announcement and each of its gifts carry the same key (anonymous
     /// gifters share a fixed sentinel), so the store can group them.
