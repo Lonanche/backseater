@@ -3,6 +3,25 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.9.5
+
+**TL;DR:** Split a chat into two panes with their own filters, see Streamlabs and StreamElements donations right in chat, and enjoy a big round of under-the-hood stability and speed fixes.
+
+### New
+
+- **Split chat with filters:** Split any chat into two side-by-side panes, and give each one its own filter: show only mods, VIPs, subs, or mentions, or hide emote-only messages, bots, and events.
+- **Donation alerts in chat:** Connect Streamlabs and/or StreamElements to a channel tab and its donations show up live in that chat.
+
+### Improvements
+
+- **Smoother, more reliable app:** Reworked a lot of the app's internals so chat reconnects faster, the UI stays responsive in busy chats, and settings and logins save more reliably.
+- **Clearer YouTube login:** The YouTube login screen now explains that you only need to log in to chat or moderate, not to read chat.
+
+### Fixes
+
+- **Hype Train card goes away when it's over:** The Hype Train card above chat now disappears when the train ends or runs out.
+- **Event polish:** Better alignment and styling for donation and event messages, and added filter options for Unlock and Modiversary events.
+
 ## v0.9.0
 
 **TL;DR:** Big Twitch upgrade — two-way Whispers, live Polls/Predictions/Hype Trains/Shared Chat cards, broadcaster Stream Tools, custom alert sounds, Windows desktop notifications, and Kick mod commands that work even on quiet users.
