@@ -103,8 +103,14 @@ impl SettingsView {
         let available = bks_auth::youtube::active_client().is_some();
         let status = match &account {
             Some(name) => format!("Logged in as {name}"),
-            None if available => "Not logged in".to_string(),
-            None => "Not available in this build".to_string(),
+            None if available => {
+                "Not logged in — only needed to chat or moderate (reading works without logging in)"
+                    .to_string()
+            }
+            None => {
+                "Not available in this build — reading YouTube chat still works without logging in"
+                    .to_string()
+            }
         };
         let button = if account.is_some() {
             Button::new("logout-YouTube")
