@@ -129,8 +129,7 @@ impl ChatView {
             }
             match act {
                 StreamActivity::HypeTrain(h) => {
-                    (!h.ended && h.expires_at.is_some_and(|t| t > now))
-                        || (h.ended && h.cooldown_ends_at.is_some_and(|t| t > now))
+                    !h.ended && h.expires_at.is_some_and(|t| t > now)
                 }
                 StreamActivity::Poll(p) => {
                     p.status == PollStatus::Active && p.ends_at.is_some_and(|t| t > now)
@@ -181,8 +180,7 @@ impl ChatView {
                         continue;
                     }
                     if let StreamActivity::HypeTrain(ht) = act
-                        && ht.ended
-                        && ht.cooldown_ends_at.is_some_and(|t| t <= now)
+                        && (ht.ended || ht.expires_at.is_some_and(|t| t <= now))
                     {
                         continue;
                     }

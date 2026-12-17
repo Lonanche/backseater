@@ -1401,6 +1401,9 @@ impl ChannelModel {
                 } = *ev;
                 let key = (platform, slot);
                 let changed = match activity {
+                    Some(bks_platform::StreamActivity::HypeTrain(ht)) if ht.ended => {
+                        self.activities.remove(&key).is_some()
+                    }
                     Some(act) => self.activities.insert(key, act.clone()).as_ref() != Some(&act),
                     None => self.activities.remove(&key).is_some(),
                 };
