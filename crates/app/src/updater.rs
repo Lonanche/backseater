@@ -42,9 +42,9 @@ pub(crate) fn startup() {
             let _ = UPDATED_TO.set(version.to_string());
         })
         // Uninstall leaves no junk: the image cache lives outside the install
-        // root (see `bks_auth::store::image_cache_dir`), so the uninstaller
+        // root (see `crate::storage::image_cache_dir`), so the uninstaller
         // wouldn't remove it by itself. Hook must be fast; a dir delete is.
-        .on_before_uninstall_fast_callback(|_| bks_auth::store::purge_image_cache())
+        .on_before_uninstall_fast_callback(|_| crate::storage::purge_image_cache())
         .run();
 }
 
@@ -133,6 +133,9 @@ pub(crate) fn check_and_download() -> Option<String> {
 /// On failure the update is kept so the banner's button can retry.
 pub(crate) fn restart_to_update() {
     crate::window_state::flush();
+    crate::toast::shutdown();
+    crate::sound::shutdown();
+    crate::storage::flush_all();
     let Some(update) = READY.lock().unwrap().take() else {
         return;
     };

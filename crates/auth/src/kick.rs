@@ -11,10 +11,8 @@
 //! the Kick API. Tokens expire, so [`Credentials`] carries a refresh token + the
 //! broker URL needed to refresh.
 
-use anyhow::{Context, anyhow};
-use base64::Engine;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::server;
 
@@ -95,46 +93,23 @@ struct KickUser {
 pub async fn login(broker: &str) -> anyhow::Result<Credentials> {
     let broker = validate_broker_url(broker)?;
     let client_id = fetch_client_id(&broker).await?;
-    let verifier = server::random_token(64);
-    let challenge = code_challenge(&verifier);
-    let state = server::random_token(24);
-
-    let auth_url = format!(
-        "{AUTHORIZE_URL}?response_type=code&client_id={}\
-         &redirect_uri={}&scope={}&code_challenge={challenge}\
-         &code_challenge_method=S256&state={state}",
-        server::urlencode(&client_id),
-        server::urlencode(REDIRECT_URI),
-        server::urlencode(SCOPES)
-    );
-
-    let listener = server::bind(REDIRECT_PORT).await?;
-    open::that(&auth_url).context("opening browser for Kick login")?;
-    tracing::info!("opened browser for Kick login; waiting for approval");
+    let pkce = server::PkcePair::generate();
 
     // Authorization-code flow: the code is in the query, no fragment forwarding.
-    let params = server::wait_for_redirect(&listener, false).await?;
-    let get = |key: &str| {
-        params
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
+    let redirect = server::run_redirect_flow("Kick", REDIRECT_PORT, false, "code", |_, state| {
+        format!(
+            "{AUTHORIZE_URL}?response_type=code&client_id={}\
+             &redirect_uri={}&scope={}&code_challenge={}\
+             &code_challenge_method=S256&state={state}",
+            bks_core::encode_url_component(&client_id),
+            bks_core::encode_url_component(REDIRECT_URI),
+            bks_core::encode_url_component(SCOPES),
+            pkce.challenge,
+        )
+    })
+    .await?;
 
-    if let Some(err) = get("error") {
-        let desc = get("error_description").unwrap_or_default();
-        return Err(if desc.is_empty() {
-            anyhow!("Kick refused the login: {err}")
-        } else {
-            anyhow!("Kick refused the login: {err} ({desc})")
-        });
-    }
-    if get("state").as_deref() != Some(&state) {
-        return Err(anyhow!("Kick login state mismatch (possible CSRF)"));
-    }
-    let code = get("code").context("no code in Kick redirect")?;
-
-    let tokens = exchange_code(&broker, &code, &verifier).await?;
+    let tokens = exchange_code(&broker, &redirect.value, &pkce.verifier).await?;
     let (user_id, username) = fetch_user(&tokens.access_token).await?;
 
     Ok(Credentials {
@@ -166,29 +141,6 @@ pub fn validate_broker_url(raw: &str) -> anyhow::Result<String> {
         "Kick broker URL must not contain query or fragment"
     );
     Ok(parsed.as_str().trim_end_matches('/').to_string())
-}
-
-/// Refreshes an expired access token via the broker. Returns updated credentials
-/// (the refresh token rotates too).
-pub async fn refresh(creds: &Credentials) -> anyhow::Result<Credentials> {
-    let broker = validate_broker_url(&creds.broker_url)?;
-    let body = serde_json::json!({ "refresh_token": creds.refresh_token });
-    let tokens: TokenResponse = crate::http_client()
-        .post(format!("{broker}/kick/refresh"))
-        .json(&body)
-        .send()
-        .await
-        .context("refreshing Kick token")?
-        .error_for_status()
-        .context("broker refused the refresh token")?
-        .json()
-        .await?;
-
-    Ok(Credentials {
-        access_token: tokens.access_token,
-        refresh_token: tokens.refresh_token,
-        ..creds.clone()
-    })
 }
 
 async fn fetch_client_id(broker: &str) -> anyhow::Result<String> {
@@ -238,12 +190,6 @@ async fn fetch_user(access_token: &str) -> anyhow::Result<(String, String)> {
     Ok((user.user_id.to_string(), user.name))
 }
 
-/// The PKCE S256 challenge: base64url(SHA-256(verifier)), no padding.
-fn code_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-}
-
 pub fn save(creds: &Credentials) -> anyhow::Result<()> {
     crate::store::save_secret(STORE_NAME, creds)
 }
@@ -263,16 +209,6 @@ pub fn clear() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pkce_challenge_matches_rfc_test_vector() {
-        // RFC 7636 Appendix B.
-        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
-        assert_eq!(
-            code_challenge(verifier),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        );
-    }
 
     #[test]
     fn broker_url_requires_clean_https() {

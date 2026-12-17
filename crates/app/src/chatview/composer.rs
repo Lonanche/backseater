@@ -74,10 +74,12 @@ impl ChatView {
     }
 
     /// Commands that act on this view rather than the chat APIs — the viewer
-    /// list, usercards, and unpin (which needs the pins map for the active
-    /// pin's id). Returns whether `line` was one of them (and was consumed);
-    /// everything else goes to the controller. The Both-mode gate matches the
-    /// controller's: commands act on ONE chat.
+    /// list, stream tools, usercards, and unpin (which needs the pins map for
+    /// the active pin's id). Resolves the target platform and delegates to
+    /// [`handle_ui_command_at`](Self::handle_ui_command_at). Returns whether
+    /// `line` was one of them (and was consumed); everything else goes to the
+    /// controller. The Both-mode gate matches the controller's: platform-scoped
+    /// commands act on ONE chat.
     pub(super) fn handle_ui_command(&mut self, line: &str, cx: &mut Context<Self>) -> bool {
         let Some(rest) = line.strip_prefix('/') else {
             return false;
@@ -85,67 +87,28 @@ impl ChatView {
         let mut parts = rest.split_whitespace();
         let cmd = parts.next().unwrap_or("").to_lowercase();
         let args: Vec<&str> = parts.collect();
-        let both = self.controller.send_target() == controller::SendTarget::Both;
-        let both_notice = "commands don't work while sending to both platforms — \
-                           switch the send target to one";
         match cmd.as_str() {
-            "chatters" | "viewers" => {
-                self.open_viewer_list(cx);
-                true
+            "chatters" | "viewers" | "streamtools" | "tools" => {
+                self.handle_ui_command_at(&cmd, &args, bks_core::Platform::Twitch, cx)
             }
-            "streamtools" | "tools" => {
-                self.open_stream_tools(cx);
-                true
-            }
-            "usercard" | "user" => {
-                if both {
-                    self.controller.notice(both_notice);
-                } else {
-                    match args.first() {
-                        Some(name) => self.open_usercard_by_name(name, cx),
-                        None => self.controller.notice("usage: /usercard <user>"),
-                    }
-                }
-                true
-            }
-            "unpin" => {
-                if both {
-                    self.controller.notice(both_notice);
+            "usercard" | "user" | "unpin" => {
+                if self.controller.send_target() == controller::SendTarget::Both {
+                    self.controller.notice(
+                        "commands don't work while sending to both platforms — \
+                         switch the send target to one",
+                    );
                     return true;
                 }
                 let Some(&platform) = self.target_platforms().first() else {
+                    if matches!(cmd.as_str(), "usercard" | "user") && args.is_empty() {
+                        self.controller.notice("usage: /usercard <user>");
+                    }
                     return true;
                 };
-                let pinned = self
-                    .channel
-                    .read(cx)
-                    .pins
-                    .get(&platform)
-                    .map(|pin| pin.message.id.clone());
-                match pinned {
-                    Some(id) if platform == bks_core::Platform::Twitch => {
-                        self.controller.unpin_twitch(id)
-                    }
-                    Some(_) => self
-                        .controller
-                        .notice(controller::Controller::KICK_UNSUPPORTED),
-                    None => self
-                        .controller
-                        .notice(format!("no pinned message on {}", platform.label())),
-                }
-                true
+                self.handle_ui_command_at(&cmd, &args, platform, cx)
             }
             _ => false,
         }
-    }
-
-    /// Opens the usercard for `name` on the current target platform
-    /// (`/usercard <user>`).
-    pub(super) fn open_usercard_by_name(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(&platform) = self.target_platforms().first() else {
-            return;
-        };
-        self.open_usercard_named(name, platform, cx);
     }
 
     /// Opens the usercard for `name` on `platform` (`/usercard`, mention
@@ -300,7 +263,45 @@ impl ChatView {
             _ => false,
         }
     }
+}
 
+/// Expands a custom moderation button's command template for `(platform, login,
+/// user_id, msg_id)` and dispatches it: plain chat lines go to
+/// `controller.send_at`, while `/commands` try `try_ui_command` first (handling
+/// UI-intercepted commands like `/chatters`, `/streamtools`, `/usercard`,
+/// `/unpin`) before falling back to `controller.handle_command_at`.
+pub(super) fn dispatch_mod_template(
+    controller: &controller::Controller,
+    command: &str,
+    platform: bks_core::Platform,
+    login: &str,
+    user_id: &str,
+    msg_id: Option<&str>,
+    try_ui_command: impl FnOnce(&str, &[&str], bks_core::Platform) -> bool,
+) {
+    let is_cmd = command.trim_start().starts_with('/');
+    // YouTube names aren't unique, so its commands get the author's
+    // channel id (plain-text templates keep the readable name).
+    let by_id = platform == bks_core::Platform::YouTube && is_cmd && !user_id.is_empty();
+    let user = if by_id { user_id } else { login };
+    let Some(expanded) = commands::expand_mod_template(command, user, msg_id) else {
+        return;
+    };
+    match expanded {
+        commands::ExpandedModTemplate::Message(text) => {
+            controller.send_at(text, platform);
+        }
+        commands::ExpandedModTemplate::Command { cmd, args } => {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if try_ui_command(&cmd, &arg_refs, platform) {
+                return;
+            }
+            controller.handle_command_at(&cmd, &arg_refs, platform);
+        }
+    }
+}
+
+impl ChatView {
     /// Opens the pin confirmation dialog for message `msg_id`: the message is
     /// shown as it will appear pinned, with duration chips (Twitch-web style —
     /// timed, or "Until stream ends" where the platform supports it), and only
@@ -412,7 +413,7 @@ impl ChatView {
             .iter()
             .chain(model.emotes(bks_core::Platform::Kick).iter())
             .chain(model.emotes(bks_core::Platform::YouTube).iter())
-            .chain(self.personal_emotes.iter());
+            .chain(self.personal_emotes(cx).iter());
         for e in all {
             if starts_with_ci(&e.name, &stem_lc) && seen_emotes.insert(e.name.as_str()) {
                 emotes.push(e.name.clone());
@@ -722,7 +723,7 @@ impl ChatView {
                 Platform::Twitch => model
                     .emotes(Platform::Twitch)
                     .iter()
-                    .chain(self.personal_emotes.iter())
+                    .chain(self.personal_emotes(cx).iter())
                     .collect(),
                 _ => model.emotes(*p).iter().collect(),
             }

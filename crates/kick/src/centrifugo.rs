@@ -32,27 +32,17 @@ pub(crate) struct Session<S> {
     refreshing: Option<u64>,
     /// Updated token TTL returned by the latest `refresh` reply.
     refreshed_ttl: Option<Duration>,
-    /// Primary chatroom channel; an `unsub` push on a best-effort alias is
-    /// logged and ignored, while an `unsub` on the primary channel ends the session.
-    #[cfg(test)]
-    primary: Option<String>,
     /// How long the socket may stay without any frame before it counts as dead.
     silence: Duration,
     /// Deadline after which an idle socket with zero received frames counts as dead.
     silence_deadline: tokio::time::Instant,
 }
 
-/// Outcome of polling the session with an optional caller deadline.
-#[cfg(test)]
-pub(crate) enum NextEvent {
-    Frame(PusherFrame),
-    Closed,
-    Timeout,
-}
-
 /// Outcome of polling a multiplexed session.
+#[derive(Debug)]
 pub(crate) enum MultiEvent {
     Frame(PusherFrame),
+    Subscribed(String),
     Unsubscribed(String),
     SubscribeFailed { channel: String, error: String },
     ServerPing,
@@ -63,6 +53,7 @@ pub(crate) enum MultiEvent {
 
 enum MultiInternal {
     Frame(PusherFrame),
+    Subscribed(String),
     Unsubscribed(String),
     SubscribeFailed { channel: String, error: String },
     None,
@@ -109,8 +100,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             subscribing: HashMap::new(),
             refreshing: None,
             refreshed_ttl: None,
-            #[cfg(test)]
-            primary: None,
             silence,
             silence_deadline: tokio::time::Instant::now() + silence,
         };
@@ -162,60 +151,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
-    /// Subscribes to `primary` and `aliases` together, then waits until
-    /// `primary` is confirmed. A refused alias is only logged: Kick refuses
-    /// feeds it doesn't have, and chat still works without them. Events that
-    /// arrive before the confirmation are returned so none are lost.
-    #[cfg(test)]
-    pub(crate) async fn subscribe(
-        &mut self,
-        primary: &str,
-        aliases: &[String],
-    ) -> anyhow::Result<VecDeque<PusherFrame>> {
-        self.primary = Some(primary.to_owned());
-        let mut commands = Vec::with_capacity(aliases.len() + 1);
-        let primary_id = self.next_id;
-        for channel in std::iter::once(primary).chain(aliases.iter().map(String::as_str)) {
-            let id = self.take_id();
-            self.subscribing.insert(id, channel.to_owned());
-            commands.push(
-                serde_json::json!({ "id": id, "subscribe": { "channel": channel } }).to_string(),
-            );
-        }
-        self.send(commands.join("\n")).await?;
-        let mut early = VecDeque::new();
-        loop {
-            let message = match self.next_reply_until(None).await? {
-                Reply::Value(v) => v,
-                Reply::ServerPing => {
-                    self.send_server_pong().await?;
-                    continue;
-                }
-                Reply::WsPing(data) => {
-                    self.send_ws_pong(data).await?;
-                    continue;
-                }
-                Reply::Closed => {
-                    anyhow::bail!("Kick realtime closed before confirming the chat subscription");
-                }
-                Reply::Timeout => unreachable!("no caller deadline"),
-            };
-            if reply_id(&message) == Some(primary_id) {
-                self.subscribing.remove(&primary_id);
-                if let Some(error) = message.get("error") {
-                    anyhow::bail!("Kick realtime refused {primary}: {error}");
-                }
-                return Ok(early);
-            }
-            if let Some(frame) = self.handle(message)? {
-                early.push_back(frame);
-            }
-        }
-    }
-
     /// Subscribes to a batch of channels without blocking on confirmation,
-    /// registering every command id in `self.subscribing` so errors can be
-    /// matched back to the exact channel in [`next_multi_event_until`].
+    /// registering every command id in `self.subscribing` so acks and errors can
+    /// be matched back to the exact channel in [`next_multi_event_until`].
     pub(crate) async fn subscribe_many(&mut self, channels: &[&str]) -> anyhow::Result<()> {
         if channels.is_empty() {
             return Ok(());
@@ -241,8 +179,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         serde_json::json!({ "id": id, "unsubscribe": { "channel": channel } }).to_string()
     }
 
-    /// Like `next_frame_until`, but surfaces per-channel subscribe errors and
-    /// `unsub` pushes instead of killing a shared multiplexed socket.
+    /// Polls the multiplexed session until a frame, subscription ack/error,
+    /// `unsub` push, ping, close, or caller `deadline` arrives — surfacing
+    /// per-channel subscribe errors and `unsub` pushes instead of killing a
+    /// shared multiplexed socket.
     pub(crate) async fn next_multi_event_until(
         &mut self,
         deadline: Option<tokio::time::Instant>,
@@ -251,6 +191,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             match self.next_reply_until(deadline).await? {
                 Reply::Value(message) => match self.handle_multi(message)? {
                     MultiInternal::Frame(frame) => return Ok(MultiEvent::Frame(frame)),
+                    MultiInternal::Subscribed(ch) => return Ok(MultiEvent::Subscribed(ch)),
                     MultiInternal::Unsubscribed(ch) => return Ok(MultiEvent::Unsubscribed(ch)),
                     MultiInternal::SubscribeFailed { channel, error } => {
                         return Ok(MultiEvent::SubscribeFailed { channel, error });
@@ -286,6 +227,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     }
                     None => anyhow::bail!("Kick realtime token refresh failed: {error}"),
                 }
+            } else if let Some(channel) = channel {
+                return Ok(MultiInternal::Subscribed(channel));
             } else if was_refresh && let Some(refresh) = message.get("refresh") {
                 let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
                 if let Some(ttl) = refresh
@@ -344,106 +287,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// Returns any updated token TTL negotiated in the most recent `refresh` reply.
     pub(crate) fn take_refreshed_ttl(&mut self) -> Option<Duration> {
         self.refreshed_ttl.take()
-    }
-
-    /// The next event, answering pings on the way. `Ok(None)` = the socket closed.
-    #[cfg(test)]
-    pub(crate) async fn next_frame(&mut self) -> anyhow::Result<Option<PusherFrame>> {
-        match self.next_frame_until(None).await? {
-            NextEvent::Frame(f) => Ok(Some(f)),
-            NextEvent::Closed => Ok(None),
-            NextEvent::Timeout => unreachable!("no caller deadline"),
-        }
-    }
-
-    /// Like `next_frame`, but yields `NextEvent::Timeout` if `deadline` elapses
-    /// while waiting for incoming data — without ever cancelling an in-flight
-    /// WebSocket ping/pong write.
-    #[cfg(test)]
-    pub(crate) async fn next_frame_until(
-        &mut self,
-        deadline: Option<tokio::time::Instant>,
-    ) -> anyhow::Result<NextEvent> {
-        loop {
-            match self.next_reply_until(deadline).await? {
-                Reply::Value(message) => {
-                    if let Some(frame) = self.handle(message)? {
-                        return Ok(NextEvent::Frame(frame));
-                    }
-                }
-                Reply::ServerPing => self.send_server_pong().await?,
-                Reply::WsPing(data) => self.send_ws_pong(data).await?,
-                Reply::Closed => return Ok(NextEvent::Closed),
-                Reply::Timeout => return Ok(NextEvent::Timeout),
-            }
-        }
-    }
-
-    /// Interprets one reply or push; `Some` for an event.
-    #[cfg(test)]
-    fn handle(&mut self, message: Value) -> anyhow::Result<Option<PusherFrame>> {
-        if let Some(id) = reply_id(&message) {
-            let channel = self.subscribing.remove(&id);
-            let was_refresh = self.refreshing == Some(id);
-            if was_refresh {
-                self.refreshing = None;
-            }
-            if let Some(error) = message.get("error") {
-                match channel {
-                    Some(channel) => tracing::debug!("kick realtime refused {channel}: {error}"),
-                    None => anyhow::bail!("Kick realtime command failed: {error}"),
-                }
-            } else if was_refresh && let Some(refresh) = message.get("refresh") {
-                let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
-                if let Some(ttl) = refresh
-                    .get("ttl")
-                    .and_then(Value::as_u64)
-                    .filter(|_| expires)
-                {
-                    self.refreshed_ttl = Some(Duration::from_secs(ttl));
-                }
-            }
-            return Ok(None);
-        }
-        let Some(push) = message.get("push") else {
-            return Ok(None);
-        };
-        if let Some(disconnect) = push.get("disconnect") {
-            anyhow::bail!("Kick realtime disconnected: {disconnect}");
-        }
-        let channel = push
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if push.get("unsub").is_some() {
-            if self.primary.is_none() || channel.as_deref() == self.primary.as_deref() {
-                anyhow::bail!(
-                    "Kick realtime unsubscribed {}",
-                    channel.as_deref().unwrap_or("a channel")
-                );
-            }
-            tracing::debug!(
-                "kick realtime unsubscribed alias {}",
-                channel.as_deref().unwrap_or("unknown")
-            );
-            return Ok(None);
-        }
-        let Some(data) = push.get("pub").and_then(|p| p.get("data")) else {
-            return Ok(None);
-        };
-        let Some(event) = data.get("event").and_then(Value::as_str) else {
-            return Ok(None);
-        };
-        let data = match data.get("data") {
-            Some(Value::String(data)) => data.clone(),
-            Some(data) => data.to_string(),
-            None => String::new(),
-        };
-        Ok(Some(PusherFrame {
-            event: event.to_owned(),
-            channel,
-            data,
-        }))
     }
 
     /// Answers a Centrifugo `{}` server ping outside any `select!`.
@@ -588,7 +431,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connects_subscribes_and_reads_events() {
+    async fn connects_subscribes_many_and_reads_multi_events() {
         let (client, mut server) = sockets().await;
         let server_task = async {
             let connect: Value = serde_json::from_str(&recv(&mut server).await).unwrap();
@@ -605,7 +448,7 @@ mod tests {
                 .collect();
             assert_eq!(subs[0]["subscribe"]["channel"], "chatrooms.1.v2");
             assert_eq!(subs[1]["subscribe"]["channel"], "chatroom_1");
-            // An event before the ack, an alias refusal and the ack in one frame.
+            // An event before the ack, an alias refusal and the primary ack in one frame.
             send(
                 &mut server,
                 concat!(
@@ -619,6 +462,14 @@ mod tests {
             .await;
             send(&mut server, "{}").await;
             assert_eq!(recv(&mut server).await, "{}");
+            server
+                .send(WsMessage::Ping(vec![9, 8].into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                server.next().await.unwrap().unwrap(),
+                WsMessage::Pong(vec![9, 8].into())
+            );
             send(
                 &mut server,
                 r#"{"push":{"channel":"chatroom_1","pub":{"data":{"event":"GiftedSubscriptionsEvent","data":{"gifter_username":"a"}}}}}"#,
@@ -628,14 +479,48 @@ mod tests {
         let client_task = async {
             let (mut session, connected) = Session::connect(client, "tok").await.unwrap();
             assert_eq!(connected.ttl, Some(2700));
-            let early = session
-                .subscribe("chatrooms.1.v2", &["chatroom_1".to_owned()])
+            session
+                .subscribe_many(&["chatrooms.1.v2", "chatroom_1"])
                 .await
                 .unwrap();
-            assert_eq!(early.len(), 1);
-            assert_eq!(early[0].event, r"App\Events\ChatMessageEvent");
-            assert_eq!(early[0].data, r#"{"id":"early"}"#);
-            let frame = session.next_frame().await.unwrap().unwrap();
+
+            let MultiEvent::Frame(early) = session.next_multi_event_until(None).await.unwrap()
+            else {
+                panic!("expected early frame");
+            };
+            assert_eq!(early.event, r"App\Events\ChatMessageEvent");
+            assert_eq!(early.data, r#"{"id":"early"}"#);
+
+            let MultiEvent::SubscribeFailed { channel, error } =
+                session.next_multi_event_until(None).await.unwrap()
+            else {
+                panic!("expected alias subscribe failure");
+            };
+            assert_eq!(channel, "chatroom_1");
+            assert!(error.contains("permission denied"));
+
+            let MultiEvent::Subscribed(ch) = session.next_multi_event_until(None).await.unwrap()
+            else {
+                panic!("expected primary subscribe ack");
+            };
+            assert_eq!(ch, "chatrooms.1.v2");
+
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::ServerPing
+            ));
+            session.send_server_pong().await.unwrap();
+
+            let MultiEvent::WsPing(payload) = session.next_multi_event_until(None).await.unwrap()
+            else {
+                panic!("expected websocket ping");
+            };
+            session.send_ws_pong(payload).await.unwrap();
+
+            let MultiEvent::Frame(frame) = session.next_multi_event_until(None).await.unwrap()
+            else {
+                panic!("expected gift frame");
+            };
             assert_eq!(frame.event, "GiftedSubscriptionsEvent");
             assert_eq!(frame.channel.as_deref(), Some("chatroom_1"));
             assert_eq!(frame.data, r#"{"gifter_username":"a"}"#);
@@ -644,7 +529,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_token_and_chat_subscription_are_errors() {
+    async fn refused_token_errors_and_subscribe_limit_surfaces_per_channel() {
         let (client, mut server) = sockets().await;
         let server_task = async {
             recv(&mut server).await;
@@ -671,10 +556,17 @@ mod tests {
         let client_task = async {
             let (mut session, connected) = Session::connect(client, "tok").await.unwrap();
             assert_eq!(connected.ttl, None);
-            session.subscribe("chatrooms.1.v2", &[]).await
+            session.subscribe_many(&["chatrooms.1.v2"]).await.unwrap();
+            session.next_multi_event_until(None).await.unwrap()
         };
-        let ((), result) = tokio::join!(server_task, client_task);
-        assert!(result.unwrap_err().to_string().contains("limit exceeded"));
+        let ((), event) = tokio::join!(server_task, client_task);
+        match event {
+            MultiEvent::SubscribeFailed { channel, error } => {
+                assert_eq!(channel, "chatrooms.1.v2");
+                assert!(error.contains("limit exceeded"));
+            }
+            _ => panic!("expected SubscribeFailed"),
+        }
     }
 
     #[tokio::test]
@@ -702,9 +594,17 @@ mod tests {
             let (mut session, _) = Session::connect_with_silence(client, "tok", silence)
                 .await
                 .unwrap();
-            let frame = session.next_frame().await.unwrap().unwrap();
-            assert_eq!(frame.event, "E");
-            session.next_frame().await
+            loop {
+                match session.next_multi_event_until(None).await? {
+                    MultiEvent::ServerPing => session.send_server_pong().await?,
+                    MultiEvent::Frame(frame) => {
+                        assert_eq!(frame.event, "E");
+                        break;
+                    }
+                    _ => panic!("unexpected event before E"),
+                }
+            }
+            session.next_multi_event_until(None).await
         };
         let (result, ()) = tokio::select! {
             result = client_task => (result, ()),
@@ -727,21 +627,20 @@ mod tests {
         };
         let client_task = async {
             let (mut session, _) = Session::connect(client, "tok").await.unwrap();
-            session.next_frame().await
+            session.next_multi_event_until(None).await
         };
         let ((), result) = tokio::join!(server_task, client_task);
         assert!(result.unwrap_err().to_string().contains("connection limit"));
     }
 
     #[tokio::test]
-    async fn alias_unsub_is_ignored_while_primary_unsub_ends_session() {
+    async fn unsub_push_reports_channel_without_killing_socket() {
         let (client, mut server) = sockets().await;
         let server_task = async {
             recv(&mut server).await;
             send(&mut server, r#"{"id":1,"connect":{}}"#).await;
             recv(&mut server).await;
             send(&mut server, r#"{"id":2,"subscribe":{}}"#).await;
-            // Alias unsub should be ignored; subsequent event still delivered.
             send(
                 &mut server,
                 r#"{"push":{"channel":"chatroom_1","unsub":{}}}"#,
@@ -752,7 +651,6 @@ mod tests {
                 r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"E","data":"{}"}}}}"#,
             )
             .await;
-            // Primary unsub should fail the session.
             send(
                 &mut server,
                 r#"{"push":{"channel":"chatrooms.1.v2","unsub":{}}}"#,
@@ -762,20 +660,114 @@ mod tests {
         let client_task = async {
             let (mut session, _) = Session::connect(client, "tok").await.unwrap();
             session
-                .subscribe("chatrooms.1.v2", &["chatroom_1".to_owned()])
+                .subscribe_many(&["chatrooms.1.v2", "chatroom_1"])
                 .await
                 .unwrap();
-            let frame = session.next_frame().await.unwrap().unwrap();
-            assert_eq!(frame.event, "E");
-            session.next_frame().await
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::Subscribed(ch) if ch == "chatrooms.1.v2"
+            ));
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::Unsubscribed(ch) if ch == "chatroom_1"
+            ));
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::Frame(f) if f.event == "E"
+            ));
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::Unsubscribed(ch) if ch == "chatrooms.1.v2"
+            ));
+        };
+        tokio::join!(server_task, client_task);
+    }
+
+    #[tokio::test]
+    async fn token_refresh_updates_ttl_and_errors_on_rejection() {
+        let (client, mut server) = sockets().await;
+        let server_task = async {
+            recv(&mut server).await;
+            send(&mut server, r#"{"id":1,"connect":{}}"#).await;
+            let req: Value = serde_json::from_str(&recv(&mut server).await).unwrap();
+            assert_eq!(req["refresh"]["token"], "new-tok");
+            send(
+                &mut server,
+                r#"{"id":2,"refresh":{"expires":true,"ttl":3600}}"#,
+            )
+            .await;
+            // Send an event so `next_multi_event_until` returns after handling the refresh reply.
+            send(
+                &mut server,
+                r#"{"push":{"channel":"c","pub":{"data":{"event":"E","data":"{}"}}}}"#,
+            )
+            .await;
+            let req2: Value = serde_json::from_str(&recv(&mut server).await).unwrap();
+            assert_eq!(req2["refresh"]["token"], "bad-tok");
+            send(
+                &mut server,
+                r#"{"id":3,"error":{"code":109,"message":"token expired"}}"#,
+            )
+            .await;
+        };
+        let client_task = async {
+            let (mut session, _) = Session::connect(client, "tok").await.unwrap();
+            session.refresh("new-tok").await.unwrap();
+            assert!(matches!(
+                session.next_multi_event_until(None).await.unwrap(),
+                MultiEvent::Frame(f) if f.event == "E"
+            ));
+            assert_eq!(
+                session.take_refreshed_ttl(),
+                Some(Duration::from_secs(3600))
+            );
+            session.refresh("bad-tok").await.unwrap();
+            session.next_multi_event_until(None).await
         };
         let ((), result) = tokio::join!(server_task, client_task);
         assert!(
             result
                 .unwrap_err()
                 .to_string()
-                .contains("unsubscribed chatrooms.1.v2")
+                .contains("token refresh failed")
         );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_error_and_caller_timeout_do_not_kill_session() {
+        let (client, mut server) = sockets().await;
+        let server_task = async {
+            recv(&mut server).await;
+            send(&mut server, r#"{"id":1,"connect":{}}"#).await;
+            let unsub: Value = serde_json::from_str(&recv(&mut server).await).unwrap();
+            assert_eq!(unsub["unsubscribe"]["channel"], "chatroom_1");
+            // Wait long enough for caller deadline timeout, then return an unsub error + valid frame.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            send(
+                &mut server,
+                r#"{"id":2,"error":{"code":100,"message":"internal"}}"#,
+            )
+            .await;
+            send(
+                &mut server,
+                r#"{"push":{"channel":"chatrooms.1.v2","pub":{"data":{"event":"After","data":"{}"}}}}"#,
+            )
+            .await;
+        };
+        let client_task = async {
+            let (mut session, _) = Session::connect(client, "tok").await.unwrap();
+            session.unsubscribe("chatroom_1").await.unwrap();
+            let ev = session
+                .next_multi_event_until(Some(
+                    tokio::time::Instant::now() + Duration::from_millis(20),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(ev, MultiEvent::Timeout));
+            let ev = session.next_multi_event_until(None).await.unwrap();
+            assert!(matches!(ev, MultiEvent::Frame(f) if f.event == "After"));
+        };
+        tokio::join!(server_task, client_task);
     }
 
     #[test]

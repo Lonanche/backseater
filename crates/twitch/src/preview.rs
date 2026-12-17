@@ -29,7 +29,7 @@ impl LinkPreviewProvider for TwitchClipPreviewProvider {
         "twitch-clip"
     }
 
-    fn match_url(&self, url: &str) -> Option<PreviewTarget> {
+    fn match_url(&self, url: &bks_preview::Url) -> Option<PreviewTarget> {
         clip_slug(url).map(|slug| PreviewTarget {
             id: slug,
             kind: PreviewKind::Clip,
@@ -91,8 +91,7 @@ fn preview_from_response(resp: IvrClipResponse) -> anyhow::Result<LinkPreview> {
 /// link. Handles: `clips.twitch.tv/<slug>`, `(www|m).twitch.tv/<chan>/clip/<slug>`,
 /// and `(www|m).twitch.tv/clip/<slug>`. A slug is the first path segment after the
 /// marker, stripped of any query string.
-fn clip_slug(url: &str) -> Option<String> {
-    let url = bks_preview::web_url(url)?;
+fn clip_slug(url: &bks_preview::Url) -> Option<String> {
     let segments: Vec<_> = url.path().trim_matches('/').split('/').collect();
     let slug = match (url.host_str()?, segments.as_slice()) {
         ("clips.twitch.tv", [slug]) => *slug,
@@ -146,6 +145,10 @@ mod tests {
         TwitchClipPreviewProvider::new()
     }
 
+    fn match_str(p: &TwitchClipPreviewProvider, raw: &str) -> Option<PreviewTarget> {
+        bks_preview::web_url(raw).and_then(|url| p.match_url(&url))
+    }
+
     #[test]
     fn rejects_spoofed_hosts_and_non_web_links() {
         let provider = TwitchClipPreviewProvider::new();
@@ -158,7 +161,7 @@ mod tests {
             "https://clips.twitch.tv:8443/RealClipSlug",
         ] {
             assert!(
-                provider.match_url(url).is_none(),
+                match_str(&provider, url).is_none(),
                 "unexpected preview for {url}"
             );
         }
@@ -168,19 +171,25 @@ mod tests {
     fn matches_clip_url_forms() {
         let p = provider();
         assert_eq!(
-            p.match_url("https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage")
-                .map(|t| t.id)
-                .as_deref(),
+            match_str(
+                &p,
+                "https://clips.twitch.tv/AwkwardHelplessSalamanderSwiftRage"
+            )
+            .map(|t| t.id)
+            .as_deref(),
             Some("AwkwardHelplessSalamanderSwiftRage")
         );
         assert_eq!(
-            p.match_url("https://www.twitch.tv/somestreamer/clip/GoodClip-Slug_123?filter=clips")
-                .map(|t| t.id)
-                .as_deref(),
+            match_str(
+                &p,
+                "https://www.twitch.tv/somestreamer/clip/GoodClip-Slug_123?filter=clips"
+            )
+            .map(|t| t.id)
+            .as_deref(),
             Some("GoodClip-Slug_123")
         );
         assert_eq!(
-            p.match_url("https://m.twitch.tv/clip/AnotherSlug")
+            match_str(&p, "https://m.twitch.tv/clip/AnotherSlug")
                 .map(|t| t.id)
                 .as_deref(),
             Some("AnotherSlug")
@@ -191,16 +200,13 @@ mod tests {
     fn does_not_match_non_clip_twitch_or_other_hosts() {
         let p = provider();
         // A plain channel page is not a clip.
-        assert!(p.match_url("https://www.twitch.tv/somestreamer").is_none());
+        assert!(match_str(&p, "https://www.twitch.tv/somestreamer").is_none());
         // A VOD is not a clip.
-        assert!(
-            p.match_url("https://www.twitch.tv/videos/123456789")
-                .is_none()
-        );
+        assert!(match_str(&p, "https://www.twitch.tv/videos/123456789").is_none());
         // A `/clip/` path on some other host must not be claimed.
-        assert!(p.match_url("https://example.com/clip/whatever").is_none());
+        assert!(match_str(&p, "https://example.com/clip/whatever").is_none());
         // A YouTube link is the other provider's job.
-        assert!(p.match_url("https://youtu.be/dQw4w9WgXcQ").is_none());
+        assert!(match_str(&p, "https://youtu.be/dQw4w9WgXcQ").is_none());
     }
 
     #[test]

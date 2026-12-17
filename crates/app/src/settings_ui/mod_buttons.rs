@@ -336,26 +336,13 @@ impl SettingsView {
             platform: self.mod_button_platform,
         };
         let editing = self.editing_mod_button.take();
-        self.with_app(cx, |app, cx| {
-            match editing {
-                Some(ix) if ix < app.settings.mod_buttons.len() => {
-                    app.settings.mod_buttons[ix] = button
-                }
-                _ => app.settings.mod_buttons.push(button),
-            }
-            app.save_mod_buttons(cx);
-        });
+        self.with_app(cx, |app, cx| app.upsert_mod_button(editing, button, cx));
         self.clear_mod_button_editor(window, cx);
         cx.notify();
     }
     /// Removes the mod button at `ix` (a row's ✕).
     pub(super) fn remove_mod_button(&mut self, ix: usize, cx: &mut Context<Self>) {
-        self.with_app(cx, |app, cx| {
-            if ix < app.settings.mod_buttons.len() {
-                app.settings.mod_buttons.remove(ix);
-                app.save_mod_buttons(cx);
-            }
-        });
+        self.with_app(cx, |app, cx| app.remove_mod_button(ix, cx));
         self.editing_mod_button = None;
         cx.notify();
     }
@@ -363,15 +350,7 @@ impl SettingsView {
     pub(super) fn move_mod_button(&mut self, ix: usize, other: usize, cx: &mut Context<Self>) {
         let moved = self
             .app
-            .update(cx, |app, cx| {
-                let len = app.settings.mod_buttons.len();
-                if ix >= len || other >= len || ix == other {
-                    return false;
-                }
-                app.settings.mod_buttons.swap(ix, other);
-                app.save_mod_buttons(cx);
-                true
-            })
+            .update(cx, |app, cx| app.move_mod_button(ix, other, cx))
             .unwrap_or(false);
         if moved {
             self.editing_mod_button = match self.editing_mod_button {
@@ -427,11 +406,7 @@ impl SettingsView {
     /// Replaces the button list with the stock three (the editor's "Reset to
     /// defaults").
     pub(super) fn reset_mod_buttons(&mut self, cx: &mut Context<Self>) {
-        self.with_app(cx, |app, cx| {
-            app.settings.mod_buttons = settings::default_mod_buttons();
-            app.settings.mod_buttons_seeded = true;
-            app.save_mod_buttons(cx);
-        });
+        self.with_app(cx, |app, cx| app.reset_mod_buttons(cx));
         self.editing_mod_button = None;
         self.confirm_reset_mod_buttons = false;
         cx.notify();

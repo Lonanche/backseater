@@ -87,7 +87,7 @@ static PERSISTED_GEN: AtomicU64 = AtomicU64::new(0);
 fn state() -> &'static Mutex<WindowStates> {
     STATE.get_or_init(|| {
         Mutex::new(
-            bks_auth::store::load(STORE_NAME)
+            crate::storage::load(STORE_NAME)
                 .ok()
                 .flatten()
                 .unwrap_or_default(),
@@ -199,7 +199,7 @@ fn save_soon(cx: &mut App) {
                         return;
                     }
                     let snapshot = state().lock().unwrap().clone();
-                    match bks_auth::store::save(STORE_NAME, &snapshot) {
+                    match crate::storage::save_sync(STORE_NAME, &snapshot) {
                         Ok(()) => PERSISTED_GEN.store(generation, Ordering::Release),
                         Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
                     }
@@ -225,7 +225,7 @@ pub fn flush() {
         return;
     }
     let snapshot = state().lock().unwrap().clone();
-    match bks_auth::store::save(STORE_NAME, &snapshot) {
+    match crate::storage::save_sync(STORE_NAME, &snapshot) {
         Ok(()) => PERSISTED_GEN.store(latest, Ordering::Release),
         Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
     }

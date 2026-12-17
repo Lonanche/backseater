@@ -3,6 +3,7 @@
 //! Nothing in this crate depends on a GUI framework or on networking. Adding a
 //! new platform means producing [`Message`] values; the UI only ever reads them.
 
+mod bounded;
 mod emote;
 #[cfg(feature = "http")]
 pub mod http;
@@ -16,6 +17,7 @@ mod term_rules;
 mod text;
 mod time;
 
+pub use bounded::{BoundedMap, BoundedSet};
 pub use emote::{Emote, EmoteTooltip};
 pub use ignore::IgnoreList;
 pub use links::{linkify, mentionize};
@@ -32,4 +34,6 @@ pub use text::{
     channel_login, contains_ci, encode_url_component, format_count, format_count_compact,
     normalize_tiktok_channel, plural, strip_channel,
 };
-pub use time::{format_duration, parse_duration, parse_rfc3339, reconnect_delay};
+pub use time::{
+    format_duration, format_duration_compact, parse_duration, parse_rfc3339, reconnect_delay,
+};

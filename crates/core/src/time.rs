@@ -70,9 +70,10 @@ pub fn parse_duration(s: &str) -> Option<u64> {
 }
 
 /// Formats a second count compactly, the inverse of [`parse_duration`]:
-/// `90` → `"1m30s"`, `600` → `"10m"`, `5400` → `"1h30m"`, `0` → `"0s"`. Used
-/// by the chat-mode bar ("Slow (5s)", "Followers-only (10m)") and anywhere a
-/// duration is shown back to the user.
+/// `90` → `"1m30s"`, `600` → `"10m"`, `5400` → `"1h30m"`, `0` → `"0s"`. Emits
+/// every non-zero unit (weeks through seconds) so values round-trip through
+/// [`parse_duration`]. Used by the chat-mode bar ("Slow (5s)", "Followers-only
+/// (10m)") and anywhere an exact duration is shown back to the user.
 pub fn format_duration(secs: u64) -> String {
     if secs == 0 {
         return "0s".to_string();
@@ -90,6 +91,33 @@ pub fn format_duration(secs: u64) -> String {
         if n > 0 {
             out.push_str(&format!("{n}{label}"));
             rest %= unit;
+        }
+    }
+    out
+}
+
+/// Formats a second count for human moderation notices using at most the two
+/// most significant units from days down to seconds: `30` → `"30s"`,
+/// `600` → `"10m"`, `5400` → `"1h30m"`, `3601` → `"1h"`, `90_000` → `"1d1h"`,
+/// `0` → `"0s"`.
+///
+/// Unlike [`format_duration`], this drops lower-order remainder units (such as
+/// stray seconds on an hour-long timeout) and keeps large durations in days
+/// rather than weeks.
+pub fn format_duration_compact(secs: u64) -> String {
+    let parts = [
+        (secs / 86_400, 'd'),
+        ((secs % 86_400) / 3_600, 'h'),
+        ((secs % 3_600) / 60, 'm'),
+        (secs % 60, 's'),
+    ];
+    let Some(first) = parts.iter().position(|(n, _)| *n > 0) else {
+        return "0s".to_string();
+    };
+    let mut out = String::new();
+    for &(n, label) in parts[first..].iter().take(2) {
+        if n > 0 {
+            out.push_str(&format!("{n}{label}"));
         }
     }
     out
@@ -162,6 +190,18 @@ mod tests {
         assert_eq!(format_duration(5400), "1h30m");
         assert_eq!(format_duration(1_209_600), "2w");
         assert_eq!(parse_duration(&format_duration(129_600)), Some(129_600));
+    }
+
+    #[test]
+    fn format_duration_compact_picks_two_most_significant_units() {
+        assert_eq!(format_duration_compact(0), "0s");
+        assert_eq!(format_duration_compact(30), "30s");
+        assert_eq!(format_duration_compact(90), "1m30s");
+        assert_eq!(format_duration_compact(600), "10m");
+        assert_eq!(format_duration_compact(3601), "1h");
+        assert_eq!(format_duration_compact(5400), "1h30m");
+        assert_eq!(format_duration_compact(90_000), "1d1h");
+        assert_eq!(format_duration_compact(1_209_600), "14d");
     }
 
     #[test]

@@ -10,9 +10,7 @@ pub(super) struct SearchView {
     list: ListState,
     pub(super) results: filtered::FilteredMessages,
     font_size: f32,
-    mentions: bks_core::MentionMatcher,
-    ignore: bks_core::IgnoreList,
-    suppress: bks_core::SuppressList,
+    filters: std::sync::Arc<TabFilters>,
     image_cache: Entity<LruImageCache>,
     block_generation: u64,
     _input_sub: gpui::Subscription,
@@ -45,9 +43,7 @@ impl SearchView {
             list: fresh_search_list_state(),
             results: filtered::FilteredMessages::default(),
             font_size: owner.font_size,
-            mentions: owner.mentions.clone(),
-            ignore: owner.ignore.clone(),
-            suppress: owner.suppress.clone(),
+            filters: owner.filters.clone(),
             image_cache: owner.image_cache.clone(),
             block_generation: crate::session::twitch_block_generation(),
             _input_sub: input_sub,
@@ -65,14 +61,7 @@ impl SearchView {
             model.rows_generation(),
             &self.list,
             |plain, _, msg| {
-                plain
-                    && search::matches(msg, &self.query)
-                    && !self.ignore.matches_message(msg)
-                    && !(msg.platform == bks_core::Platform::Twitch
-                        && crate::session::is_twitch_blocked(
-                            &msg.author.user_id,
-                            &msg.author.login,
-                        ))
+                plain && search::matches(msg, &self.query) && !self.filters.is_hidden(msg)
             },
         );
     }
@@ -89,11 +78,7 @@ impl SearchView {
             return;
         }
         let changed = self.results.apply(event, &self.list, |plain, _, msg| {
-            plain
-                && search::matches(msg, &self.query)
-                && !self.ignore.matches_message(msg)
-                && !(msg.platform == bks_core::Platform::Twitch
-                    && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
+            plain && search::matches(msg, &self.query) && !self.filters.is_hidden(msg)
         });
         if matches!(event, ChannelEvent::RowsChanged(_)) {
             self.list.remeasure();
@@ -106,9 +91,7 @@ impl SearchView {
 
     fn update_options(&mut self, owner: &ChatView, refilter: bool, cx: &mut Context<Self>) {
         self.font_size = owner.font_size;
-        self.mentions = owner.mentions.clone();
-        self.ignore = owner.ignore.clone();
-        self.suppress = owner.suppress.clone();
+        self.filters = owner.filters.clone();
         let channel_changed = self.channel != owner.channel;
         if channel_changed {
             self.channel = owner.channel.clone();
@@ -127,8 +110,7 @@ impl SearchView {
 }
 
 impl Render for SearchView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::stale_hover::clear(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self
             .results
             .is_current(self.channel.read(cx).rows_generation())
@@ -147,14 +129,21 @@ impl Render for SearchView {
 
 impl ChatView {
     pub(crate) fn open_search(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.search_window
-            && child_window::focus_existing(
-                handle,
-                Some(&format!("Search - {}", self.config.display_name())),
-                cx,
-            )
-        {
-            if let Some(search) = self.search_view.as_ref().and_then(|v| v.upgrade()) {
+        let title = format!("Search - {}", self.config.display_name());
+        let opened_title = title.clone();
+        let host = cx.entity();
+        child_window::ChildWindowSlot::open_or_focus(
+            self,
+            |this| &mut this.search,
+            child_window::ChildWindowSpec {
+                title,
+                size: SEARCH_WINDOW_SIZE,
+                min_size: SEARCH_MIN_SIZE,
+                parent: self.parent_window,
+                persist: None,
+            },
+            (),
+            |_, handle, search, (), cx| {
                 let _ = handle.update(cx, |_, window, cx| {
                     search
                         .read(cx)
@@ -162,104 +151,27 @@ impl ChatView {
                         .clone()
                         .update(cx, |input, cx| input.focus(window, cx));
                 });
-            }
-            return;
-        }
-        if self.search_opening {
-            return;
-        }
-        self.search_opening = true;
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            Self::show_search_window(view, cx).await;
-        })
-        .detach();
-    }
-
-    async fn show_search_window(view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
-        let next = cx.update(|cx| {
-            let view_entity = view.upgrade()?;
-            let (title, existing_window, existing_search, parent_window) = {
-                let v = view_entity.read(cx);
-                (
-                    format!("Search - {}", v.config.display_name()),
-                    v.search_window,
-                    v.search_view.as_ref().and_then(|s| s.upgrade()),
-                    v.parent_window,
-                )
-            };
-            if let Some(handle) = existing_window
-                && child_window::focus_existing(handle, Some(&title), cx)
-            {
-                if let Some(search) = existing_search {
-                    let _ = handle.update(cx, |_, window, cx| {
-                        search
-                            .read(cx)
-                            .input
-                            .clone()
-                            .update(cx, |input, cx| input.focus(window, cx));
-                    });
-                }
-                view_entity.update(cx, |this, _| this.search_opening = false);
-                return None;
-            }
-            Some((title, parent_window, view_entity))
-        });
-        let Some((title, parent_window, view_entity)) = next else {
-            return;
-        };
-        let host = view_entity.clone();
-        let Ok((handle, content)) = child_window::open_owned(
-            &title,
-            SEARCH_WINDOW_SIZE,
-            SEARCH_MIN_SIZE,
-            parent_window,
-            None,
-            move |window, cx| SearchView::new(&host, window, cx),
-            cx,
-        )
-        .await
-        else {
-            cx.update(|cx| {
-                if let Some(view_entity) = view.upgrade() {
-                    view_entity.update(cx, |this, _| this.search_opening = false);
-                }
-            });
-            return;
-        };
-        cx.update(|cx| {
-            let Some(view_entity) = view.upgrade() else {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                return;
-            };
-            view_entity.update(cx, |this, cx| {
-                this.search_opening = false;
-                this.search_window = Some(handle);
-                this.search_view = Some(content.downgrade());
-                cx.observe_release(&content, move |this, _, _| {
-                    if this.search_window == Some(handle) {
-                        this.search_window = None;
-                        this.search_view = None;
+            },
+            move |(), window, cx| SearchView::new(&host, window, cx),
+            move |host_entity, handle, content, _, cx| {
+                host_entity.update(cx, |this, cx| {
+                    let current_title = format!("Search - {}", this.config.display_name());
+                    if current_title != opened_title {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.set_window_title(&current_title);
+                        });
                     }
-                })
-                .detach();
-                let current_title = format!("Search - {}", this.config.display_name());
-                if current_title != title {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.set_window_title(&current_title);
-                    });
-                }
-                content.update(cx, |search, cx| search.update_options(this, true, cx));
-            });
-        });
+                    content.update(cx, |search, cx| search.update_options(this, true, cx));
+                });
+            },
+            cx,
+        );
     }
 
     pub(super) fn update_search_options(&self, refilter: bool, cx: &mut Context<Self>) {
-        if let Some(handle) = self.search_window {
-            let title = format!("Search - {}", self.config.display_name());
-            let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
-        }
-        if let Some(view) = self.search_view.as_ref().and_then(|v| v.upgrade()) {
+        let title = format!("Search - {}", self.config.display_name());
+        self.search.set_title(&title, cx);
+        if let Some(view) = self.search.view() {
             view.update(cx, |view, cx| view.update_options(self, refilter, cx));
         }
     }
@@ -296,11 +208,6 @@ impl SearchView {
         } else {
             let font_size = self.font_size;
             let view = cx.entity();
-            // One throwaway selection context shared by all rows (they aren't
-            // part of any drag-select), built once per body render — not per
-            // visible row per frame (it's an Rc allocation).
-            let selection = selectable::Selection::new();
-            selection.begin_frame();
             let search_list =
                 gpui::list(self.list.clone(), move |ix, _window, cx: &mut gpui::App| {
                     let this = view.read(cx);
@@ -311,16 +218,13 @@ impl SearchView {
                     // Struck (ban/delete) + cosmetics resolve against the live
                     // model per build, same as the log's rows.
                     let struck = model.is_struck(msg);
-                    let mentioned = this.mentions.matches(&msg.raw_text);
-                    let suppressed = this.suppress.matches_message(msg);
+                    let mentioned = this.filters.is_mentioned(msg);
+                    let suppressed = this.filters.is_suppressed(msg);
                     let suspicious = model.suspicious_for(msg).map(|m| render::SuspiciousTag {
                         restricted: m.status == bks_platform::SuspiciousStatus::Restricted,
                         detail: m.detail.clone(),
                     });
-                    // Ordinals only need ordering, so the row index strides
-                    // them like the log.
-                    let mut ordinal = ix * crate::ORDINAL_STRIDE;
-                    let row = render::render_message(
+                    let row = render::render_message_plain(
                         msg,
                         render::RowFlags {
                             struck,
@@ -332,8 +236,6 @@ impl SearchView {
                             ..Default::default()
                         },
                         font_size,
-                        &selection,
-                        &mut ordinal,
                         render::RowHandlers::default(),
                     );
                     // An Arc bump (not an id-String clone) identifies the row

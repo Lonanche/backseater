@@ -1684,14 +1684,19 @@ impl Controller {
                     | TwitchCmd::Unblock { .. }
                     | TwitchCmd::Whisper { .. }
             );
-            let is_own_cmd = matches!(
-                cmd,
-                TwitchCmd::Title(_)
-                    | TwitchCmd::Game(_)
-                    | TwitchCmd::Marker(_)
-                    | TwitchCmd::Commercial(_)
-                    | TwitchCmd::Clip
-            );
+            let is_own_cmd = crate::commands::is_broadcaster_only(&name)
+                || matches!(
+                    cmd,
+                    TwitchCmd::Title(_)
+                        | TwitchCmd::Game(_)
+                        | TwitchCmd::Marker(_)
+                        | TwitchCmd::Commercial(_)
+                        | TwitchCmd::Clip
+                        | TwitchCmd::Role { .. }
+                        | TwitchCmd::ListRole(_)
+                        | TwitchCmd::Raid { .. }
+                        | TwitchCmd::Unraid
+                );
             if is_own_cmd && !this.require_own_twitch_channel(&format!("/{name}")) {
                 return;
             }
@@ -2635,5 +2640,38 @@ mod tests {
 
         api_server.await.unwrap();
         broker_server.await.unwrap();
+    }
+
+    #[test]
+    fn broadcaster_only_lookup_matches_twitch_owner_commands_and_aliases() {
+        for cmd in [
+            "title",
+            "game",
+            "category",
+            "marker",
+            "commercial",
+            "clip",
+            "mod",
+            "unmod",
+            "vip",
+            "unvip",
+            "mods",
+            "vips",
+            "raid",
+            "unraid",
+        ] {
+            assert!(
+                crate::commands::is_broadcaster_only(cmd),
+                "/{cmd} must be treated as broadcaster-only"
+            );
+        }
+        for cmd in [
+            "ban", "timeout", "slow", "announce", "shoutout", "color", "w",
+        ] {
+            assert!(
+                !crate::commands::is_broadcaster_only(cmd),
+                "/{cmd} must not require broadcaster ownership"
+            );
+        }
     }
 }

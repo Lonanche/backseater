@@ -1,14 +1,15 @@
-//! App-data persistence: JSON files in the OS config dir
-//! (`<config>/backseater/<name>.json`), generic over the value type + filename,
-//! used for non-secret app data (tabs, settings). **Credentials** go through the
-//! `*_secret` variants instead, which on Windows store the JSON in the OS keyring
-//! (Credential Manager, DPAPI-encrypted at rest — protects tokens in config-dir
-//! backups/synced folders/shared zips, though not against same-user malware; the
-//! entries are visible under Generic Credentials / `cmdkey /list`). If the
-//! keyring errors, the plaintext file path is the fallback so login still works
-//! (a successful save then moves the credentials into the keyring and deletes
-//! the file). Non-Windows platforms keep the plaintext file until they're
-//! ported (matches the app's Windows-first support).
+//! OAuth credential persistence: stores platform credentials in the OS keyring
+//! on Windows (Credential Manager, DPAPI-encrypted at rest — protects tokens in
+//! config-dir backups/synced folders/shared zips, though not against same-user
+//! malware; the entries are visible under Generic Credentials / `cmdkey /list`).
+//! If the keyring errors, a plaintext JSON file in
+//! `<config>/backseater/<name>.json` is the fallback so login still works (a
+//! successful save then moves the credentials into the keyring and deletes the
+//! file). Non-Windows platforms keep the plaintext file until they're ported
+//! (matches the app's Windows-first support).
+//!
+//! Non-secret app persistence (settings, tabs, caches) lives in `crates/app`'s
+//! own `storage` module, not here.
 
 use std::path::PathBuf;
 
@@ -27,58 +28,9 @@ fn path(name: &str) -> anyhow::Result<PathBuf> {
     Ok(dir.join(format!("{name}.json")))
 }
 
-/// The on-disk image cache directory (`<cache>/backseater-cache/images`),
-/// created if needed. Lives in the OS *cache* dir (not config) since it's
-/// regenerable — safe for the OS to clear. Used by the app's persistent
-/// emote-image cache so emotes survive restarts without re-downloading.
-/// ⚠️ NOT `<cache>/backseater`: on Windows the cache dir is `%LocalAppData%`,
-/// so that path is (case-insensitively) the Velopack install root
-/// (`%LocalAppData%\Backseater`) — anything kept there is wiped by
-/// uninstall/repair and clutters the install directory.
-/// The log file a run writes (overwritten each launch): next to the image
-/// cache, outside Velopack's install folder.
-pub fn log_file_path() -> anyhow::Result<PathBuf> {
-    let dir = dirs::cache_dir()
-        .context("no OS cache dir")?
-        .join("backseater-cache");
-    std::fs::create_dir_all(&dir).context("creating cache dir")?;
-    Ok(dir.join("backseater.log"))
-}
-
-pub fn image_cache_dir() -> anyhow::Result<PathBuf> {
-    let dir = dirs::cache_dir()
-        .context("no OS cache dir")?
-        .join("backseater-cache")
-        .join("images");
-    std::fs::create_dir_all(&dir).context("creating image cache dir")?;
-    Ok(dir)
-}
-
-/// Deletes the whole image-cache tree (`<cache>/backseater-cache`). Called by
-/// the app's uninstall hook so removing the app leaves no cache behind (the
-/// cache lives outside the install root, so the uninstaller alone won't).
-pub fn purge_image_cache() {
-    if let Some(dir) = dirs::cache_dir().map(|d| d.join("backseater-cache")) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-/// Saves `creds` to `<config>/backseater/<name>.json`, creating the dir if
-/// needed. Writes via a sibling temp file + rename so a mid-write crash or
-/// power loss cannot truncate/corrupt settings, tabs, or credentials.
-pub fn save<T: Serialize>(name: &str, creds: &T) -> anyhow::Result<()> {
-    let path = path(name)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("creating config dir")?;
-    }
-    let json = serde_json::to_string_pretty(creds)?;
-    write_atomic(&path, json.as_bytes(), false)
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
-/// Like [`save`], but restricts file permissions to owner-only (`0600`) on Unix
-/// for plaintext credential fallbacks.
+/// Writes a plaintext credential fallback to `<config>/backseater/<name>.json`
+/// via a sibling temp file + rename, restricting permissions to owner-only
+/// (`0600`) on Unix.
 fn save_plaintext_secret<T: Serialize>(name: &str, creds: &T) -> anyhow::Result<()> {
     let path = path(name)?;
     if let Some(parent) = path.parent() {
@@ -125,37 +77,26 @@ fn write_atomic(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::
     Ok(())
 }
 
-/// Renames a corrupt `<config>/backseater/<name>.json` aside to `<name>.json.corrupt`
-/// so a subsequent default save doesn't permanently destroy the user's file.
-pub fn backup_corrupt(name: &str) {
-    let Ok(src) = path(name) else { return };
-    if !src.exists() {
-        return;
-    }
-    let mut dst_name = src.as_os_str().to_os_string();
-    dst_name.push(".corrupt");
-    let dst = PathBuf::from(dst_name);
-    if let Err(err) = std::fs::rename(&src, &dst) {
-        tracing::warn!("could not back up corrupt {}: {err:#}", src.display());
-    } else {
-        tracing::warn!("backed up corrupt {} to {}", src.display(), dst.display());
-    }
+/// Loads a legacy/fallback plaintext credential file from
+/// `<config>/backseater/<name>.json`, or `None` if it does not exist yet.
+fn load<T: DeserializeOwned>(name: &str) -> anyhow::Result<Option<T>> {
+    let path = path(name)?;
+    load_path(&path)
 }
 
-/// Loads saved credentials, or `None` if there are none yet.
-pub fn load<T: DeserializeOwned>(name: &str) -> anyhow::Result<Option<T>> {
-    let path = path(name)?;
-    match std::fs::read_to_string(&path) {
+fn load_path<T: DeserializeOwned>(path: &std::path::Path) -> anyhow::Result<Option<T>> {
+    match std::fs::read_to_string(path) {
         Ok(json) => Ok(Some(
-            serde_json::from_str(&json).context("parsing saved credentials")?,
+            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?,
         )),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
 
-/// Removes saved credentials (logout). Succeeds if there were none.
-pub fn clear(name: &str) -> anyhow::Result<()> {
+/// Removes a legacy/fallback plaintext credential file
+/// (`<config>/backseater/<name>.json`). Succeeds if it did not exist.
+fn clear(name: &str) -> anyhow::Result<()> {
     let path = path(name)?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -216,7 +157,8 @@ pub fn load_secret<T: DeserializeOwned>(name: &str) -> anyhow::Result<Option<T>>
         match entry.get_password() {
             Ok(json) => {
                 return Ok(Some(
-                    serde_json::from_str(&json).context("parsing saved credentials")?,
+                    serde_json::from_str(&json)
+                        .with_context(|| format!("parsing saved credentials ({name})"))?,
                 ));
             }
             Err(keyring::Error::NoEntry) => {}
@@ -267,6 +209,39 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_path_reports_actual_filename_on_parse_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "bks-auth-load-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert_eq!(load_path::<serde_json::Value>(&missing).unwrap(), None);
+
+        let valid = dir.join("tabs.json");
+        std::fs::write(&valid, r#"{"active":1}"#).unwrap();
+        assert_eq!(
+            load_path::<serde_json::Value>(&valid).unwrap(),
+            Some(serde_json::json!({"active": 1}))
+        );
+
+        let corrupt = dir.join("settings.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        let err = load_path::<serde_json::Value>(&corrupt).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("settings.json"), "got: {msg}");
+        assert!(msg.contains("parsing "), "got: {msg}");
+        assert!(!msg.contains("saved credentials"), "got: {msg}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

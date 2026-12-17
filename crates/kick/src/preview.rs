@@ -27,7 +27,7 @@ impl LinkPreviewProvider for KickClipPreviewProvider {
         "kick-clip"
     }
 
-    fn match_url(&self, url: &str) -> Option<PreviewTarget> {
+    fn match_url(&self, url: &bks_preview::Url) -> Option<PreviewTarget> {
         clip_id(url).map(|id| PreviewTarget {
             id,
             kind: PreviewKind::Clip,
@@ -88,8 +88,7 @@ impl LinkPreviewProvider for KickClipPreviewProvider {
 /// Extracts a Kick clip id from the clip URL forms, or `None` if not one. Handles
 /// `kick.com/<channel>/clips/<id>` and `kick.com/<channel>?clip=<id>` (the two
 /// forms the site produces). A Kick clip id looks like `clip_XXXXXXXX`.
-fn clip_id(url: &str) -> Option<String> {
-    let url = bks_preview::web_url(url)?;
+fn clip_id(url: &bks_preview::Url) -> Option<String> {
     if !matches!(url.host_str()?, "kick.com" | "www.kick.com") {
         return None;
     }
@@ -200,6 +199,10 @@ mod tests {
         KickClipPreviewProvider::new()
     }
 
+    fn match_str(p: &KickClipPreviewProvider, raw: &str) -> Option<PreviewTarget> {
+        bks_preview::web_url(raw).and_then(|url| p.match_url(&url))
+    }
+
     #[test]
     fn rejects_spoofed_hosts_and_non_web_links() {
         let provider = KickClipPreviewProvider::new();
@@ -211,7 +214,7 @@ mod tests {
             "https://kick.com/user?notclip=clip_123",
         ] {
             assert!(
-                provider.match_url(url).is_none(),
+                match_str(&provider, url).is_none(),
                 "unexpected preview for {url}"
             );
         }
@@ -221,13 +224,13 @@ mod tests {
     fn matches_clip_url_forms() {
         let p = provider();
         assert_eq!(
-            p.match_url("https://kick.com/somestreamer/clips/clip_01ABCDEF")
+            match_str(&p, "https://kick.com/somestreamer/clips/clip_01ABCDEF")
                 .map(|t| t.id)
                 .as_deref(),
             Some("clip_01ABCDEF")
         );
         assert_eq!(
-            p.match_url("https://kick.com/somestreamer?clip=clip_01ABCDEF")
+            match_str(&p, "https://kick.com/somestreamer?clip=clip_01ABCDEF")
                 .map(|t| t.id)
                 .as_deref(),
             Some("clip_01ABCDEF")
@@ -238,11 +241,11 @@ mod tests {
     fn does_not_match_non_clip_or_other_hosts() {
         let p = provider();
         // A plain channel page is not a clip.
-        assert!(p.match_url("https://kick.com/somestreamer").is_none());
+        assert!(match_str(&p, "https://kick.com/somestreamer").is_none());
         // A `/clips/` path on another host isn't Kick's.
-        assert!(p.match_url("https://example.com/clips/whatever").is_none());
+        assert!(match_str(&p, "https://example.com/clips/whatever").is_none());
         // Other platforms' links are their providers' job.
-        assert!(p.match_url("https://clips.twitch.tv/SomeSlug").is_none());
+        assert!(match_str(&p, "https://clips.twitch.tv/SomeSlug").is_none());
     }
 
     #[test]

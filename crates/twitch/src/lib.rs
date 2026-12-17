@@ -2,12 +2,14 @@
 //! IRC, and moderation via Helix REST ([`TwitchActions`]).
 
 mod actions;
+mod activities;
 mod badges;
 mod builder;
 mod cheers;
 mod connector;
 mod eventsub;
 mod eventsub_manager;
+mod fragments;
 mod helix;
 mod history;
 mod http;

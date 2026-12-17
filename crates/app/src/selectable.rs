@@ -16,7 +16,6 @@
 //! buffer simply drop out, truncating the selection harmlessly).
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -58,6 +57,9 @@ fn selection_border() -> Hsla {
 /// hit-test mouse positions and read back selected text.
 struct TokenInfo {
     kind: TokenKind,
+    /// Cached on-screen bounds captured at registration time so `hit()` can
+    /// Y-band-filter sequentially over plain floats without touching `TextLayout`.
+    bounds: Bounds<Pixels>,
     /// Copy text: the run's text for a text token, the emote name for an image.
     text: SharedString,
     /// True for the first token of a message, so copied text gets a newline
@@ -75,13 +77,6 @@ enum TokenKind {
 }
 
 impl TokenInfo {
-    fn bounds(&self) -> Bounds<Pixels> {
-        match &self.kind {
-            TokenKind::Text(layout) => layout.bounds(),
-            TokenKind::Image(bounds) => *bounds,
-        }
-    }
-
     /// The byte offset within this token nearest to `point`. Text tokens defer to
     /// their layout; image tokens snap to 0 (left of center) or full length.
     fn index_for_position(&self, point: Point<Pixels>) -> usize {
@@ -103,7 +98,7 @@ impl TokenInfo {
 /// A selection endpoint: a token's document-order `ordinal` plus a byte offset
 /// into that token's text. Ordered first by ordinal, then by byte, so comparing
 /// two endpoints gives their document order directly.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Endpoint {
     ordinal: usize,
     byte: usize,
@@ -114,18 +109,116 @@ struct Endpoint {
 #[derive(Clone, Default)]
 pub struct Selection(Rc<RefCell<SelectionInner>>);
 
-#[derive(Default)]
 struct SelectionInner {
     /// Where the drag started, and where it currently is. `None` until a drag.
     anchor: Option<Endpoint>,
     cursor: Option<Endpoint>,
     /// True between mouse-down and mouse-up.
     selecting: bool,
-    /// Tokens laid out this frame, keyed by ordinal. Rebuilt every paint.
-    tokens: BTreeMap<usize, TokenInfo>,
+    /// Tokens laid out this frame, stored in a capacity-reusing `Vec` cleared on
+    /// [`Selection::begin_frame`] without freeing heap memory. Because
+    /// [`SelectableImage`] registers during `prepaint` and [`SelectableText`]
+    /// registers during `paint`, insertions can arrive out of ordinal order;
+    /// [`Self::ensure_sorted`] restores strict ascending ordinal order lazily
+    /// before lookup/copy/hit-testing.
+    tokens: Vec<(usize, TokenInfo)>,
+    /// True when `tokens` is strictly sorted by ascending ordinal with no duplicates.
+    sorted: bool,
     /// The link currently under the cursor (its shared id), so every piece of a
     /// wrapped link underlines together. `None` when no link is hovered.
     hovered_link: Option<u64>,
+}
+
+impl Default for SelectionInner {
+    fn default() -> Self {
+        Self {
+            anchor: None,
+            cursor: None,
+            selecting: false,
+            tokens: Vec::new(),
+            sorted: true,
+            hovered_link: None,
+        }
+    }
+}
+
+impl SelectionInner {
+    /// Sorts `tokens` by ascending ordinal (deduplicating repeated ordinals by
+    /// keeping the latest registration) when out-of-order registrations arrived.
+    fn ensure_sorted(&mut self) {
+        if self.sorted {
+            return;
+        }
+        // Stable sort preserves registration order among duplicate ordinals so
+        // the latest registration for any ordinal sits last.
+        self.tokens.sort_by_key(|(ord, _)| *ord);
+        let len = self.tokens.len();
+        if len > 1 {
+            let mut write = 0;
+            for read in 0..len {
+                if read + 1 < len && self.tokens[read].0 == self.tokens[read + 1].0 {
+                    continue;
+                }
+                if write != read {
+                    self.tokens.swap(write, read);
+                }
+                write += 1;
+            }
+            self.tokens.truncate(write);
+        }
+        self.sorted = true;
+    }
+
+    #[cfg(test)]
+    fn token_by_ordinal(&mut self, ordinal: usize) -> Option<&TokenInfo> {
+        self.ensure_sorted();
+        let idx = self
+            .tokens
+            .binary_search_by_key(&ordinal, |(ord, _)| *ord)
+            .ok()?;
+        Some(&self.tokens[idx].1)
+    }
+
+    /// Hit-tests `point` against registered tokens using Y-band filtering:
+    /// tokens whose vertical span covers `point.y` are considered first by
+    /// horizontal distance (returning immediately on an exact interior hit and
+    /// skipping tokens on other rows). Falls back to closest Manhattan distance
+    /// only when `point.y` lies in a vertical gap outside every token's Y-band.
+    fn hit(&mut self, point: Point<Pixels>) -> Option<Endpoint> {
+        self.ensure_sorted();
+        let mut best_in_band: Option<(usize, f32)> = None;
+        let mut best_fallback: Option<(usize, f32)> = None;
+
+        for (idx, (_, info)) in self.tokens.iter().enumerate() {
+            let bounds = info.bounds;
+            if point.y >= bounds.top() && point.y <= bounds.bottom() {
+                let dx = f32::from(
+                    (bounds.left() - point.x)
+                        .max(point.x - bounds.right())
+                        .max(px(0.)),
+                );
+                if dx == 0.0 {
+                    best_in_band = Some((idx, 0.0));
+                    break;
+                }
+                if best_in_band.is_none_or(|(_, best_dx)| dx < best_dx) {
+                    best_in_band = Some((idx, dx));
+                }
+            } else if best_in_band.is_none() {
+                let dist = distance_to_bounds(bounds, point);
+                if best_fallback.is_none_or(|(_, best_d)| dist < best_d) {
+                    best_fallback = Some((idx, dist));
+                }
+            }
+        }
+
+        let (winner_idx, _) = best_in_band.or(best_fallback)?;
+        let (ordinal, ref info) = self.tokens[winner_idx];
+        Some(Endpoint {
+            ordinal,
+            byte: info.index_for_position(point),
+        })
+    }
 }
 
 impl Selection {
@@ -133,10 +226,13 @@ impl Selection {
         Self::default()
     }
 
-    /// Clears the per-frame token registry. The view calls this at the start of
-    /// each render so stale (scrolled-away) tokens don't linger.
+    /// Clears the per-frame token registry while retaining its allocated buffer
+    /// capacity. The view calls this at the start of each render so stale
+    /// (scrolled-away) tokens don't linger.
     pub fn begin_frame(&self) {
-        self.0.borrow_mut().tokens.clear();
+        let mut inner = self.0.borrow_mut();
+        inner.tokens.clear();
+        inner.sorted = true;
     }
 
     /// Records a text token's laid-out layout for this frame.
@@ -147,24 +243,40 @@ impl Selection {
         text: SharedString,
         starts_row: bool,
     ) {
-        self.register(ordinal, TokenKind::Text(layout), text, starts_row);
+        let bounds = layout.bounds();
+        self.register(ordinal, TokenKind::Text(layout), bounds, text, starts_row);
     }
 
     /// Records an image token (emote) and its bounds for this frame; selecting it
     /// contributes `text` (the emote name) to a copy.
     fn register_image(&self, ordinal: usize, bounds: Bounds<Pixels>, text: SharedString) {
-        self.register(ordinal, TokenKind::Image(bounds), text, false);
+        self.register(ordinal, TokenKind::Image(bounds), bounds, text, false);
     }
 
-    fn register(&self, ordinal: usize, kind: TokenKind, text: SharedString, starts_row: bool) {
-        self.0.borrow_mut().tokens.insert(
-            ordinal,
-            TokenInfo {
-                kind,
-                text,
-                starts_row,
-            },
-        );
+    fn register(
+        &self,
+        ordinal: usize,
+        kind: TokenKind,
+        bounds: Bounds<Pixels>,
+        text: SharedString,
+        starts_row: bool,
+    ) {
+        let mut inner = self.0.borrow_mut();
+        let info = TokenInfo {
+            kind,
+            bounds,
+            text,
+            starts_row,
+        };
+        if let Some((last_ord, last_info)) = inner.tokens.last_mut() {
+            if ordinal < *last_ord {
+                inner.sorted = false;
+            } else if ordinal == *last_ord {
+                *last_info = info;
+                return;
+            }
+        }
+        inner.tokens.push((ordinal, info));
     }
 
     /// Whether there is a non-empty selection.
@@ -201,27 +313,46 @@ impl Selection {
         Some(if a < c { (a, c) } else { (c, a) })
     }
 
-    /// The selected byte range within the token at `ordinal`, if any part of it
-    /// is selected. Used by that token to paint its highlight.
-    fn range_for(&self, ordinal: usize) -> Option<Range<usize>> {
+    /// The selected byte range within the token at `ordinal` given its `text`,
+    /// computed in O(1) without sorting or searching the token registry during
+    /// paint.
+    fn range_for_text(&self, ordinal: usize, text: &str) -> Option<Range<usize>> {
         let inner = self.0.borrow();
         let (start, end) = Self::ordered(&inner)?;
-        let text = inner.tokens.get(&ordinal)?.text.as_ref();
         let (from, to) = token_span(ordinal, start, end, text)?;
         (from < to).then_some(from..to)
     }
 
-    /// Whether the token at `ordinal` is (wholly or partly) within the selection.
-    /// Used by image tokens, which highlight as a whole rather than per byte.
-    fn is_selected(&self, ordinal: usize) -> bool {
+    /// Whether an image token at `ordinal` with copy text `text` is selected,
+    /// computed in O(1) without sorting or searching the registry during paint.
+    fn is_selected_text(&self, ordinal: usize, text: &str) -> bool {
         let inner = self.0.borrow();
         let Some((start, end)) = Self::ordered(&inner) else {
             return false;
         };
-        let Some(text) = inner.tokens.get(&ordinal).map(|t| t.text.as_ref()) else {
+        token_span(ordinal, start, end, text).is_some_and(|(from, to)| from < to)
+    }
+
+    /// The selected byte range within the registered token at `ordinal`.
+    #[cfg(test)]
+    fn range_for(&self, ordinal: usize) -> Option<Range<usize>> {
+        let mut inner = self.0.borrow_mut();
+        let (start, end) = Self::ordered(&inner)?;
+        let text = inner.token_by_ordinal(ordinal)?.text.as_ref();
+        let (from, to) = token_span(ordinal, start, end, text)?;
+        (from < to).then_some(from..to)
+    }
+
+    /// Whether the registered token at `ordinal` is selected.
+    #[cfg(test)]
+    fn is_selected(&self, ordinal: usize) -> bool {
+        let mut inner = self.0.borrow_mut();
+        let Some((start, end)) = Self::ordered(&inner) else {
             return false;
         };
-        // Any non-empty span means the (all-or-nothing) image is selected.
+        let Some(text) = inner.token_by_ordinal(ordinal).map(|t| t.text.as_ref()) else {
+            return false;
+        };
         token_span(ordinal, start, end, text).is_some_and(|(from, to)| from < to)
     }
 
@@ -265,25 +396,16 @@ impl Selection {
         }
     }
 
-    /// Hit-tests a window point to the nearest endpoint. Prefers a token whose
-    /// bounds contain the point; otherwise picks the closest. `None` if no tokens
-    /// are laid out.
+    /// Hit-tests a window point to the nearest endpoint.
+    #[cfg(test)]
     fn hit(&self, point: Point<Pixels>) -> Option<Endpoint> {
-        let inner = self.0.borrow();
-        let (&ordinal, info) = inner.tokens.iter().min_by(|a, b| {
-            distance_to_bounds(a.1.bounds(), point)
-                .total_cmp(&distance_to_bounds(b.1.bounds(), point))
-        })?;
-        Some(Endpoint {
-            ordinal,
-            byte: info.index_for_position(point),
-        })
+        self.0.borrow_mut().hit(point)
     }
 
     /// Begins a selection at `point` (mouse down). Clears any prior selection.
     pub fn start(&self, point: Point<Pixels>) {
-        let endpoint = self.hit(point);
         let mut inner = self.0.borrow_mut();
+        let endpoint = inner.hit(point);
         inner.anchor = endpoint;
         inner.cursor = endpoint;
         inner.selecting = true;
@@ -292,11 +414,11 @@ impl Selection {
     /// Extends the selection to `point` (mouse move while dragging). Returns
     /// whether the cursor moved (so the view can avoid redundant repaints).
     pub fn extend(&self, point: Point<Pixels>) -> bool {
-        if !self.0.borrow().selecting {
+        let mut inner = self.0.borrow_mut();
+        if !inner.selecting {
             return false;
         }
-        let endpoint = self.hit(point);
-        let mut inner = self.0.borrow_mut();
+        let endpoint = inner.hit(point);
         if inner.cursor != endpoint {
             inner.cursor = endpoint;
             true
@@ -318,14 +440,18 @@ impl Selection {
     /// are sliced to their selected byte ranges, middle tokens taken whole, with
     /// a newline inserted between messages (at each row-starting token).
     pub fn selected_text(&self) -> String {
-        let inner = self.0.borrow();
+        let mut inner = self.0.borrow_mut();
         let Some((start, end)) = Self::ordered(&inner) else {
             return String::new();
         };
-        let tokens = inner
+        inner.ensure_sorted();
+        let start_idx = inner
             .tokens
-            .range(start.ordinal..=end.ordinal)
-            .map(|(&ord, info)| (ord, info.text.as_ref(), info.starts_row));
+            .partition_point(|(ord, _)| *ord < start.ordinal);
+        let tokens = inner.tokens[start_idx..]
+            .iter()
+            .take_while(|(ord, _)| *ord <= end.ordinal)
+            .map(|(ord, info)| (*ord, info.text.as_ref(), info.starts_row));
         assemble_selection(tokens, start, end)
     }
 }
@@ -515,7 +641,7 @@ impl Element for SelectableText {
         );
 
         // Paint the highlight behind the selected sub-range, if any.
-        if let Some(range) = self.selection.range_for(self.ordinal) {
+        if let Some(range) = self.selection.range_for_text(self.ordinal, &self.text) {
             paint_highlight(&layout, &self.text, range, window);
         }
 
@@ -601,7 +727,7 @@ impl Element for SelectableImage {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let selected = self.selection.is_selected(self.ordinal);
+        let selected = self.selection.is_selected_text(self.ordinal, &self.name);
         let framed = if selected {
             // Inflate the bounds a touch so a blue frame + margin shows around
             // the emote (drawn behind it, then a wash drawn over it below).
@@ -704,10 +830,18 @@ fn next_boundary(text: &str, idx: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Endpoint, assemble_selection};
+    use super::{Endpoint, Selection, TokenKind, assemble_selection};
+    use gpui::{Bounds, SharedString, point, px, size};
 
     fn at(ordinal: usize, byte: usize) -> Endpoint {
         Endpoint { ordinal, byte }
+    }
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<gpui::Pixels> {
+        Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }
     }
 
     /// Assembles a selection over `(ordinal, text, starts_row)` tokens.
@@ -778,5 +912,123 @@ mod tests {
         assert_eq!(select(&t, at(0, 1), at(0, 5)), "😀");
         assert_eq!(select(&t, at(0, 2), at(0, 6)), "😀");
         assert_eq!(select(&t, at(0, 5), at(0, 8)), "日");
+    }
+
+    #[test]
+    fn non_monotonic_registration_sorts_deduplicates_and_reuses_capacity() {
+        let sel = Selection::new();
+        sel.begin_frame();
+        // Simulate SelectableImage registering during prepaint BEFORE lower-ordinal
+        // text tokens register during paint.
+        let b_emote0 = rect(60., 0., 24., 20.);
+        let b_emote1 = rect(50., 24., 24., 20.);
+        sel.register_image(2, b_emote0, SharedString::from("Kappa"));
+        sel.register_image(1001, b_emote1, SharedString::from("LUL"));
+
+        // Now paint-phase tokens arrive with lower and interleaved ordinals.
+        let b0 = rect(0., 0., 40., 20.);
+        let b1 = rect(40., 0., 20., 20.);
+        let b3 = rect(84., 0., 30., 20.);
+        let b1000 = rect(0., 24., 50., 20.);
+        sel.register(
+            0,
+            TokenKind::Image(b0),
+            b0,
+            SharedString::from("alice:"),
+            true,
+        );
+        sel.register(
+            1,
+            TokenKind::Image(b1),
+            b1,
+            SharedString::from(" hi "),
+            false,
+        );
+        sel.register(
+            3,
+            TokenKind::Image(b3),
+            b3,
+            SharedString::from(" old"),
+            false,
+        );
+        // Re-register ordinal 3 out of order to verify latest registration wins.
+        sel.register(
+            3,
+            TokenKind::Image(b3),
+            b3,
+            SharedString::from(" yo"),
+            false,
+        );
+        sel.register(
+            1000,
+            TokenKind::Image(b1000),
+            b1000,
+            SharedString::from("bob: "),
+            true,
+        );
+
+        // Drag from left of row 0 ordinal 0 to right of row 1 ordinal 1001.
+        sel.start(point(px(2.), px(10.)));
+        assert!(sel.extend(point(px(70.), px(34.))));
+        sel.finish();
+
+        assert!(sel.is_selected(2));
+        assert_eq!(sel.range_for(0), Some(0..6));
+        assert_eq!(sel.selected_text(), "alice: hi Kappa yo\nbob: LUL");
+
+        // begin_frame clears tokens while retaining heap capacity.
+        let cap_before = sel.0.borrow().tokens.capacity();
+        assert!(cap_before >= 6);
+        sel.begin_frame();
+        assert!(sel.0.borrow().tokens.is_empty());
+        assert_eq!(sel.0.borrow().tokens.capacity(), cap_before);
+    }
+
+    #[test]
+    fn hit_uses_y_band_filtering_and_gap_fallback() {
+        let sel = Selection::new();
+        sel.begin_frame();
+        assert_eq!(sel.hit(point(px(10.), px(10.))), None);
+
+        // Row 0 (y=0..20): short message ending at x=40.
+        let row0_tok = rect(0., 0., 40., 20.);
+        // Row 1 (y=24..44): long message extending to x=300.
+        let row1_tok0 = rect(0., 24., 100., 20.);
+        let row1_tok1 = rect(100., 24., 200., 20.);
+
+        sel.register(
+            0,
+            TokenKind::Image(row0_tok),
+            row0_tok,
+            SharedString::from("hi"),
+            true,
+        );
+        sel.register(
+            1000,
+            TokenKind::Image(row1_tok0),
+            row1_tok0,
+            SharedString::from("longer"),
+            true,
+        );
+        sel.register(
+            1001,
+            TokenKind::Image(row1_tok1),
+            row1_tok1,
+            SharedString::from("second"),
+            false,
+        );
+
+        // Exact interior hit on row 1's second token (left half -> byte 0, right half -> len).
+        assert_eq!(sel.hit(point(px(120.), px(30.))), Some(at(1001, 0)));
+        assert_eq!(sel.hit(point(px(260.), px(30.))), Some(at(1001, 6)));
+
+        // Cursor to the right of short row 0 (x=250, y=10) is inside row 0's Y-band:
+        // Y-band filtering must pick row 0's token (end of line 0) rather than jumping
+        // down to row 1's wider token below it.
+        assert_eq!(sel.hit(point(px(250.), px(10.))), Some(at(0, 2)));
+
+        // Cursor in the 4px vertical gap between row 0 and row 1 (y=22): falls back
+        // to closest token by Manhattan distance (row 1's tok1 directly below x=150).
+        assert_eq!(sel.hit(point(px(150.), px(22.))), Some(at(1001, 0)));
     }
 }

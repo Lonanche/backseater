@@ -206,7 +206,7 @@ pub(crate) fn record_outgoing(peer_login: String, peer_name: String, text: Strin
 /// `smol` receiver for the UI task. Automatically re-subscribes on Twitch
 /// login/logout/permission changes.
 pub(crate) fn start_bridge(session: Session) -> smol::channel::Receiver<WhisperFeedEvent> {
-    let (tx, rx) = smol::channel::unbounded();
+    let (tx, rx) = smol::channel::bounded(256);
     *OUTGOING_TX.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(tx.clone());
     crate::bridge::runtime().spawn(async move {
         let mut login_rx = session.subscribe();

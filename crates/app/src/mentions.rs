@@ -16,7 +16,7 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::{ActiveTheme, v_flex};
 
 use crate::chatview::ChatView;
-use crate::{render, selectable};
+use crate::render;
 
 /// How many mentions the shared feed keeps; the oldest drop past this.
 const MAX_MENTIONS: usize = 300;
@@ -91,6 +91,22 @@ impl MentionStore {
         cx.notify();
     }
 
+    /// Looks up a mention entry by `seq` in O(1) using `index_hint`, falling
+    /// back to O(log N) binary search on the strictly increasing `seq` order
+    /// if a concurrent push/trim shifted indices between render and prepaint.
+    fn entry_by_seq_hint(&self, seq: u64, index_hint: usize) -> Option<&MentionEntry> {
+        if let Some((s, entry)) = self.entries.get(index_hint)
+            && *s == seq
+        {
+            return Some(entry);
+        }
+        self.entries
+            .binary_search_by_key(&seq, |(s, _)| *s)
+            .ok()
+            .and_then(|ix| self.entries.get(ix))
+            .map(|(_, entry)| entry)
+    }
+
     /// Drops a closed tab's mentions so the feed doesn't offer dead jumps.
     pub fn remove_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let before = self.entries.len();
@@ -151,6 +167,11 @@ pub fn list_body(
 pub struct FeedList {
     state: ListState,
     keys: Vec<u64>,
+    /// Shared `(seq, store_entry_index)` snapshot rebuilt only when the store
+    /// or block-list generation changes — cloned into the virtualized list via
+    /// an O(1) `Rc::clone` instead of cloning `Vec<u64>` every render, and used
+    /// for O(1) direct index lookup into `MentionStore::entries`.
+    rows: std::rc::Rc<[(u64, usize)]>,
     generation: Option<u64>,
     block_generation: u64,
     font_size: f32,
@@ -161,6 +182,7 @@ impl Default for FeedList {
         Self {
             state: list_state(),
             keys: Vec::new(),
+            rows: std::rc::Rc::from([]),
             generation: None,
             block_generation: 0,
             font_size: 0.,
@@ -182,20 +204,23 @@ impl FeedList {
         let model = store.read(cx);
         let block_gen = crate::session::twitch_block_generation();
         if self.generation != Some(model.generation) || self.block_generation != block_gen {
-            let keys = model
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    !(entry.msg.platform == bks_core::Platform::Twitch
-                        && crate::session::is_twitch_blocked(
-                            &entry.msg.author.user_id,
-                            &entry.msg.author.login,
-                        ))
-                })
-                .map(|(seq, _)| *seq)
-                .collect::<Vec<_>>();
+            let mut keys = Vec::with_capacity(model.entries.len());
+            let mut rows = Vec::with_capacity(model.entries.len());
+            for (entry_ix, (seq, entry)) in model.entries.iter().enumerate() {
+                if entry.msg.platform == bks_core::Platform::Twitch
+                    && crate::session::is_twitch_blocked(
+                        &entry.msg.author.user_id,
+                        &entry.msg.author.login,
+                    )
+                {
+                    continue;
+                }
+                keys.push(*seq);
+                rows.push((*seq, entry_ix));
+            }
             sync_list(&self.state, &self.keys, &keys);
             self.keys = keys;
+            self.rows = std::rc::Rc::from(rows);
             self.generation = Some(model.generation);
             self.block_generation = block_gen;
         }
@@ -203,7 +228,7 @@ impl FeedList {
             self.font_size = font_size;
             self.state.remeasure();
         }
-        if self.keys.is_empty() {
+        if self.rows.is_empty() {
             return div()
                 .px_3()
                 .py_2()
@@ -213,20 +238,19 @@ impl FeedList {
                 .into_any_element();
         }
         let store = store.clone();
-        let keys = self.keys.clone();
-        let selection = selectable::Selection::new();
+        let rows = std::rc::Rc::clone(&self.rows);
         let content = list(self.state.clone(), move |ix, _, cx| {
-            let Some(&seq) = keys.get(ix) else {
+            let Some(&(seq, entry_ix)) = rows.get(ix) else {
                 return div().into_any_element();
             };
             let store_ref = store.read(cx);
-            let Some((_, entry)) = store_ref.entries.iter().find(|(s, _)| *s == seq) else {
+            let Some(entry) = store_ref.entry_by_seq_hint(seq, entry_ix) else {
                 return div().into_any_element();
             };
             div()
                 .px(px(6.))
                 .pb_1()
-                .child(feed_row(entry, &store, &selection, ix, font_size, cx))
+                .child(feed_row(entry, &store, ix, font_size, cx))
                 .into_any_element()
         })
         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
@@ -247,12 +271,10 @@ impl FeedList {
 fn feed_row(
     entry: &MentionEntry,
     store: &Entity<MentionStore>,
-    selection: &selectable::Selection,
     ix: usize,
     font_size: f32,
     cx: &App,
 ) -> gpui::AnyElement {
-    let mut ordinal = 0;
     let name_click: render::NameClick = {
         let view = entry.view.clone();
         let platform = entry.msg.platform;
@@ -276,7 +298,7 @@ fn feed_row(
             });
         })
     };
-    let row = render::render_message(
+    let row = render::render_message_plain(
         &entry.msg,
         render::RowFlags {
             struck: false,
@@ -285,8 +307,6 @@ fn feed_row(
             ..Default::default()
         },
         font_size,
-        selection,
-        &mut ordinal,
         render::RowHandlers {
             name_click: Some(name_click),
             mention_click: Some(mention_click),
@@ -341,5 +361,45 @@ mod tests {
         assert_eq!(state.logical_scroll_top().item_ix, 1);
         assert_eq!(state.logical_scroll_top().offset_in_item, px(7.));
         assert!(!state.is_following_tail());
+    }
+
+    #[test]
+    fn entry_by_seq_hint_finds_direct_and_shifted_entries() {
+        let make_entry = |id: &str| MentionEntry {
+            tab_id: 1,
+            source: "chan".into(),
+            view: WeakEntity::new_invalid(),
+            msg: std::sync::Arc::new(Message {
+                id: id.into(),
+                platform: bks_core::Platform::Twitch,
+                channel: "chan".into(),
+                timestamp: chrono::Utc::now(),
+                author: bks_core::Author::default(),
+                raw_text: id.into(),
+                elements: Vec::new(),
+                reply: None,
+                first_message: false,
+                returning_chatter: false,
+                is_action: false,
+                highlighted: false,
+                historical: false,
+                reward_id: None,
+                effect: None,
+                source: None,
+            }),
+            sound: false,
+        };
+        let mut store = MentionStore::default();
+        for seq in [10u64, 20, 30, 40] {
+            store
+                .entries
+                .push_back((seq, make_entry(&format!("m{seq}"))));
+        }
+        // Exact O(1) hint hit.
+        assert_eq!(store.entry_by_seq_hint(30, 2).unwrap().msg.id, "m30");
+        // Stale hint after a front trim still resolves via binary search on `seq`.
+        store.entries.pop_front();
+        assert_eq!(store.entry_by_seq_hint(30, 2).unwrap().msg.id, "m30");
+        assert!(store.entry_by_seq_hint(10, 0).is_none());
     }
 }

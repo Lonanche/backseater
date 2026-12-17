@@ -531,7 +531,7 @@ fn youtube_label(source: &str) -> String {
 /// file doesn't parse — rapid development, no format migration). A missing or
 /// broken layout is repaired to the plain single-chat default.
 pub fn load() -> Vec<TabConfig> {
-    match bks_auth::store::load::<Vec<TabConfig>>(STORE_NAME) {
+    match crate::storage::load::<Vec<TabConfig>>(STORE_NAME) {
         Ok(Some(mut tabs)) if !tabs.is_empty() => {
             for tab in &mut tabs {
                 tab.layout.sanitize();
@@ -541,15 +541,16 @@ pub fn load() -> Vec<TabConfig> {
         Ok(_) => vec![TabConfig::empty()],
         Err(err) => {
             tracing::warn!("failed to load tabs ({err:#}); backing up and resetting to default");
-            bks_auth::store::backup_corrupt(STORE_NAME);
+            crate::storage::backup_corrupt(STORE_NAME);
             vec![TabConfig::empty()]
         }
     }
 }
 
-/// Persists the tab list, logging on failure (not fatal to the UI).
+/// Persists the tab list asynchronously via the coalesced background writer,
+/// logging on serialization failure (not fatal to the UI).
 pub fn save(tabs: &[TabConfig]) {
-    if let Err(err) = bks_auth::store::save(STORE_NAME, &tabs.to_vec()) {
+    if let Err(err) = crate::storage::save_async(STORE_NAME, &tabs) {
         tracing::warn!("failed to save tabs: {err:#}");
     }
 }
@@ -561,15 +562,16 @@ pub fn load_active(tab_count: usize) -> usize {
     if tab_count == 0 {
         return 0;
     }
-    match bks_auth::store::load::<usize>(ACTIVE_STORE_NAME) {
+    match crate::storage::load::<usize>(ACTIVE_STORE_NAME) {
         Ok(Some(ix)) => ix.min(tab_count - 1),
         _ => 0,
     }
 }
 
-/// Persists the active-tab index, logging on failure (not fatal to the UI).
+/// Persists the active-tab index asynchronously via the coalesced background
+/// writer, logging on serialization failure (not fatal to the UI).
 pub fn save_active(ix: usize) {
-    if let Err(err) = bks_auth::store::save(ACTIVE_STORE_NAME, &ix) {
+    if let Err(err) = crate::storage::save_async(ACTIVE_STORE_NAME, &ix) {
         tracing::warn!("failed to save active tab: {err:#}");
     }
 }

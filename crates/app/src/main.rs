@@ -32,6 +32,7 @@ mod settings_ui;
 mod sound;
 mod source_hub;
 mod stale_hover;
+mod storage;
 mod streamer_mode;
 mod tabs;
 mod thread;
@@ -120,6 +121,9 @@ struct TabEntry {
     /// Keeps the [`SettingsRequested`](chatview::SettingsRequested)
     /// subscription (an empty tab's "Choose channels" button) alive.
     _settings_sub: gpui::Subscription,
+    /// Keeps the [`LayoutChanged`](chatview::LayoutChanged) subscription
+    /// (view-side divider drag / panel move / remove → debounced persist) alive.
+    _layout_sub: gpui::Subscription,
 }
 
 /// Compiles mention terms into a matcher with the per-term mute flags applied
@@ -246,12 +250,9 @@ pub(crate) struct BackseaterApp {
     settings: Settings,
     #[cfg(test)]
     persistence_enabled: bool,
-    /// The open settings child window, if any: its OS window handle plus which
-    /// panel it shows (app-wide settings or a specific tab's settings).
-    settings_window: Option<(AnyWindowHandle, Panel)>,
-    settings_view: Option<WeakEntity<SettingsView>>,
-    settings_opening: bool,
-    pending_settings_panel: Option<Panel>,
+    /// The open settings child window, if any (app-wide settings or a specific
+    /// tab's settings).
+    settings_window: child_window::ChildWindowSlot<SettingsView, Panel>,
     /// The main window, where tabs live: child windows position themselves near
     /// it, and tab rebuilds bind their views to it (not to the settings window
     /// the rebuild was triggered from).
@@ -393,9 +394,6 @@ impl BackseaterApp {
             .chain(state.youtube)
             .chain(settings.custom_mentions.iter().cloned())
             .collect();
-        crate::settings::set_global_ignore(bks_core::IgnoreList::new(
-            settings.ignored_terms.iter().cloned(),
-        ));
 
         // The shared mention feed, created before the tabs so each view can
         // push into (and observe) it from birth.
@@ -572,10 +570,7 @@ impl BackseaterApp {
             #[cfg(test)]
             persistence_enabled: true,
 
-            settings_window: None,
-            settings_view: None,
-            settings_opening: false,
-            pending_settings_panel: None,
+            settings_window: child_window::ChildWindowSlot::default(),
             main_window: window.window_handle(),
             focus_handle: cx.focus_handle(),
             popouts: Vec::new(),
@@ -643,6 +638,7 @@ impl BackseaterApp {
         let _live_sub = Self::subscribe_tab_live(&view, id, cx);
         let _activate_sub = Self::subscribe_tab_activate(&view, id, cx);
         let _settings_sub = Self::subscribe_tab_settings(&view, id, cx);
+        let _layout_sub = Self::subscribe_tab_layout(&view, id, cx);
         TabEntry {
             id,
             config,
@@ -653,6 +649,7 @@ impl BackseaterApp {
             _live_sub,
             _activate_sub,
             _settings_sub,
+            _layout_sub,
         }
     }
 
@@ -723,6 +720,31 @@ impl BackseaterApp {
         )
     }
 
+    /// Subscribes to a tab view's [`LayoutChanged`](chatview::LayoutChanged)
+    /// (divider drags, panel-header arrow moves, aux-panel removal), syncing
+    /// the live layout into `TabEntry::config` and scheduling a debounced save
+    /// without polling every tab on every main-window `Render::render` frame.
+    fn subscribe_tab_layout(
+        view: &Entity<ChatView>,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(
+            view,
+            move |this, view, _ev: &chatview::LayoutChanged, cx| {
+                let Some(ix) = this.tabs.iter().position(|t| t.id == id) else {
+                    return;
+                };
+                let next = view.read(cx).layout().clone();
+                if this.tabs[ix].config.layout == next {
+                    return;
+                }
+                this.tabs[ix].config.layout = next;
+                this.schedule_layout_save(cx);
+            },
+        )
+    }
+
     /// Subscribes to a tab view's [`TabWentLive`] so a channel going live
     /// briefly flashes the owning tab's chip (when the setting is on). Same
     /// stable-`id` / stable-view keying as [`subscribe_tab_activity`].
@@ -735,12 +757,21 @@ impl BackseaterApp {
             let Some(ix) = this.tabs.iter().position(|t| t.id == id) else {
                 return;
             };
-            let title = view
-                .read(cx)
-                .live_title(ev.platform, cx)
-                .unwrap_or_default();
-            let heading = format!("{} went live", this.tabs[ix].config.display_name());
-            toast::notify(settings::ToastKind::GoLive, &heading, &title);
+            let channel =
+                bridge::canonical_channel(ev.platform, this.tabs[ix].config.channel(ev.platform));
+            let dedup_key = if channel.is_empty() {
+                this.tabs[ix].config.display_name().to_lowercase()
+            } else {
+                channel
+            };
+            if should_notify_go_live(ev.platform, &dedup_key) {
+                let title = view
+                    .read(cx)
+                    .live_title(ev.platform, cx)
+                    .unwrap_or_default();
+                let heading = format!("{} went live", this.tabs[ix].config.display_name());
+                toast::notify(settings::ToastKind::GoLive, &heading, &title);
+            }
             if !this.settings.flash_tab_on_live {
                 return;
             }
@@ -826,14 +857,16 @@ impl BackseaterApp {
         )
     }
 
-    /// Pushes each tab its effective mention matcher (global + that tab's own
-    /// terms) after a login, logout, or settings/tab-config edit.
+    /// Pushes each tab (and any popped-out mirrors) its effective mention matcher
+    /// (global + that tab's own terms) after a login, logout, or settings/tab-config
+    /// edit.
     fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
         for tab in &self.tabs {
             let matcher = self.tab_mentions(&tab.config);
             tab.view
                 .update(cx, |view, cx| view.set_mentions(matcher, cx));
         }
+        self.refresh_popout_filters(cx);
     }
 
     /// Updates the process-wide global ignore (dropped at ingest by the shared
@@ -868,10 +901,10 @@ impl BackseaterApp {
         self.refresh_popout_filters(cx);
     }
 
-    /// Re-pushes both filter lists to popped-out views, which aren't in
-    /// [`tabs`](Self::tabs) and would otherwise keep the lists they were opened
-    /// with (editing terms in settings never reached them). A popout whose tab
-    /// has since closed keeps its last lists.
+    /// Re-pushes mention, ignore, and suppress matchers to popped-out views,
+    /// which aren't in [`tabs`](Self::tabs) and would otherwise keep the lists
+    /// they were opened with (editing terms or logging in never reached them).
+    /// A popout whose tab has since closed keeps its last lists.
     fn refresh_popout_filters(&mut self, cx: &mut Context<Self>) {
         self.popout_views
             .retain(|(_, weak)| weak.upgrade().is_some());
@@ -881,11 +914,13 @@ impl BackseaterApp {
             else {
                 continue;
             };
-            let ignore = self.tab_ignore(&tab.config);
-            let suppress = self.tab_suppress(&tab.config);
+            let filters = std::sync::Arc::new(chatview::TabFilters::new(
+                self.tab_mentions(&tab.config),
+                self.tab_ignore(&tab.config),
+                self.tab_suppress(&tab.config),
+            ));
             view.update(cx, |view, cx| {
-                view.set_ignore(ignore, cx);
-                view.set_suppress(suppress, cx);
+                view.set_filters(filters, cx);
                 view.refresh_log(cx);
             });
         }
@@ -928,30 +963,19 @@ impl BackseaterApp {
         cx.emit(settings_ui::SettingsChanged);
     }
 
-    /// Pulls each tab's live view-owned layout (divider drags, header-arrow
-    /// moves) back into the persisted config, scheduling a debounced persist
-    /// off the synchronous `Render::render` hot path.
-    fn sync_layouts(&mut self, cx: &mut Context<Self>) {
-        let mut changed = false;
-        for tab in &mut self.tabs {
-            if *tab.view.read(cx).layout() != tab.config.layout {
-                tab.config.layout = tab.view.read(cx).layout().clone();
-                changed = true;
-            }
-        }
-        if changed {
-            // Defer/debounce so dragging a panel divider doesn't do synchronous
-            // disk I/O + `SettingsChanged` emits on every single frame.
-            self.layout_save_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(250))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.layout_save_task = None;
-                    this.persist(cx);
-                });
-            }));
-        }
+    /// Schedules a debounced persist for live panel-layout edits (divider
+    /// drags, panel-header moves) so dragging doesn't do synchronous disk I/O
+    /// + `SettingsChanged` emits on every mouse-move event.
+    fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
+        self.layout_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.layout_save_task = None;
+                this.persist(cx);
+            });
+        }));
     }
 
     /// Flushes any debounced layout save immediately (called on window close so
@@ -1360,99 +1384,38 @@ impl BackseaterApp {
     }
 
     /// Shows `panel` in the settings child window (opening it if needed,
-    /// re-pointing + focusing it if already open). Deferred to a task because
-    /// opening a window draws it synchronously and that draw re-enters this
-    /// entity for the body — which would double-lease it from inside a listener.
+    /// re-pointing + focusing it if already open).
     fn show_settings_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        if self.settings_opening {
-            self.pending_settings_panel = Some(panel);
-            return;
-        }
-        self.settings_opening = true;
-        self.pending_settings_panel = None;
-        let app = cx.entity();
-        cx.spawn(async move |_, cx| {
-            Self::show_settings_window(app, panel, cx).await;
-        })
-        .detach();
-    }
-
-    /// The deferred half of [`show_settings_panel`], run from an async `App`
-    /// context (no entity lease, no window borrowed).
-    async fn show_settings_window(app: Entity<Self>, panel: Panel, cx: &mut gpui::AsyncApp) {
-        let parent = cx.update(|cx| {
-            let existing = app.read(cx).settings_window;
-            let view = app
-                .read(cx)
-                .settings_view
-                .as_ref()
-                .and_then(WeakEntity::upgrade);
-            if let (Some((handle, _)), Some(view)) = (existing, view)
-                && handle
-                    .update(cx, |_, window, cx| {
-                        window.set_window_title(panel.title());
-                        view.update(cx, |view, cx| view.set_panel(panel, window, cx));
-                        app.update(cx, |app, _| {
-                            app.settings_window = Some((handle, panel));
-                            app.settings_opening = false;
-                            app.pending_settings_panel = None;
-                        });
-                        window.activate_window();
-                    })
-                    .is_ok()
-            {
-                return None;
-            }
-            Some(app.read(cx).main_window)
-        });
-        let Some(parent) = parent else {
-            return;
-        };
-        let host = app.clone();
-        let Ok((handle, view)) = child_window::open_owned(
-            panel.title(),
-            settings_ui::SETTINGS_WINDOW_SIZE,
-            settings_ui::SETTINGS_MIN_SIZE,
-            parent,
-            None,
-            move |window, cx| SettingsView::new(host, panel, window, cx),
-            cx,
-        )
-        .await
-        else {
-            cx.update(|cx| {
-                app.update(cx, |app, _| {
-                    app.settings_opening = false;
-                    app.pending_settings_panel = None;
-                });
-            });
-            return;
-        };
-        cx.update(|cx| {
-            let pending = app.update(cx, |app, cx| {
-                app.settings_opening = false;
-                let pending = app.pending_settings_panel.take().filter(|&p| p != panel);
-                let active_panel = pending.unwrap_or(panel);
-                app.settings_window = Some((handle, active_panel));
-                app.settings_view = Some(view.downgrade());
-                cx.observe_release(&view, move |app, _, cx| {
-                    if app.settings_window.map(|(handle, _)| handle) == Some(handle) {
-                        app.settings_window = None;
-                        app.settings_view = None;
-                    }
-                    cx.notify();
-                })
-                .detach();
-                cx.notify();
-                pending
-            });
-            if let Some(pending) = pending {
+        let host = cx.entity();
+        child_window::ChildWindowSlot::open_or_focus(
+            self,
+            |this| &mut this.settings_window,
+            child_window::ChildWindowSpec {
+                title: panel.title().to_owned(),
+                size: settings_ui::SETTINGS_WINDOW_SIZE,
+                min_size: settings_ui::SETTINGS_MIN_SIZE,
+                parent: self.main_window,
+                persist: None,
+            },
+            panel,
+            |app, handle, view, panel, cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    window.set_window_title(pending.title());
-                    view.update(cx, |view, cx| view.set_panel(pending, window, cx));
+                    view.update(cx, |view, cx| view.set_panel_from(panel, app, window, cx));
                 });
-            }
-        });
+                cx.notify();
+            },
+            move |panel, window, cx| SettingsView::new(host, panel, window, cx),
+            move |app, handle, view, pending, cx| {
+                if let Some(pending) = pending.filter(|&p| p != panel) {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        window.set_window_title(pending.title());
+                        view.update(cx, |view, cx| view.set_panel(pending, window, cx));
+                    });
+                }
+                app.update(cx, |_, cx| cx.notify());
+            },
+            cx,
+        );
     }
 
     /// Applies edited settings to tab `ix`: renames it and, if its channels
@@ -1533,6 +1496,7 @@ impl BackseaterApp {
             let _live_sub = Self::subscribe_tab_live(&view, id, cx);
             let _activate_sub = Self::subscribe_tab_activate(&view, id, cx);
             let _settings_sub = Self::subscribe_tab_settings(&view, id, cx);
+            let _layout_sub = Self::subscribe_tab_layout(&view, id, cx);
             self.tabs[ix] = TabEntry {
                 id,
                 config: config.clone(),
@@ -1543,6 +1507,7 @@ impl BackseaterApp {
                 _live_sub,
                 _activate_sub,
                 _settings_sub,
+                _layout_sub,
             };
             // Keep any popped-out mirrors of this tab pointing at the new channels.
             self.popout_views
@@ -1695,19 +1660,20 @@ impl BackseaterApp {
     /// rebuilt from the app entity each render, so it reflects live login/size
     /// changes (the window stays open across an OAuth round-trip).
     fn open_app_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_opening {
+        if self.settings_window.is_opening() {
             return;
         }
-        match self.settings_window {
+        let showing_app = self
+            .settings_window
+            .view()
+            .is_some_and(|view| view.read(cx).panel() == Panel::App);
+        if showing_app {
             // Toggle: clicking the gear again closes the window.
-            Some((handle, Panel::App)) => {
-                self.settings_window = None;
-                self.settings_view = None;
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                cx.notify();
-            }
+            self.settings_window.close(cx);
+            cx.notify();
+        } else {
             // Closed, or showing a tab's settings: show (switch to) app settings.
-            _ => self.show_settings_panel(Panel::App, cx),
+            self.show_settings_panel(Panel::App, cx);
         }
     }
 
@@ -1715,14 +1681,21 @@ impl BackseaterApp {
     /// login indicators). Unlike the gear it never toggles closed — clicking a
     /// login icon always lands you on Account and brings the window forward.
     fn open_account_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(view) = self.settings_view.as_ref().and_then(WeakEntity::upgrade) {
+        if let Some(view) = self.settings_window.view() {
             view.update(cx, |view, cx| view.show_account(cx));
         }
-        if let Some((handle, Panel::App)) = self.settings_window {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
-        } else {
-            self.show_settings_panel(Panel::App, cx);
+        let showing_app = self
+            .settings_window
+            .view()
+            .is_some_and(|view| view.read(cx).panel() == Panel::App);
+        if showing_app
+            && let Some(handle) = self.settings_window.window()
+            && child_window::focus_existing(handle, None, cx)
+        {
+            cx.notify();
+            return;
         }
+        self.show_settings_panel(Panel::App, cx);
         cx.notify();
     }
 
@@ -1745,6 +1718,148 @@ impl BackseaterApp {
         self.settings.apply_mod_buttons();
         self.remeasure_tabs(cx);
         cx.notify();
+    }
+
+    /// Inserts or replaces a custom moderation button, persisting and re-measuring.
+    #[allow(dead_code)]
+    pub(crate) fn upsert_mod_button(
+        &mut self,
+        editing: Option<usize>,
+        button: settings::ModButton,
+        cx: &mut Context<Self>,
+    ) {
+        match editing {
+            Some(ix) if ix < self.settings.mod_buttons.len() => {
+                self.settings.mod_buttons[ix] = button;
+            }
+            _ => self.settings.mod_buttons.push(button),
+        }
+        self.save_mod_buttons(cx);
+    }
+
+    /// Removes the moderation button at `ix`, persisting and re-measuring.
+    #[allow(dead_code)]
+    pub(crate) fn remove_mod_button(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.settings.mod_buttons.len() {
+            self.settings.mod_buttons.remove(ix);
+            self.save_mod_buttons(cx);
+        }
+    }
+
+    /// Swaps the moderation buttons at `ix` and `other`, returning whether a swap occurred.
+    #[allow(dead_code)]
+    pub(crate) fn move_mod_button(
+        &mut self,
+        ix: usize,
+        other: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let len = self.settings.mod_buttons.len();
+        if ix >= len || other >= len || ix == other {
+            return false;
+        }
+        self.settings.mod_buttons.swap(ix, other);
+        self.save_mod_buttons(cx);
+        true
+    }
+
+    /// Resets the moderation buttons back to the stock defaults.
+    #[allow(dead_code)]
+    pub(crate) fn reset_mod_buttons(&mut self, cx: &mut Context<Self>) {
+        self.settings.mod_buttons = settings::default_mod_buttons();
+        self.settings.mod_buttons_seeded = true;
+        self.save_mod_buttons(cx);
+    }
+
+    /// Toggles the global Mentions pseudo-tab, clearing its selection if hidden.
+    #[allow(dead_code)]
+    pub(crate) fn set_mentions_tab(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.mentions_tab = enabled;
+        if !enabled {
+            self.mentions_tab_selected = false;
+        }
+        self.save_settings(cx);
+        cx.notify();
+    }
+
+    /// Records the user's chosen Twitch login scope tier and persists settings.
+    #[allow(dead_code)]
+    pub(crate) fn set_twitch_login_scopes(
+        &mut self,
+        choice: bks_auth::twitch::ScopeChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.twitch_login_scopes = Some(choice);
+        self.save_settings(cx);
+    }
+
+    /// Applies an in-progress custom theme draft: persists if it matches the
+    /// currently active saved custom theme, and re-applies live theme colors.
+    #[allow(dead_code)]
+    pub(crate) fn update_active_custom_theme_draft(
+        &mut self,
+        draft: settings::CustomTheme,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.theme.custom_name() == Some(draft.name.as_str())
+            && let Some(saved) = self
+                .settings
+                .custom_themes
+                .iter_mut()
+                .find(|t| t.name == draft.name)
+        {
+            *saved = draft;
+            self.save_settings(cx);
+        }
+        self.reapply_theme_colors(cx);
+    }
+
+    /// Saves a custom theme profile (creating or overwriting by name), selects
+    /// it as the active theme, and re-applies the full theme.
+    #[allow(dead_code)]
+    pub(crate) fn save_custom_theme(
+        &mut self,
+        draft: settings::CustomTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = draft.name.clone();
+        if let Some(existing) = self
+            .settings
+            .custom_themes
+            .iter_mut()
+            .find(|t| t.name == name)
+        {
+            *existing = draft;
+        } else {
+            self.settings.custom_themes.push(draft);
+        }
+        self.settings.theme = settings::ThemeChoice::Custom(name);
+        self.save_settings(cx);
+        self.reapply_theme(window, cx);
+    }
+
+    /// Deletes a saved custom theme profile, falling back to Dark if it was active.
+    #[allow(dead_code)]
+    pub(crate) fn delete_custom_theme(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .custom_themes
+            .retain(|theme| theme.name != name);
+        let was_active = self.settings.theme.custom_name() == Some(name);
+        if was_active {
+            self.settings.theme = settings::ThemeChoice::Dark;
+        }
+        self.save_settings(cx);
+        if was_active {
+            self.reapply_theme(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Runs `f` on every live `ChatView` — both main-window tabs and popped-out
@@ -3317,12 +3432,6 @@ impl Render for BackseaterApp {
         // Un-stick hover state if the pointer left the window (see stale_hover.rs).
         stale_hover::clear(window, cx);
 
-        // Layout edits (divider drags, header-arrow moves) happen inside a tab's
-        // view, which updates its own live config; sync any change back into the
-        // persisted config here (the only place with both the view and the tab
-        // list) and save it.
-        self.sync_layouts(cx);
-
         // Title follows the active tab; memoized here so every path that changes
         // it (select, rename, close, restore) is covered without call-site hooks.
         let mentions_tab = self.settings.mentions_tab && self.mentions_tab_selected;
@@ -3415,7 +3524,7 @@ fn init_logging() {
             "info".into()
         }
     });
-    let file = bks_auth::store::log_file_path()
+    let file = storage::log_file_path()
         .and_then(|path| Ok(std::fs::File::create(path)?))
         .ok();
     let builder = tracing_subscriber::fmt()
@@ -3490,6 +3599,9 @@ fn main() {
                         if let Some(app) = app_weak.as_ref().and_then(WeakEntity::upgrade) {
                             app.update(cx, |app, cx| app.flush_layout_save(cx));
                         }
+                        toast::shutdown();
+                        sound::shutdown();
+                        storage::flush_all();
                         cx.quit();
                     }
                 })
@@ -3498,6 +3610,41 @@ fn main() {
         })
         .detach();
     });
+}
+
+const GO_LIVE_TOAST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct GoLiveToastDedup {
+    recent: std::collections::HashMap<(bks_core::Platform, String), std::time::Instant>,
+}
+
+impl GoLiveToastDedup {
+    fn should_notify(
+        &mut self,
+        platform: bks_core::Platform,
+        channel: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        self.recent
+            .retain(|_, at| now.saturating_duration_since(*at) < GO_LIVE_TOAST_COOLDOWN);
+        let key = (platform, channel.to_string());
+        if self.recent.contains_key(&key) {
+            return false;
+        }
+        self.recent.insert(key, now);
+        true
+    }
+}
+
+fn should_notify_go_live(platform: bks_core::Platform, channel: &str) -> bool {
+    static DEDUP: std::sync::OnceLock<std::sync::Mutex<GoLiveToastDedup>> =
+        std::sync::OnceLock::new();
+    DEDUP
+        .get_or_init(|| std::sync::Mutex::new(GoLiveToastDedup::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .should_notify(platform, channel, std::time::Instant::now())
 }
 
 /// Formats an elapsed stream uptime compactly: under an hour shows minutes
@@ -3840,5 +3987,24 @@ mod tests {
         assert!(channel_kept("posty", "")); // platform removed
         assert!(channel_kept("", "")); // never had one
         assert!(!channel_kept("posty", "qaixx")); // replaced → new log
+    }
+
+    #[test]
+    fn go_live_toast_dedup_suppresses_duplicates_within_cooldown() {
+        use bks_core::Platform;
+        let mut dedup = GoLiveToastDedup::default();
+        let t0 = std::time::Instant::now();
+        assert!(dedup.should_notify(Platform::Twitch, "shroud", t0));
+        // Second tab sharing the same channel is suppressed within cooldown.
+        assert!(!dedup.should_notify(
+            Platform::Twitch,
+            "shroud",
+            t0 + std::time::Duration::from_secs(5),
+        ));
+        // Different platform or different channel still notifies.
+        assert!(dedup.should_notify(Platform::Kick, "shroud", t0));
+        assert!(dedup.should_notify(Platform::Twitch, "other", t0));
+        // After cooldown elapses, a new go-live notifies again.
+        assert!(dedup.should_notify(Platform::Twitch, "shroud", t0 + GO_LIVE_TOAST_COOLDOWN,));
     }
 }

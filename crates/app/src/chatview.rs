@@ -28,8 +28,8 @@ use std::collections::HashMap;
 use bks_core::Message;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, FollowMode, ListAlignment, ListState, MouseButton, Pixels, Point,
-    SharedString, Window, div, px,
+    App, Context, Entity, FollowMode, ListAlignment, ListState, MouseButton, Pixels, SharedString,
+    Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, InputState};
@@ -42,12 +42,13 @@ use crate::session::Session;
 use crate::tabs::{self, TabConfig};
 use crate::{child_window, controller, render, search, selectable, usercard, viewerlist};
 use log::LogView;
-use picker::{EmoteCell, PickerRow};
+use picker::{PickerCellCache, PickerRow};
 
 use types::*;
 pub(crate) use types::{
-    ActivateRequested, ActivePin, FlashTarget, LiveInfo, Row, SettingsRequested, TabActivity,
-    TabWentLive, event_row_key, history_insert_index, message_row_key, row_key,
+    ActivateRequested, ActivePin, FlashTarget, LayoutChanged, LiveInfo, Row, SettingsRequested,
+    TabActivity, TabFilters, TabWentLive, event_row_key, history_insert_index, message_row_key,
+    row_key,
 };
 
 /// One tab's chat feed + input. Owns its connection via [`Controller`].
@@ -83,9 +84,10 @@ pub(crate) struct ChatView {
     /// Focus for the log so Ctrl/Cmd+C reaches its copy handler (taken on a
     /// mouse-down inside the log; clicking the input box hands focus back).
     focus: gpui::FocusHandle,
-    /// Matches messages that mention the user (login names + custom terms); a
-    /// match tints the row. Refreshed by the app on login/settings changes.
-    mentions: bks_core::MentionMatcher,
+    /// Shared per-tab filters (`MentionMatcher`, `IgnoreList`, `SuppressList`)
+    /// bundled behind an `Arc` so `ChatView`, `SearchView`, and the mentions
+    /// panel share one copy and one canonical ignore + Twitch-block check.
+    pub(super) filters: std::sync::Arc<TabFilters>,
     /// This tab's stable identity in the app's tab list (survives a channel-swap
     /// rebuild), tagging mentions pushed to the shared store.
     tab_id: u64,
@@ -100,15 +102,8 @@ pub(crate) struct ChatView {
     /// Tails + repaints the mentions panel when a mention arrives in *any* tab
     /// (the store notifies on every push; mentions are rare).
     _mention_sub: gpui::Subscription,
-    /// Words/phrases (and regexes) whose messages are hidden from chat. Refreshed
-    /// by the app when the ignore settings change.
-    ignore: bks_core::IgnoreList,
-    /// Words/phrases (and regexes) whose messages are dimmed (kept visible at low
-    /// opacity) instead of hidden. Refreshed by the app when the suppress settings
-    /// change.
-    suppress: bks_core::SuppressList,
-    /// Monotonically incremented whenever `mentions`, `ignore`, or `suppress` changes
-    /// so `LogView`'s per-row filter cache invalidates cleanly.
+    /// Monotonically incremented whenever `filters` changes so `LogView`'s
+    /// per-row filter cache invalidates cleanly.
     filter_generation: u64,
     /// Pins the user dismissed with the banner's ✕, keyed by `(platform,
     /// message id)` — dismissing hides *that one pin* for this session; the next
@@ -124,19 +119,10 @@ pub(crate) struct ChatView {
     /// A viewer-anim repaint tick is already scheduled (one timer per view at a
     /// time, like the animated-emote wakeup coalescing).
     viewer_anim_tick_pending: bool,
-    usercard_window: Option<gpui::AnyWindowHandle>,
-    usercard_view: Option<gpui::WeakEntity<card::UserCardView>>,
-    usercard_opening: bool,
-    pending_usercard: Option<usercard::UserCard>,
-    viewer_list_window: Option<gpui::AnyWindowHandle>,
-    viewer_list_view: Option<gpui::WeakEntity<viewers::ViewerListView>>,
-    viewer_list_opening: bool,
-    search_window: Option<gpui::AnyWindowHandle>,
-    search_view: Option<gpui::WeakEntity<search_view::SearchView>>,
-    search_opening: bool,
-    stream_tools_window: Option<gpui::AnyWindowHandle>,
-    stream_tools_view: Option<gpui::WeakEntity<stream_tools::StreamToolsView>>,
-    stream_tools_opening: bool,
+    usercard: child_window::ChildWindowSlot<card::UserCardView, usercard::UserCard>,
+    viewer_list: child_window::ChildWindowSlot<viewers::ViewerListView>,
+    search: child_window::ChildWindowSlot<search_view::SearchView>,
+    stream_tools: child_window::ChildWindowSlot<stream_tools::StreamToolsView>,
     /// The main window this tab renders in — the usercard window positions
     /// itself near it.
     parent_window: gpui::AnyWindowHandle,
@@ -151,19 +137,10 @@ pub(crate) struct ChatView {
     /// Bumped on every preview arm/disarm so a delayed show/hide timer that fired
     /// for a stale hover no-ops (same guard as the chip tooltip's generation).
     link_preview_gen: u64,
-    /// The preview overlay layer's painted window-space origin, measured by a
-    /// canvas inside it. gpui offsets an `absolute` overlay that's a flow child
-    /// of the (non-`relative`) root by the stacked height of its flow siblings
-    /// (the status bar + chrome), so the anchor (window coords) and the overlay's
-    /// local coords differ by this; we subtract it when placing the card. Updated
-    /// each paint; the 350ms show-delay means it's already correct before the
-    /// card is visible.
-    link_preview_offset: std::rc::Rc<std::cell::Cell<Point<Pixels>>>,
     /// The rendered height of the pinned-message cards floating over the log's
-    /// top edge (0 when none show), canvas-measured each frame like
-    /// [`link_preview_offset`]. A mention/search jump that reveals a row at the
-    /// viewport's top scrolls this much further so the row isn't hidden under
-    /// the cards.
+    /// top edge (0 when none show), canvas-measured each frame. A mention/search
+    /// jump that reveals a row at the viewport's top scrolls this much further
+    /// so the row isn't hidden under the cards.
     pin_overlay_height: std::rc::Rc<std::cell::Cell<Pixels>>,
     /// The message being replied to, if the user clicked a row's reply button. The
     /// next sent line threads under it (on the parent's platform); shown as a
@@ -213,14 +190,6 @@ pub(crate) struct ChatView {
     /// next render snaps the corresponding list to its newest row. `Thread` for
     /// the panel, `Reply` for the composer's chain — cleared once applied.
     scroll_to_newest: ScrollToNewest,
-    /// The logged-in user's personal Twitch emotes (sub/follower/global) —
-    /// everything they can actually use, fetched lazily on the first picker
-    /// open or `:`/Tab completion. Feeds the picker AND autocomplete.
-    personal_emotes: Vec<std::sync::Arc<bks_core::Emote>>,
-    /// The viewed Twitch channel's remaining native emotes (ones the user
-    /// can't use — not subscribed), shown locked-style in the picker like
-    /// Twitch web but deliberately NOT autocompleted (they'd send as text).
-    channel_native_emotes: Vec<std::sync::Arc<bks_core::Emote>>,
     /// Whether the emote picker panel is open (toggled by its input-bar button).
     picker_open: bool,
     #[cfg(test)]
@@ -237,9 +206,10 @@ pub(crate) struct ChatView {
     /// emote provider) interleaved with rows of emotes, after the
     /// search filter. Recomputed when the search text, the tab, or the sets change.
     picker_rows: Vec<PickerRow>,
-    /// Persistent [`EmoteCell`] views, keyed by `(url, name)` so live renames or
-    /// aliases sharing a CDN URL still rebuild their cell name and click text.
-    picker_cells: HashMap<(SharedString, SharedString), Entity<EmoteCell>>,
+    /// Bounded LRU cache of lazily-created [`EmoteCell`] views, keyed by
+    /// `(url, name)` so live renames or aliases sharing a CDN URL rebuild
+    /// cleanly while off-screen emotes don't eagerly allocate entities.
+    picker_cells: PickerCellCache,
     /// Active Tab-completion cycle for the input box, if any.
     completion: Option<Completion>,
     /// The input autocomplete popup, when the word at the cursor is an
@@ -291,9 +261,6 @@ pub(crate) struct ChatView {
     /// Same replay guard for the events panel: the next event sequence number
     /// this view expects (its seed covered everything below).
     applied_event_seq: u64,
-    /// Set once the personal Twitch emotes have been fetched, so we only hit
-    /// Helix the first time the picker opens (not on every toggle).
-    emotes_fetched: bool,
     /// This tab's recently-sent input lines, newest first, capped at
     /// [`SENT_HISTORY_MAX`]. Up/Down (when no autocomplete popup is open) recalls
     /// them into the input to edit and resend, shell-style. `/commands` and chat
@@ -439,21 +406,13 @@ impl ChatView {
             cx.notify();
         });
 
-        // A closed (or rebuilt) tab takes its usercard + viewer-list + search
-        // windows with it.
+        // A closed (or rebuilt) tab takes its usercard + viewer-list + search +
+        // stream-tools windows with it.
         cx.on_release(|this: &mut Self, cx: &mut App| {
-            if let Some(handle) = this.usercard_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            if let Some(handle) = this.viewer_list_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            if let Some(handle) = this.search_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            if let Some(handle) = this.stream_tools_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
+            this.usercard.close(cx);
+            this.viewer_list.close(cx);
+            this.search.close(cx);
+            this.stream_tools.close(cx);
         })
         .detach();
 
@@ -470,36 +429,24 @@ impl ChatView {
             font_size,
             selection: selectable::Selection::new(),
             focus: cx.focus_handle(),
-            mentions,
+            filters: std::sync::Arc::new(TabFilters::new(mentions, ignore, suppress)),
             tab_id,
             mention_store,
             pending_mentions: Vec::new(),
             _mention_sub,
-            ignore,
-            suppress,
             filter_generation: 0,
             dismissed_pins: std::collections::HashSet::new(),
             expanded_gifts: std::collections::HashSet::new(),
             viewer_anims: HashMap::new(),
             viewer_anim_tick_pending: false,
-            usercard_window: None,
-            usercard_view: None,
-            usercard_opening: false,
-            pending_usercard: None,
-            viewer_list_window: None,
-            viewer_list_view: None,
-            viewer_list_opening: false,
-            search_window: None,
-            search_view: None,
-            search_opening: false,
-            stream_tools_window: None,
-            stream_tools_view: None,
-            stream_tools_opening: false,
+            usercard: child_window::ChildWindowSlot::default(),
+            viewer_list: child_window::ChildWindowSlot::default(),
+            search: child_window::ChildWindowSlot::default(),
+            stream_tools: child_window::ChildWindowSlot::default(),
             parent_window: window.window_handle(),
             emote_popup: None,
             link_preview: None,
             link_preview_gen: 0,
-            link_preview_offset: std::rc::Rc::new(std::cell::Cell::new(Point::default())),
             pin_overlay_height: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
             replying_to: None,
             thread_panel: None,
@@ -515,8 +462,6 @@ impl ChatView {
             thread_scroll: gpui::ScrollHandle::new(),
             reply_chain_scroll: gpui::ScrollHandle::new(),
             scroll_to_newest: ScrollToNewest::default(),
-            personal_emotes: Vec::new(),
-            channel_native_emotes: Vec::new(),
             picker_open: false,
             #[cfg(test)]
             picker_refresh_count: 0,
@@ -524,7 +469,7 @@ impl ChatView {
             picker_search,
             picker_list_state,
             picker_rows: Vec::new(),
-            picker_cells: HashMap::new(),
+            picker_cells: PickerCellCache::default(),
             completion: None,
             popup: None,
             pin_duration_choice: Some(controller::Controller::PIN_DURATION_SECS),
@@ -539,7 +484,6 @@ impl ChatView {
             paused_needs_reset: false,
             applied_rows_generation,
             applied_event_seq,
-            emotes_fetched: false,
             sent_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -558,6 +502,7 @@ impl ChatView {
         // from the start, not on the first `:`/picker open.
         this.ensure_personal_emotes(cx);
         this.init_activity_state(false, cx);
+        this.sync_viewer_anims(cx);
         this
     }
 
@@ -595,13 +540,8 @@ impl ChatView {
             .apply(event, &self.mentions_list_state, |_, historical, msg| {
                 !historical
                     && !msg.historical
-                    && self.mentions.matches(&msg.raw_text)
-                    && !self.ignore.matches_message(msg)
-                    && !(msg.platform == bks_core::Platform::Twitch
-                        && crate::session::is_twitch_blocked(
-                            &msg.author.user_id,
-                            &msg.author.login,
-                        ))
+                    && self.filters.is_mentioned(msg)
+                    && !self.filters.is_hidden(msg)
             });
         match event {
             ChannelEvent::Appended {
@@ -659,15 +599,18 @@ impl ChatView {
                     self.arm_inline_preview(m, cx);
                     if !*historical
                         && !self.list_state.is_following_tail()
-                        && !self.ignore.matches_message(m)
-                        && !(m.platform == bks_core::Platform::Twitch
-                            && crate::session::is_twitch_blocked(
-                                &m.author.user_id,
-                                &m.author.login,
-                            ))
+                        && !self.filters.is_hidden(m)
                     {
                         self.unseen_messages.set(self.unseen_messages.get() + 1);
                     }
+                }
+                if msg.is_none()
+                    && matches!(
+                        self.channel.read(cx).rows.get(*index),
+                        Some(Row::Live { .. })
+                    )
+                {
+                    self.sync_viewer_anims(cx);
                 }
                 // Live activity → the app marks this tab unread if it's inactive.
                 // A historical row can also arrive via `Appended` (a backfilled
@@ -798,7 +741,11 @@ impl ChatView {
             // cached log) reads it — repaint without touching the log's
             // measurements or its cached paint. This fires every ~30s per live
             // platform, so it must stay this cheap.
+            // A viewer count or live-status moved: update animations + timer
+            // here (never inside render) and repaint the status bar chrome
+            // without touching the cached log.
             ChannelEvent::ViewersChanged | ChannelEvent::StatusChanged => {
+                self.sync_viewer_anims(cx);
                 cx.notify();
                 return;
             }
@@ -821,6 +768,7 @@ impl ChatView {
             // Nothing in this view re-measures, so it's repaint-only like the
             // count/mode events.
             ChannelEvent::WentLive { platform } => {
+                self.sync_viewer_anims(cx);
                 cx.emit(TabWentLive {
                     platform: *platform,
                 });
@@ -881,14 +829,12 @@ impl ChatView {
         // leaving a lit dot over an empty panel on every launch.
         if historical
             || msg.historical
-            || !self.mentions.matches(&msg.raw_text)
-            || self.ignore.matches_message(msg)
-            || (msg.platform == bks_core::Platform::Twitch
-                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
+            || !self.filters.is_mentioned(msg)
+            || self.filters.is_hidden(msg)
         {
             return;
         }
-        let sound = self.mentions.sound_for(&msg.raw_text);
+        let sound = self.filters.mention_sound(msg);
         self.pending_mentions
             .push((std::sync::Arc::clone(msg), sound));
     }
@@ -935,12 +881,10 @@ impl ChatView {
         self._channel_sub = cx.subscribe(&channel, Self::on_channel_event);
         self.channel_key = key;
         self.channel = channel;
+        self.viewer_anims.clear();
+        self.sync_viewer_anims(cx);
         self.init_activity_state(true, cx);
-        if let Some(card) = self
-            .usercard_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
+        if let Some(card) = self.usercard.view() {
             card.update(cx, |card, cx| {
                 card.reconnect(self.channel.clone(), self.font_size, cx)
             });
@@ -951,19 +895,10 @@ impl ChatView {
                 .read(cx)
                 .is_broadcaster(bks_core::Platform::Twitch)
         {
-            if let Some(handle) = self.stream_tools_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            self.stream_tools_view = None;
-        } else if let Some(tools) = self
-            .stream_tools_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
-            if let Some(handle) = self.stream_tools_window {
-                let title = format!("Stream Tools - {}", self.config.twitch_channel);
-                let _ = handle.update(cx, |_, window, _| window.set_window_title(&title));
-            }
+            self.stream_tools.close(cx);
+        } else if let Some(tools) = self.stream_tools.view() {
+            let title = format!("Stream Tools - {}", self.config.twitch_channel);
+            self.stream_tools.set_title(&title, cx);
             let channel_model = self.channel.clone();
             let controller = self.controller.clone();
             tools.update(cx, |view, cx| {
@@ -971,15 +906,8 @@ impl ChatView {
             });
         }
         if self.config.twitch_channel.is_empty() {
-            if let Some(handle) = self.viewer_list_window.take() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-            }
-            self.viewer_list_view = None;
-        } else if let Some(viewers) = self
-            .viewer_list_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
+            self.viewer_list.close(cx);
+        } else if let Some(viewers) = self.viewer_list.view() {
             viewers.update(cx, |view, cx| {
                 view.reconnect(&self.config.twitch_channel, self.controller.clone(), cx)
             });
@@ -1022,7 +950,7 @@ impl ChatView {
         mentions: bks_core::MentionMatcher,
         cx: &mut Context<Self>,
     ) {
-        self.mentions = mentions;
+        std::sync::Arc::make_mut(&mut self.filters).mentions = mentions;
         self.filter_generation = self.filter_generation.wrapping_add(1);
         // The mentions panel's cached matches were computed with the old terms.
         self.mentions_panel.invalidate();
@@ -1036,7 +964,7 @@ impl ChatView {
     /// reuses the stale cached heights and leaves phantom gaps where a row is now
     /// hidden. The caller still repaints the log afterward.
     pub(crate) fn set_ignore(&mut self, ignore: bks_core::IgnoreList, cx: &mut Context<Self>) {
-        self.ignore = ignore;
+        std::sync::Arc::make_mut(&mut self.filters).ignore = ignore;
         self.filter_generation = self.filter_generation.wrapping_add(1);
         // The search window's result membership is filtered by this list, but
         // An ignore edit changes membership independently of incoming rows.
@@ -1058,9 +986,29 @@ impl ChatView {
         suppress: bks_core::SuppressList,
         cx: &mut Context<Self>,
     ) {
-        self.suppress = suppress;
+        std::sync::Arc::make_mut(&mut self.filters).suppress = suppress;
         self.filter_generation = self.filter_generation.wrapping_add(1);
         self.update_search_options(false, cx);
+    }
+
+    /// Atomically replaces all three per-tab filters (`mentions`, `ignore`,
+    /// `suppress`) with one shared [`Arc<TabFilters>`], avoiding three separate
+    /// updates + search refilters when refreshing popout mirrors.
+    pub(crate) fn set_filters(
+        &mut self,
+        filters: std::sync::Arc<TabFilters>,
+        cx: &mut Context<Self>,
+    ) {
+        self.filters = filters;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        self.mentions_panel.invalidate();
+        self.mentions_list_state.reset(0);
+        self.update_search_options(true, cx);
+        if self.log_paused {
+            self.paused_needs_reset = true;
+        } else {
+            self.resync_log_to_model(cx);
+        }
     }
 
     /// Switches the mentions panel between this tab's own mentions and the
@@ -1245,21 +1193,13 @@ impl ChatView {
     }
 
     pub(crate) fn refresh_panel_styles(&self, cx: &mut Context<Self>) {
-        if let Some(viewers) = self
-            .viewer_list_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
+        if let Some(viewers) = self.viewer_list.view() {
             viewers.update(cx, |view, cx| {
                 view.list.remeasure();
                 cx.notify();
             });
         }
-        if let Some(card) = self
-            .usercard_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
+        if let Some(card) = self.usercard.view() {
             card.update(cx, |card, cx| card.refresh(self.font_size, cx));
         }
         self.update_search_options(false, cx);
@@ -1277,11 +1217,7 @@ impl ChatView {
         self.mentions_panel.invalidate();
         self.mentions_list_state.reset(0);
         self.mentions_feed.remeasure();
-        if let Some(card) = self
-            .usercard_view
-            .as_ref()
-            .and_then(gpui::WeakEntity::upgrade)
-        {
+        if let Some(card) = self.usercard.view() {
             card.update(cx, |_, cx| cx.notify());
         }
         self.update_search_options(true, cx);
@@ -1313,7 +1249,7 @@ impl ChatView {
         self.config.collapse_gift_subs = collapse_gift_subs;
         self.rebuild_events_shown(cx);
         // "Events only" adds/removes rows from the main log: re-measure.
-        self.layout_changed(cx);
+        self.remeasure(cx);
     }
 
     /// Replaces which event kinds play the alert ping (bell toggles in the
@@ -1498,36 +1434,7 @@ impl ChatView {
     /// Shows `card` in the usercard window (shared by name clicks in chat and
     /// the viewer list) and starts the async account-stats fetch for it.
     fn show_usercard(&mut self, card: usercard::UserCard, cx: &mut Context<Self>) {
-        if let Some((handle, view)) = self.usercard_window.zip(
-            self.usercard_view
-                .as_ref()
-                .and_then(gpui::WeakEntity::upgrade),
-        ) && child_window::focus_existing(
-            handle,
-            Some(&format!("{}'s Usercard", card.display_name)),
-            cx,
-        ) {
-            let channel = self.channel.clone();
-            let font_size = self.font_size;
-            let _ = handle.update(cx, |_, window, cx| {
-                view.update(cx, |view, cx| {
-                    view.bind_channel(channel, font_size, cx);
-                    view.set_card(card, window, cx);
-                });
-            });
-            return;
-        }
-        if self.usercard_opening {
-            self.pending_usercard = Some(card);
-            return;
-        }
-        self.usercard_opening = true;
-        self.pending_usercard = None;
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            card::open(view, card, cx).await;
-        })
-        .detach();
+        card::open_in_slot(self, card, cx);
     }
 }
 
@@ -1610,10 +1517,6 @@ impl Render for ChatView {
             .children(self.render_activity_strip(cx))
             .child(layout_grid)
             .children(emote_popup_overlay)
-            // Always-on probe keeps the preview offset warm so the first tooltip
-            // paints in the right place (no one-frame flash); the card overlay
-            // only renders when a preview is showing.
-            .child(self.link_preview_probe())
             .children(link_preview_overlay)
             .children(thread_panel_overlay)
             .children(row_menu_overlay)
@@ -1864,5 +1767,29 @@ mod tests {
         };
         assert!(!rolling.done(now));
         assert!(rolling.done(now + VIEWER_ANIM_DURATION));
+    }
+
+    #[test]
+    fn tab_filters_checks_ignore_suppress_and_mentions() {
+        let filters = TabFilters::new(
+            bks_core::MentionMatcher::with_sound([("alice".into(), true), ("quiet".into(), false)]),
+            bks_core::IgnoreList::new(["spam".into()]),
+            bks_core::SuppressList::new(["whisper".into()]),
+        );
+        let mk = |text: &str| {
+            let Row::Message { mut msg, .. } = msg_row(1, false) else {
+                unreachable!();
+            };
+            std::sync::Arc::make_mut(&mut msg).raw_text = text.into();
+            msg
+        };
+        assert!(filters.is_hidden(&mk("buy spam now")));
+        assert!(!filters.is_hidden(&mk("hello alice")));
+        assert!(filters.is_suppressed(&mk("soft whisper")));
+        assert!(!filters.is_suppressed(&mk("normal line")));
+        assert!(filters.is_mentioned(&mk("hey alice!")));
+        assert!(filters.mention_sound(&mk("hey alice!")));
+        assert!(filters.is_mentioned(&mk("stay quiet")));
+        assert!(!filters.mention_sound(&mk("stay quiet")));
     }
 }

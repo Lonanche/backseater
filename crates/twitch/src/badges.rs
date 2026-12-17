@@ -16,23 +16,34 @@ use serde::Deserialize;
 
 const IVR_GLOBAL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/global";
 const IVR_CHANNEL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/channel";
+const MAX_RESOLVED_CACHE: usize = 2048;
 
 /// Maps `"set-id/version"` (as it appears in the IRC `badges` tag) to shared
 /// [`bks_core::Badge`] definitions.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct BadgeMap {
     defs: HashMap<String, Arc<bks_core::Badge>>,
-    /// Memoized fallback badges (e.g. `subscriber/117` -> `subscriber/72` URL,
-    /// `subscriber/3003` -> `subscriber/3` URL + Tier 3 title) so high-traffic
-    /// fallbacks share a single `Arc<Badge>` and never allocate per message.
-    resolved: std::sync::Mutex<HashMap<String, Arc<bks_core::Badge>>>,
+    /// Memoized fallback and badge-info-enriched badges (e.g. `subscriber/117`
+    /// -> `subscriber/72` URL, `subscriber/3003` -> `subscriber/3` URL + Tier 3
+    /// title) capped at [`MAX_RESOLVED_CACHE`] entries so high-traffic fallbacks
+    /// share a single `Arc<Badge>` without unbounded growth.
+    resolved: std::sync::Mutex<bks_core::BoundedMap<String, Arc<bks_core::Badge>>>,
+}
+
+impl Default for BadgeMap {
+    fn default() -> Self {
+        Self {
+            defs: HashMap::new(),
+            resolved: std::sync::Mutex::new(bks_core::BoundedMap::new(MAX_RESOLVED_CACHE)),
+        }
+    }
 }
 
 impl Clone for BadgeMap {
     fn clone(&self) -> Self {
         Self {
             defs: self.defs.clone(),
-            resolved: std::sync::Mutex::default(),
+            resolved: std::sync::Mutex::new(bks_core::BoundedMap::new(MAX_RESOLVED_CACHE)),
         }
     }
 }
@@ -112,12 +123,9 @@ impl BadgeMap {
             return Some(base);
         };
         let cache_key = format!("{set_and_version}\0{info}");
-        let mut resolved = self.resolved.lock().unwrap();
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = resolved.get(&cache_key).cloned() {
             return Some(cached);
-        }
-        if resolved.len() >= 2048 {
-            resolved.clear();
         }
         let badge = Arc::new(bks_core::Badge {
             id: base.id.clone(),
@@ -142,7 +150,8 @@ impl BadgeMap {
             .strip_prefix("subscriber/")?
             .parse::<u64>()
             .ok()?;
-        if let Some(cached) = self.resolved.lock().unwrap().get(set_and_version).cloned() {
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = resolved.get(set_and_version).cloned() {
             return Some(cached);
         }
         let (same_tier, base) = self.best_subscriber_tier(version)?;
@@ -160,10 +169,7 @@ impl BadgeMap {
             title,
             info: None,
         });
-        self.resolved
-            .lock()
-            .unwrap()
-            .insert(set_and_version.to_string(), Arc::clone(&badge));
+        resolved.insert(set_and_version.to_string(), Arc::clone(&badge));
         Some(badge)
     }
 
@@ -362,7 +368,16 @@ pub async fn fetch_badges(channel_login: &str) -> anyhow::Result<BadgeMap> {
 mod tests {
     use super::*;
 
-    fn parse(global_json: &str, channel_json: Option<&str>) -> BadgeMap {
+    static SCALE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ScaleResetGuard;
+    impl Drop for ScaleResetGuard {
+        fn drop(&mut self) {
+            bks_core::set_preferred_scale(1);
+        }
+    }
+
+    fn parse_unlocked(global_json: &str, channel_json: Option<&str>) -> BadgeMap {
         let globals: Vec<IvrBadgeSet> = serde_json::from_str(global_json).unwrap();
         let mut map = BadgeMap::default();
         map.extend_sets(&globals);
@@ -373,24 +388,43 @@ mod tests {
         map
     }
 
+    fn parse(global_json: &str, channel_json: Option<&str>) -> BadgeMap {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        parse_unlocked(global_json, channel_json)
+    }
+
     #[test]
     fn picks_size_by_dpi_and_falls_back() {
+        let _guard = SCALE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ScaleResetGuard;
         let json = r#"[
             {"set_id":"subscriber","versions":[{"id":"6","image_url_1x":"a1","image_url_2x":"a2"}]},
             {"set_id":"vip","versions":[{"id":"1","image_url_1x":"v1","image_url_2x":null}]}
         ]"#;
         // 100% DPI → prefer 1x.
         bks_core::set_preferred_scale(1);
-        let map = parse(json, None);
+        let map = parse_unlocked(json, None);
         assert_eq!(map.url("subscriber/6"), Some("a1"));
         assert_eq!(map.url("vip/1"), Some("v1"));
         // HiDPI → prefer 2x, falling back to 1x when 2x is absent.
         bks_core::set_preferred_scale(2);
-        let map = parse(json, None);
+        let map = parse_unlocked(json, None);
         assert_eq!(map.url("subscriber/6"), Some("a2"));
         assert_eq!(map.url("vip/1"), Some("v1")); // no 2x → 1x
-        bks_core::set_preferred_scale(1); // restore default
         assert_eq!(map.url("moderator/1"), None);
+    }
+
+    #[test]
+    fn resolve_enforces_2048_cache_cap() {
+        let map = parse(
+            r#"[{"set_id":"subscriber","versions":[{"id":"0","title":"Subscriber","image_url_2x":"s0"}]}]"#,
+            None,
+        );
+        for version in 1..=(MAX_RESOLVED_CACHE as u64 + 100) {
+            let key = format!("subscriber/{version}");
+            assert!(map.resolve(&key).is_some());
+        }
+        assert_eq!(map.resolved.lock().unwrap().len(), MAX_RESOLVED_CACHE);
     }
 
     #[test]

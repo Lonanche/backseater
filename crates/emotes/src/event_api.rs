@@ -5,8 +5,8 @@
 //! are registered.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bks_core::Emote;
@@ -21,6 +21,10 @@ use crate::seventv::{ActiveEmote, to_emote};
 const EVENT_API_URL: &str = "wss://events.7tv.io/v3";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(45);
+/// Maximum time `SubState::fan_out` waits for a full subscriber channel to
+/// drain before logging a lag warning and dropping the remaining deltas of the
+/// current dispatch for that subscriber.
+const FAN_OUT_SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const OP_DISPATCH: u64 = 0;
 const OP_HELLO: u64 = 1;
 const OP_HEARTBEAT: u64 = 2;
@@ -121,7 +125,7 @@ pub struct SeventvRegistration {
     user_id: Option<String>,
     id: u64,
     sink: mpsc::Sender<EmoteSetDelta>,
-    manager: Arc<ManagerInner>,
+    manager: &'static ManagerInner,
 }
 
 impl SeventvRegistration {
@@ -137,18 +141,23 @@ impl SeventvRegistration {
             return;
         }
         let old_set_id = std::mem::replace(&mut self.emote_set_id, new_set_id.clone());
-        self.manager.send(Command::SwitchEmoteSet {
+        let cmd = Command::SwitchEmoteSet {
             old_set_id,
-            new_set_id,
+            new_set_id: new_set_id.clone(),
             id: self.id,
             sink: self.sink.clone(),
-        });
+        };
+        if new_set_id.is_some() {
+            self.manager.ensure_running_and_send(cmd);
+        } else {
+            self.manager.send_if_running(cmd);
+        }
     }
 }
 
 impl Drop for SeventvRegistration {
     fn drop(&mut self) {
-        self.manager.send(Command::Unregister {
+        self.manager.send_if_running(Command::Unregister {
             emote_set_id: self.emote_set_id.take(),
             user_id: self.user_id.take(),
             id: self.id,
@@ -160,21 +169,68 @@ struct ManagerInner {
     tx: Mutex<Option<mpsc::UnboundedSender<Command>>>,
 }
 
-impl ManagerInner {
-    fn send(&self, cmd: Command) {
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = tx.send(cmd);
+static MANAGER: ManagerInner = ManagerInner::new();
+
+struct SocketTaskGuard;
+
+impl Drop for SocketTaskGuard {
+    fn drop(&mut self) {
+        let mut slot = MANAGER.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_some_and(mpsc::UnboundedSender::is_closed) {
+            *slot = None;
         }
     }
 }
 
-fn manager() -> &'static Arc<ManagerInner> {
-    static M: OnceLock<Arc<ManagerInner>> = OnceLock::new();
-    M.get_or_init(|| {
-        Arc::new(ManagerInner {
+impl ManagerInner {
+    const fn new() -> Self {
+        Self {
             tx: Mutex::new(None),
-        })
-    })
+        }
+    }
+
+    /// Sends `cmd` to the active socket task, spawning (or respawning) the
+    /// background task if none is running or the previous task's channel closed.
+    fn ensure_running_and_send_with<F>(&self, cmd: Command, spawn: F)
+    where
+        F: FnOnce(mpsc::UnboundedReceiver<Command>),
+    {
+        let mut slot = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let cmd = match slot.as_ref() {
+            Some(tx) if !tx.is_closed() => match tx.send(cmd) {
+                Ok(()) => return,
+                Err(mpsc::error::SendError(unsent)) => unsent,
+            },
+            _ => cmd,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send(cmd);
+        *slot = Some(tx);
+        drop(slot);
+        spawn(rx);
+    }
+
+    fn ensure_running_and_send(&self, cmd: Command) {
+        self.ensure_running_and_send_with(cmd, |rx| {
+            tokio::spawn(async move {
+                let _cleanup = SocketTaskGuard;
+                socket_task(rx).await;
+            });
+        });
+    }
+
+    /// Sends `cmd` only if a live background task exists, clearing a stale
+    /// closed sender if encountered (without spawning a new task on unregister).
+    fn send_if_running(&self, cmd: Command) {
+        let mut slot = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let closed = match slot.as_ref() {
+            Some(tx) => tx.send(cmd).is_err(),
+            None => false,
+        };
+        if closed {
+            *slot = None;
+        }
+    }
 }
 
 /// Registers a channel's active `emote_set_id` and/or 7TV `user_id` for live
@@ -184,17 +240,8 @@ pub fn register_channel(
     user_id: Option<String>,
     sink: mpsc::Sender<EmoteSetDelta>,
 ) -> SeventvRegistration {
-    let mgr = manager();
-    {
-        let mut slot = mgr.tx.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_none() {
-            let (tx, rx) = mpsc::unbounded_channel();
-            *slot = Some(tx);
-            tokio::spawn(async move { socket_task(rx).await });
-        }
-    }
     let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
-    mgr.send(Command::Register {
+    MANAGER.ensure_running_and_send(Command::Register {
         emote_set_id: emote_set_id.clone(),
         user_id: user_id.clone(),
         id,
@@ -205,7 +252,7 @@ pub fn register_channel(
         user_id,
         id,
         sink,
-        manager: mgr.clone(),
+        manager: &MANAGER,
     }
 }
 
@@ -229,21 +276,60 @@ impl SubState {
         }
     }
 
-    fn fan_out(&mut self, deltas: &[EmoteSetDelta]) {
+    async fn fan_out(&mut self, key: &SubscriptionKey, deltas: &[EmoteSetDelta]) {
+        let _ = self
+            .fan_out_with_timeout(key, deltas, FAN_OUT_SEND_TIMEOUT)
+            .await;
+    }
+
+    async fn fan_out_with_timeout(
+        &mut self,
+        key: &SubscriptionKey,
+        deltas: &[EmoteSetDelta],
+        timeout: Duration,
+    ) -> usize {
         if deltas.is_empty() {
-            return;
+            return 0;
         }
         let mut dead = Vec::new();
-        for delta in deltas {
-            for (&id, sink) in &self.sinks {
-                if let Err(mpsc::error::TrySendError::Closed(_)) = sink.try_send(delta.clone()) {
-                    dead.push(id);
+        let mut dropped_total = 0usize;
+        for (&id, sink) in &self.sinks {
+            for (idx, delta) in deltas.iter().enumerate() {
+                match sink.try_send(delta.clone()) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        dead.push(id);
+                        break;
+                    }
+                    Err(mpsc::error::TrySendError::Full(unsent)) => {
+                        // Brief bounded backpressure wait absorbs legitimate bursts
+                        // (e.g. bulk emote additions) without stalling the shared
+                        // WebSocket if one subscriber is genuinely hung.
+                        match tokio::time::timeout(timeout, sink.send(unsent)).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => {
+                                dead.push(id);
+                                break;
+                            }
+                            Err(_) => {
+                                let dropped = deltas.len() - idx;
+                                dropped_total += dropped;
+                                tracing::warn!(
+                                    "7tv event_api: subscriber {id} lagged on {} ({}); dropped {dropped} delta(s) after {timeout:?} backpressure timeout",
+                                    key.event_type(),
+                                    key.object_id(),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
         for id in dead {
             self.sinks.remove(&id);
         }
+        dropped_total
     }
 }
 
@@ -484,7 +570,7 @@ async fn run_session(
                         OP_DISPATCH => {
                             if let Some((key, deltas)) = msg.d.and_then(parse_dispatch)
                                 && let Some(state) = subs.get_mut(&key) {
-                                    state.fan_out(&deltas);
+                                    state.fan_out(&key, &deltas).await;
                                     if state.sinks.is_empty() {
                                         subs.remove(&key);
                                         let _ = send_subscription(&mut write, OP_UNSUBSCRIBE, &key).await;
@@ -913,5 +999,117 @@ mod tests {
                 actor: None,
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn manager_recovers_after_background_task_channel_closes() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mgr = ManagerInner::new();
+        let spawns = std::sync::Arc::new(AtomicUsize::new(0));
+        let (sink_tx, _sink_rx) = mpsc::channel(4);
+
+        // First spawn immediately drops its receiver, simulating a background task
+        // that exited or panicked.
+        let spawns1 = std::sync::Arc::clone(&spawns);
+        mgr.ensure_running_and_send_with(
+            Command::Register {
+                emote_set_id: Some("set_1".into()),
+                user_id: None,
+                id: 1,
+                sink: sink_tx.clone(),
+            },
+            move |rx| {
+                spawns1.fetch_add(1, Ordering::SeqCst);
+                drop(rx);
+            },
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+        // Next registration must detect the closed channel, spawn a fresh task, and
+        // deliver the command to the new receiver.
+        let (delivered_tx, mut delivered_rx) = mpsc::unbounded_channel();
+        let spawns2 = std::sync::Arc::clone(&spawns);
+        mgr.ensure_running_and_send_with(
+            Command::Register {
+                emote_set_id: Some("set_2".into()),
+                user_id: None,
+                id: 2,
+                sink: sink_tx,
+            },
+            move |mut rx| {
+                spawns2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    if let Some(Command::Register {
+                        emote_set_id: Some(set_id),
+                        ..
+                    }) = rx.recv().await
+                    {
+                        let _ = delivered_tx.send(set_id);
+                    }
+                });
+            },
+        );
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(delivered_rx.recv().await.as_deref(), Some("set_2"));
+    }
+
+    #[tokio::test]
+    async fn fan_out_absorbs_burst_handles_stalled_subscriber_and_prunes_closed() {
+        let key = SubscriptionKey::EmoteSet("set_burst".into());
+        let deltas: Vec<EmoteSetDelta> = (0..4)
+            .map(|i| EmoteSetDelta::Removed {
+                emote_set_id: "set_burst".into(),
+                id: format!("e{i}"),
+                name: Some(format!("Emote{i}")),
+                actor: None,
+            })
+            .collect();
+
+        // 1) Active consumer with a tiny buffer (capacity 1) receives all 4 deltas
+        //    without loss because fan_out applies bounded backpressure.
+        let (active_tx, mut active_rx) = mpsc::channel(1);
+        // 2) Stalled consumer with capacity 1 and nobody reading fills up and times out.
+        let (stalled_tx, _stalled_rx) = mpsc::channel(1);
+        // 3) Closed consumer is pruned from `sinks`.
+        let (closed_tx, closed_rx) = mpsc::channel(1);
+        drop(closed_rx);
+
+        let mut state = SubState::new();
+        state.sinks.insert(1, active_tx);
+        state.sinks.insert(2, stalled_tx);
+        state.sinks.insert(3, closed_tx);
+
+        let drainer = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(delta) = active_rx.recv().await {
+                got.push(delta);
+                if got.len() == 4 {
+                    break;
+                }
+            }
+            got
+        });
+
+        let dropped = state
+            .fan_out_with_timeout(&key, &deltas, Duration::from_millis(25))
+            .await;
+
+        let active_received = drainer.await.unwrap();
+        assert_eq!(
+            active_received.len(),
+            4,
+            "active subscriber must receive the full burst without drops"
+        );
+        assert_eq!(
+            dropped, 3,
+            "stalled subscriber accepts 1 buffered delta and drops the remaining 3"
+        );
+        assert!(
+            !state.sinks.contains_key(&3),
+            "closed subscriber must be pruned"
+        );
+        assert!(state.sinks.contains_key(&1));
+        assert!(state.sinks.contains_key(&2));
     }
 }

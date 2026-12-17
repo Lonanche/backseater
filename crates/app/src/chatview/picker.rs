@@ -4,7 +4,8 @@
 //! everything here is picker-only — the chat log never calls in except to
 //! render the panel/button and to re-filter when the emote sets change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -24,6 +25,187 @@ use crate::{PICKER_COLUMNS, PICKER_GRID_HEIGHT};
 pub(super) enum PickerRow {
     Header(SharedString),
     Emotes(Vec<std::sync::Arc<bks_core::Emote>>),
+}
+
+/// Maximum number of cached [`EmoteCell`] entities per picker. Safely larger
+/// than the max visible + overdrawn cells (~64) so active same-frame cells are
+/// never evicted mid-render, while preventing 1,000+ eager allocations on
+/// large 7TV sets.
+const PICKER_CELL_CACHE_CAP: usize = 256;
+
+/// Bounded LRU cache of persistent [`EmoteCell`] views, keyed by `(url, name)`
+/// so live renames or aliases sharing a CDN URL rebuild their cell name and
+/// click text while off-screen emotes don't eagerly allocate entities on every
+/// search keystroke.
+pub(super) struct PickerCellCache {
+    cells: HashMap<(SharedString, SharedString), (u64, Entity<EmoteCell>)>,
+    tick: u64,
+    cap: usize,
+}
+
+impl Default for PickerCellCache {
+    fn default() -> Self {
+        Self::with_cap(PICKER_CELL_CACHE_CAP)
+    }
+}
+
+impl PickerCellCache {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            cells: HashMap::new(),
+            tick: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, key: &(SharedString, SharedString)) -> bool {
+        self.cells.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn get(&self, key: &(SharedString, SharedString)) -> Option<&Entity<EmoteCell>> {
+        self.cells.get(key).map(|(_, cell)| cell)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Drops cached cells whose `(url, name)` no longer appear in `rows`.
+    pub(super) fn retain_shown(&mut self, rows: &[PickerRow]) {
+        if self.cells.is_empty() {
+            return;
+        }
+        let shown: HashSet<(&str, &str)> = rows
+            .iter()
+            .filter_map(|row| match row {
+                PickerRow::Emotes(emotes) => Some(emotes),
+                _ => None,
+            })
+            .flatten()
+            .map(|e| (e.url.as_str(), e.name.as_str()))
+            .collect();
+        self.cells
+            .retain(|(url, name), _| shown.contains(&(url.as_ref(), name.as_ref())));
+    }
+
+    /// Returns the cached `Entity<EmoteCell>` for `emote`, lazily creating one
+    /// on miss and evicting the least-recently-used entry when over capacity.
+    pub(super) fn get_or_create(
+        &mut self,
+        emote: &bks_core::Emote,
+        host: &WeakEntity<ChatView>,
+        cx: &mut App,
+    ) -> Entity<EmoteCell> {
+        let key = (
+            SharedString::from(emote.url.clone()),
+            SharedString::from(emote.name.clone()),
+        );
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some((last_used, cell)) = self.cells.get_mut(&key) {
+            *last_used = tick;
+            return cell.clone();
+        }
+        if self.cells.len() >= self.cap
+            && let Some(evict_key) = self
+                .cells
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.cells.remove(&evict_key);
+        }
+        let (url, name) = key.clone();
+        let animated = emote.animated;
+        let host = host.clone();
+        let cell = cx.new(|_| EmoteCell {
+            name,
+            animated,
+            url,
+            host,
+        });
+        self.cells.insert(key, (tick, cell.clone()));
+        cell
+    }
+}
+
+/// Identifies the active Twitch login & token generation so logout or account
+/// switch invalidates [`SharedPersonalEmotes`] cleanly.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct PersonalEmoteKey {
+    twitch_user: Option<String>,
+    twitch_generation: u64,
+}
+
+impl PersonalEmoteKey {
+    fn from_session(session: &crate::session::Session) -> Self {
+        let state = session.login_state();
+        Self {
+            twitch_user: state.twitch,
+            twitch_generation: state.twitch_generation,
+        }
+    }
+}
+
+/// Session-scoped shared cache of the logged-in user's personal Twitch emotes
+/// and per-channel locked native emotes. Shared across all `ChatView` tabs and
+/// popouts via `Arc`, avoiding per-view duplication and redundant fetches.
+struct SharedPersonalEmotes {
+    key: PersonalEmoteKey,
+    personal: Arc<[Arc<bks_core::Emote>]>,
+    channels: HashMap<String, Arc<[Arc<bks_core::Emote>]>>,
+    fetched_channels: HashSet<String>,
+    in_flight: HashMap<String, Vec<WeakEntity<ChatView>>>,
+}
+
+impl gpui::Global for SharedPersonalEmotes {}
+
+impl SharedPersonalEmotes {
+    fn for_key(key: PersonalEmoteKey) -> Self {
+        Self {
+            key,
+            personal: Arc::from([]),
+            channels: HashMap::new(),
+            fetched_channels: HashSet::new(),
+            in_flight: HashMap::new(),
+        }
+    }
+
+    fn ensure_key<'a>(cx: &'a mut App, key: &PersonalEmoteKey) -> &'a mut Self {
+        if cx
+            .try_global::<Self>()
+            .is_none_or(|cache| cache.key != *key)
+        {
+            cx.set_global(Self::for_key(key.clone()));
+        }
+        cx.global_mut::<Self>()
+    }
+
+    fn personal_for<'a>(key: &PersonalEmoteKey, cx: &'a App) -> &'a [Arc<bks_core::Emote>] {
+        if key.twitch_user.is_none() {
+            return &[];
+        }
+        cx.try_global::<Self>()
+            .filter(|cache| cache.key == *key)
+            .map_or(&[], |cache| &cache.personal)
+    }
+
+    fn channel_native_for<'a>(
+        key: &PersonalEmoteKey,
+        channel: &str,
+        cx: &'a App,
+    ) -> &'a [Arc<bks_core::Emote>] {
+        if key.twitch_user.is_none() {
+            return &[];
+        }
+        cx.try_global::<Self>()
+            .filter(|cache| cache.key == *key)
+            .and_then(|cache| cache.channels.get(channel))
+            .map_or(&[], |emotes| emotes.as_ref())
+    }
 }
 
 /// Fixed render size of one emote in the picker grid (the `img` height). Held as a
@@ -126,64 +308,113 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The logged-in user's personal Twitch emotes from the shared session cache.
+    pub(super) fn personal_emotes<'a>(&self, cx: &'a App) -> &'a [Arc<bks_core::Emote>] {
+        let key = PersonalEmoteKey::from_session(&self.session);
+        SharedPersonalEmotes::personal_for(&key, cx)
+    }
+
+    /// The viewed Twitch channel's locked native emotes from the shared session cache.
+    fn channel_native_emotes<'a>(&self, cx: &'a App) -> &'a [Arc<bks_core::Emote>] {
+        let key = PersonalEmoteKey::from_session(&self.session);
+        let channel = self.config.twitch_channel.trim().to_ascii_lowercase();
+        SharedPersonalEmotes::channel_native_for(&key, &channel, cx)
+    }
+
     /// Fetches the logged-in user's personal Twitch emotes plus the viewed
-    /// channel's native set (sub/follower/bits) once: the usable set lands in
-    /// [`personal_emotes`](ChatView::personal_emotes) (picker + autocomplete),
-    /// the channel's locked remainder in
-    /// [`channel_native_emotes`](ChatView::channel_native_emotes) (picker
-    /// display only). Native Twitch emotes bypass the 3rd-party registry (they
-    /// come off the IRC tag), so without this they'd only ever render in chat,
-    /// never complete. Idempotent via `emotes_fetched`; a no-op when logged out
-    /// (the fetch returns empty). Fetched eagerly: at view construction, and
-    /// via [`refresh_personal_emotes`](Self::refresh_personal_emotes) on login
-    /// and channel changes.
+    /// channel's native set (sub/follower/bits) into the shared session cache
+    /// ([`SharedPersonalEmotes`]). Coalesces duplicate fetches across tabs and
+    /// popouts viewing the same channel, and invalidates cleanly whenever the
+    /// Twitch account or token generation changes.
     pub(super) fn ensure_personal_emotes(&mut self, cx: &mut Context<Self>) {
-        if self.emotes_fetched {
+        let key = PersonalEmoteKey::from_session(&self.session);
+        if key.twitch_user.is_none() {
+            SharedPersonalEmotes::ensure_key(cx, &key);
             return;
         }
-        self.emotes_fetched = true;
+        let channel = self.config.twitch_channel.trim().to_ascii_lowercase();
+        let weak_self = cx.entity().downgrade();
+        {
+            let cache = SharedPersonalEmotes::ensure_key(cx, &key);
+            if cache.fetched_channels.contains(&channel) {
+                return;
+            }
+            if let Some(waiters) = cache.in_flight.get_mut(&channel) {
+                if !waiters
+                    .iter()
+                    .any(|w| w.entity_id() == weak_self.entity_id())
+                {
+                    waiters.push(weak_self);
+                }
+                return;
+            }
+            cache.in_flight.insert(channel.clone(), vec![weak_self]);
+        }
         let (tx, rx) = smol::channel::bounded(1);
         self.controller.fetch_twitch_emotes(tx);
-        cx.spawn(async move |weak, cx| {
+        cx.spawn(async move |_weak, cx| {
             // Up to two results arrive: the disk-cached warm start, then the
             // fresh fetch replacing it (see `fetch_twitch_emotes`).
             while let Ok(emotes) = rx.recv().await {
-                let ok = weak.update(cx, |this, cx| {
-                    this.personal_emotes = emotes
-                        .personal
-                        .into_iter()
-                        .map(std::sync::Arc::new)
-                        .collect();
-                    this.channel_native_emotes = emotes
-                        .channel
-                        .into_iter()
-                        .map(std::sync::Arc::new)
-                        .collect();
-                    if this.picker_open {
-                        this.refresh_picker_filter(cx);
+                let personal: Arc<[Arc<bks_core::Emote>]> =
+                    emotes.personal.into_iter().map(Arc::new).collect();
+                let channel_native: Arc<[Arc<bks_core::Emote>]> =
+                    emotes.channel.into_iter().map(Arc::new).collect();
+                let (still_valid, waiters) = cx.update(|cx| {
+                    if !cx.has_global::<SharedPersonalEmotes>() {
+                        return (false, Vec::new());
                     }
-                    // If a `:`-emote popup is open, recompute it so the sets
-                    // that just landed show without another keystroke.
-                    this.refresh_emote_popup(cx);
-                    cx.notify();
+                    let cache = cx.global_mut::<SharedPersonalEmotes>();
+                    if cache.key != key {
+                        return (false, Vec::new());
+                    }
+                    cache.personal = personal;
+                    cache.channels.insert(channel.clone(), channel_native);
+                    let waiters = cache.in_flight.get(&channel).cloned().unwrap_or_default();
+                    (true, waiters)
                 });
-                if ok.is_err() {
-                    break;
+                if !still_valid {
+                    return;
+                }
+                for waiter in waiters {
+                    let _ = waiter.update(cx, |this, cx| {
+                        if this.picker_open {
+                            this.refresh_picker_filter(cx);
+                        }
+                        // If a `:`-emote popup is open, recompute it so the sets
+                        // that just landed show without another keystroke.
+                        this.refresh_emote_popup(cx);
+                        cx.notify();
+                    });
                 }
             }
+            cx.update(|cx| {
+                if cx.has_global::<SharedPersonalEmotes>() {
+                    let cache = cx.global_mut::<SharedPersonalEmotes>();
+                    if cache.key == key {
+                        cache.in_flight.remove(&channel);
+                        cache.fetched_channels.insert(channel);
+                    }
+                }
+            });
         })
         .detach();
     }
 
-    /// Drops and immediately refetches the personal + channel-native Twitch
-    /// emote sets. Called on login changes: the personal set (cross-channel
-    /// sub emotes) is per-account, so a login, logout, or account switch
-    /// invalidates it — and refetching right away keeps autocomplete ready
-    /// without waiting for the next `:`/picker open.
+    /// Invalidates (if the Twitch session changed) and refetches the personal +
+    /// channel-native Twitch emote sets into the shared cache. Called on login
+    /// changes and channel reconnects.
     pub fn refresh_personal_emotes(&mut self, cx: &mut Context<Self>) {
-        self.emotes_fetched = false;
-        self.personal_emotes = Vec::new();
-        self.channel_native_emotes = Vec::new();
+        let key = PersonalEmoteKey::from_session(&self.session);
+        SharedPersonalEmotes::ensure_key(cx, &key);
+        if key.twitch_user.is_none() {
+            if self.picker_open {
+                self.refresh_picker_filter(cx);
+            }
+            self.refresh_emote_popup(cx);
+            cx.notify();
+            return;
+        }
         self.ensure_personal_emotes(cx);
     }
 
@@ -202,8 +433,8 @@ impl ChatView {
             bks_core::Platform::Twitch => model
                 .emotes(bks_core::Platform::Twitch)
                 .iter()
-                .chain(self.personal_emotes.iter())
-                .chain(self.channel_native_emotes.iter())
+                .chain(self.personal_emotes(cx).iter())
+                .chain(self.channel_native_emotes(cx).iter())
                 .cloned()
                 .collect(),
             p => model.emotes(p).to_vec(),
@@ -284,50 +515,11 @@ impl ChatView {
             return;
         }
 
-        // Rebuild the persistent cell views to exactly the filtered set: drop any no
-        // longer shown, then create one per emote we don't already have. Reusing the
-        // same `Entity<EmoteCell>` across renders is what lets gpui cache + skip a
-        // cell whose emote didn't animate this frame (a fresh view would cache-miss).
-        let shown: Vec<(SharedString, SharedString, bool)> = rows
-            .iter()
-            .filter_map(|row| match row {
-                PickerRow::Emotes(emotes) => Some(emotes),
-                _ => None,
-            })
-            .flatten()
-            .map(|e| {
-                (
-                    SharedString::from(e.url.clone()),
-                    SharedString::from(e.name.clone()),
-                    e.animated,
-                )
-            })
-            .collect();
-        // Set-based retain: this runs per keystroke (and on every emote-set
-        // update), and a linear `shown.iter().any()` inside `retain` was
-        // O(cells × shown) — millions of string compares for a big 7TV set.
-        let shown_keys: std::collections::HashSet<(&SharedString, &SharedString)> =
-            shown.iter().map(|(url, name, _)| (url, name)).collect();
-        self.picker_cells
-            .retain(|(url, name), _| shown_keys.contains(&(url, name)));
-        drop(shown_keys);
-        let host = cx.entity().downgrade();
-        for (url, name, animated) in shown {
-            let key = (url.clone(), name.clone());
-            // Not `entry().or_insert_with`: building the cell needs `cx.new`, which
-            // can't borrow `cx` while the entry holds `&mut self.picker_cells`.
-            #[allow(clippy::map_entry)]
-            if !self.picker_cells.contains_key(&key) {
-                let host = host.clone();
-                let cell = cx.new(|_| EmoteCell {
-                    name,
-                    animated,
-                    url,
-                    host,
-                });
-                self.picker_cells.insert(key, cell);
-            }
-        }
+        // Drop stale cached cells no longer present in the filtered rows,
+        // without eagerly allocating `Entity<EmoteCell>` for off-screen rows.
+        // Cells are created lazily inside the virtualized `gpui::list` row
+        // builder via `PickerCellCache::get_or_create`.
+        self.picker_cells.retain_shown(&rows);
 
         self.picker_rows = rows;
         self.picker_list_state.reset(self.picker_rows.len());
@@ -455,8 +647,8 @@ impl ChatView {
                         list(
                             self.picker_list_state.clone(),
                             move |row_ix, _window, cx| {
-                                let this = entity.read(cx);
-                                match this.picker_rows.get(row_ix) {
+                                let host = entity.downgrade();
+                                entity.update(cx, |this, cx| match this.picker_rows.get(row_ix) {
                                     Some(PickerRow::Header(label)) => div()
                                         .w_full()
                                         .px_1()
@@ -464,32 +656,30 @@ impl ChatView {
                                         .pb_1()
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::BOLD)
-                                        .text_color(
-                                            gpui_component::ActiveTheme::theme(cx).muted_foreground,
-                                        )
+                                        .text_color(cx.theme().muted_foreground)
                                         .child(label.clone())
                                         .into_any_element(),
                                     Some(PickerRow::Emotes(emotes)) => {
-                                        // Each emote renders through its persistent cached
-                                        // cell view (built in `refresh_picker_filter`), so an
-                                        // animation tick repaints only the cell that advanced.
-                                        // The `.cached(..)` style fixes the cell's box size so
-                                        // the view cache key's bounds stay stable frame-to-frame.
-                                        let cells = emotes.iter().filter_map(|emote| {
-                                            let key = (
-                                                SharedString::from(emote.url.clone()),
-                                                SharedString::from(emote.name.clone()),
-                                            );
-                                            this.picker_cells.get(&key).map(|cell| {
-                                                gpui::AnyView::from(cell.clone())
+                                        // Lazily create/reuse persistent cached cell views ONLY
+                                        // for visible rows inside this virtualized list, bounded
+                                        // by `PickerCellCache`. The `.cached(..)` style fixes the
+                                        // cell's box size so the view cache key's bounds stay
+                                        // stable frame-to-frame.
+                                        let cells: Vec<gpui::AnyElement> = emotes
+                                            .iter()
+                                            .map(|emote| {
+                                                let cell = this
+                                                    .picker_cells
+                                                    .get_or_create(emote, &host, cx);
+                                                gpui::AnyView::from(cell)
                                                     .cached(picker_cell_style())
                                                     .into_any_element()
                                             })
-                                        });
+                                            .collect();
                                         h_flex().gap_1().children(cells).into_any_element()
                                     }
                                     None => div().into_any_element(),
-                                }
+                                })
                             },
                         )
                         .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
@@ -537,5 +727,175 @@ impl ChatView {
                 cx.listener(|this, _, _, cx| this.toggle_picker(cx)),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bks_core::{Emote, EmoteTooltip, Platform};
+    use bks_platform::ChatEvent;
+    use gpui::{TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+
+    fn test_emote(name: &str) -> Emote {
+        Emote {
+            id: name.into(),
+            name: name.into(),
+            url: format!("test-emotes/{name}.png"),
+            animated: false,
+            tooltip: EmoteTooltip::provider("7TV"),
+        }
+    }
+
+    #[gpui::test]
+    fn picker_cell_cache_evicts_lru_and_reuses_hot_cells(cx: &mut TestAppContext) {
+        let host = WeakEntity::new_invalid();
+        cx.update(|cx| {
+            let mut cache = PickerCellCache::with_cap(3);
+            let e1 = test_emote("one");
+            let e2 = test_emote("two");
+            let e3 = test_emote("three");
+            let e4 = test_emote("four");
+
+            let c1 = cache.get_or_create(&e1, &host, cx);
+            let _c2 = cache.get_or_create(&e2, &host, cx);
+            let _c3 = cache.get_or_create(&e3, &host, cx);
+            assert_eq!(cache.len(), 3);
+
+            // Touch e1 so e2 becomes least recently used; reusing returns the exact same Entity.
+            let c1_again = cache.get_or_create(&e1, &host, cx);
+            assert_eq!(c1.entity_id(), c1_again.entity_id());
+
+            // Inserting e4 evicts e2 (LRU), keeping e1, e3, e4.
+            let _c4 = cache.get_or_create(&e4, &host, cx);
+            assert_eq!(cache.len(), 3);
+            assert!(cache.contains_key(&(e1.url.into(), e1.name.into())));
+            assert!(!cache.contains_key(&(e2.url.into(), e2.name.into())));
+            assert!(cache.contains_key(&(e3.url.into(), e3.name.into())));
+            assert!(cache.contains_key(&(e4.url.into(), e4.name.into())));
+        });
+    }
+
+    #[gpui::test]
+    fn picker_lazily_creates_only_visible_emote_cells_for_large_sets(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::image_cache::LruImageCache::install_for_test(cx);
+        });
+        let mut chat = None;
+        let window = cx.add_window(|window, cx| {
+            let session = crate::session::Session::for_test();
+            let channel = crate::channel_store::register_for_test(session.clone(), "fixture", cx);
+            let mention_store = cx.new(|_| crate::mentions::MentionStore::default());
+            let mut config = crate::tabs::TabConfig::empty();
+            config.twitch_channel = "fixture".into();
+            let view = cx.new(|cx| {
+                ChatView::new(
+                    session,
+                    config,
+                    14.,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    1,
+                    mention_store,
+                    window,
+                    cx,
+                )
+            });
+            let emotes: Arc<[Arc<Emote>]> = (0..1200)
+                .map(|ix| Arc::new(test_emote(&format!("Emote{ix:04}"))))
+                .collect();
+            channel.update(cx, |channel, cx| {
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
+                        platform: Platform::Twitch,
+                        emotes,
+                    }),
+                    cx,
+                );
+            });
+            chat = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let chat = chat.unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+
+        // Opening and refreshing the picker filter must NOT eagerly allocate 1,200 EmoteCells.
+        visual.update(|_, cx| {
+            chat.update(cx, |view, cx| {
+                view.picker_open = true;
+                view.refresh_picker_filter(cx);
+                assert_eq!(
+                    view.picker_cells.len(),
+                    0,
+                    "refresh_picker_filter must not eagerly allocate EmoteCell entities"
+                );
+            });
+        });
+
+        // Drawing creates cells lazily only for the visible/overdrawn rows.
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        visual.update(|_, cx| {
+            let cached = chat.read(cx).picker_cells.len();
+            assert!(cached > 0, "visible picker rows must lazily create cells");
+            assert!(
+                cached < 120,
+                "lazy picker must not allocate all 1,200 cells (got {cached})"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn shared_personal_emotes_invalidates_on_account_or_generation_change(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let key_a1 = PersonalEmoteKey {
+                twitch_user: Some("alice".into()),
+                twitch_generation: 1,
+            };
+            let key_a2 = PersonalEmoteKey {
+                twitch_user: Some("alice".into()),
+                twitch_generation: 2,
+            };
+            let key_out = PersonalEmoteKey {
+                twitch_user: None,
+                twitch_generation: 3,
+            };
+            let emote_arc = Arc::new(test_emote("SubEmote"));
+            {
+                let cache = SharedPersonalEmotes::ensure_key(cx, &key_a1);
+                cache.personal = Arc::from([Arc::clone(&emote_arc)]);
+                cache
+                    .channels
+                    .insert("chan".into(), Arc::from([Arc::clone(&emote_arc)]));
+            }
+            assert_eq!(SharedPersonalEmotes::personal_for(&key_a1, cx).len(), 1);
+            assert!(Arc::ptr_eq(
+                &SharedPersonalEmotes::personal_for(&key_a1, cx)[0],
+                &emote_arc
+            ));
+            assert_eq!(
+                SharedPersonalEmotes::channel_native_for(&key_a1, "chan", cx).len(),
+                1
+            );
+            // A bumped generation or logout must not see the stale account's emotes.
+            assert!(SharedPersonalEmotes::personal_for(&key_a2, cx).is_empty());
+            assert!(SharedPersonalEmotes::personal_for(&key_out, cx).is_empty());
+            assert!(SharedPersonalEmotes::channel_native_for(&key_a2, "chan", cx).is_empty());
+
+            // Switching the cache key clears previous data.
+            SharedPersonalEmotes::ensure_key(cx, &key_out);
+            assert!(SharedPersonalEmotes::personal_for(&key_a1, cx).is_empty());
+        });
     }
 }

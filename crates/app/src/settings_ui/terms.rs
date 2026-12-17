@@ -313,23 +313,18 @@ impl SettingsView {
                     .child(SharedString::from(list.description())),
             )
             .when(is_mentions && list.scope == TermScope::Global, |s| {
-                use gpui_component::switch::Switch;
-                s.child(
-                    setting_card().child(setting_row(
-                        "Play a sound on mention",
-                        Some(
-                            "A term's bell button mutes just that term; streamer mode \
+                s.child(setting_card().child(switch_row(
+                    "mention-sound",
+                    "Play a sound on mention",
+                    Some(
+                        "A term's bell button mutes just that term; streamer mode \
                          mutes all sounds unless changed in Streamer Mode settings.",
-                        ),
-                        Switch::new("mention-sound")
-                            .small()
-                            .checked(self.settings.mention_sound)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_mention_sound(*checked, cx));
-                            }))
-                            .into_any_element(),
-                    )),
-                )
+                    ),
+                    self.settings.mention_sound,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.with_app(cx, |app, cx| app.set_mention_sound(*checked, cx));
+                    }),
+                )))
             })
             .when(!chips.is_empty(), |s| {
                 s.child(h_flex().flex_wrap().gap_2().children(chips))

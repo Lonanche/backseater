@@ -10,6 +10,80 @@ use crate::EmoteProvider;
 /// resolved into without copying its three `String`s.
 pub type EmoteMap = HashMap<String, Arc<Emote>>;
 
+/// Typed internal provider identity used to partition channel emote layers
+/// without scanning hover-tooltip strings during mutations or replacements.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum EmoteProviderId {
+    Ffz,
+    Bttv,
+    Seventv,
+    Other(String),
+}
+
+impl EmoteProviderId {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "FFZ" => Self::Ffz,
+            "BTTV" => Self::Bttv,
+            "7TV" => Self::Seventv,
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// Per-channel emotes stored as ordered provider layers (earlier layer = higher
+/// priority) plus a rebuilt flat lookup table (`merged`) for O(1) resolution.
+///
+/// Storing each provider in its own layer means:
+/// - Removing or replacing a higher-priority provider's emote immediately
+///   resurfaces any shadowed emote of the same name from a lower-priority
+///   provider.
+/// - Replacing a higher-priority provider's set lets newly added emotes
+///   override lower-priority providers instead of being blocked by them.
+#[derive(Default, Clone)]
+struct ChannelEmotes {
+    layers: Vec<(EmoteProviderId, EmoteMap)>,
+    merged: EmoteMap,
+}
+
+impl ChannelEmotes {
+    fn layer_mut(&mut self, provider: EmoteProviderId) -> &mut EmoteMap {
+        if let Some(pos) = self.layers.iter().position(|(p, _)| *p == provider) {
+            &mut self.layers[pos].1
+        } else {
+            self.layers.push((provider, HashMap::new()));
+            &mut self.layers.last_mut().expect("just pushed").1
+        }
+    }
+
+    fn ensure_provider_order(&mut self, order: impl IntoIterator<Item = EmoteProviderId>) {
+        let mut old = std::mem::take(&mut self.layers);
+        for pid in order {
+            if self.layers.iter().any(|(p, _)| *p == pid) {
+                continue;
+            }
+            let map = old
+                .iter()
+                .position(|(p, _)| *p == pid)
+                .map(|idx| old.remove(idx).1)
+                .unwrap_or_default();
+            self.layers.push((pid, map));
+        }
+        self.layers.extend(old);
+    }
+
+    fn rebuild_merged(&mut self) {
+        self.merged.clear();
+        // Iterate from lowest priority to highest priority so earlier layers win
+        // name collisions while keeping shadowed entries preserved in their layer.
+        for (_, layer) in self.layers.iter().rev() {
+            for (name, emote) in layer {
+                self.merged.insert(name.clone(), Arc::clone(emote));
+            }
+        }
+    }
+}
+
 /// A registry of resolvable emotes for one connection (tab).
 ///
 /// The **global** set (FFZ/BTTV/7TV globals) is identical for every tab, so it's
@@ -22,7 +96,7 @@ pub type EmoteMap = HashMap<String, Arc<Emote>>;
 pub struct EmoteRegistry {
     /// Shared, app-wide global emotes. Empty until set via [`with_globals`].
     global: Arc<EmoteMap>,
-    per_channel: HashMap<String, EmoteMap>,
+    per_channel: HashMap<String, ChannelEmotes>,
 }
 
 impl EmoteRegistry {
@@ -49,42 +123,52 @@ impl EmoteRegistry {
             .or_insert_with(|| Arc::new(emote));
     }
 
-    /// Inserts a channel emote, keeping the existing one on a name collision.
+    /// Inserts a channel emote into its provider layer, keeping the existing
+    /// emote on a name collision within that layer (and respecting earlier-layer
+    /// priority across providers).
     pub fn insert_channel(&mut self, channel: &str, emote: Emote) {
-        self.per_channel
-            .entry(channel.to_string())
-            .or_default()
+        let pid = EmoteProviderId::from_name(&emote.tooltip.provider);
+        let entry = self.per_channel.entry(channel.to_string()).or_default();
+        entry
+            .layer_mut(pid)
             .entry(emote.name.clone())
             .or_insert_with(|| Arc::new(emote));
+        entry.rebuild_merged();
     }
 
-    /// Inserts or replaces a channel emote (used by live EventAPI updates).
+    /// Inserts or replaces a channel emote in its provider layer (used by live
+    /// EventAPI updates).
     pub fn upsert_channel_emote(&mut self, channel: &str, emote: Emote) {
-        self.per_channel
-            .entry(channel.to_string())
-            .or_default()
+        let pid = EmoteProviderId::from_name(&emote.tooltip.provider);
+        let entry = self.per_channel.entry(channel.to_string()).or_default();
+        entry
+            .layer_mut(pid)
             .insert(emote.name.clone(), Arc::new(emote));
+        entry.rebuild_merged();
     }
 
     /// Removes a channel emote matching `provider` and `id`, returning its
-    /// removed name (if any).
+    /// removed name (if any) and resurfacing any shadowed lower-priority emote.
     pub fn remove_channel_emote_by_id(
         &mut self,
         channel: &str,
         provider: &str,
         id: &str,
     ) -> Option<String> {
-        let map = self.per_channel.get_mut(channel)?;
-        let keys: Vec<String> = map
+        let entry = self.per_channel.get_mut(channel)?;
+        let pid = EmoteProviderId::from_name(provider);
+        let (_, layer) = entry.layers.iter_mut().find(|(p, _)| *p == pid)?;
+        let keys: Vec<String> = layer
             .iter()
-            .filter(|(_, e)| e.id == id && e.tooltip.provider == provider)
+            .filter(|(_, e)| e.id == id)
             .map(|(k, _)| k.clone())
             .collect();
-        let removed_name = keys.first().cloned();
+        let removed_name = keys.first().cloned()?;
         for key in keys {
-            map.remove(&key);
+            layer.remove(&key);
         }
-        removed_name
+        entry.rebuild_merged();
+        Some(removed_name)
     }
 
     /// Renames a channel emote matching `provider` and `id`, returning its old
@@ -96,38 +180,47 @@ impl EmoteRegistry {
         id: &str,
         new_name: &str,
     ) -> Option<String> {
-        let map = self.per_channel.get_mut(channel)?;
-        let old_key = map
+        let entry = self.per_channel.get_mut(channel)?;
+        let pid = EmoteProviderId::from_name(provider);
+        let (_, layer) = entry.layers.iter_mut().find(|(p, _)| *p == pid)?;
+        let old_key = layer
             .iter()
-            .find(|(_, e)| e.id == id && e.tooltip.provider == provider)
+            .find(|(_, e)| e.id == id)
             .map(|(k, _)| k.clone())?;
         if old_key == new_name {
             return None;
         }
-        if let Some(old_arc) = map.remove(&old_key) {
+        if let Some(old_arc) = layer.remove(&old_key) {
             let mut updated = (*old_arc).clone();
             updated.name = new_name.to_string();
-            map.insert(new_name.to_string(), Arc::new(updated));
+            layer.insert(new_name.to_string(), Arc::new(updated));
+            entry.rebuild_merged();
             return Some(old_key);
         }
         None
     }
 
     /// Replaces every channel emote belonging to `provider` while preserving
-    /// emotes from other providers (and keeping existing name collisions in
-    /// earlier-wins order).
+    /// emotes from other providers in their declared priority order:
+    /// higher-priority layers override lower-priority layers, and removing
+    /// emotes from a higher-priority layer resurfaces shadowed lower-priority
+    /// emotes.
     pub fn replace_provider_channel_emotes(
         &mut self,
         channel: &str,
         provider: &str,
         emotes: Vec<Emote>,
     ) {
-        let map = self.per_channel.entry(channel.to_string()).or_default();
-        map.retain(|_, e| e.tooltip.provider != provider);
+        let pid = EmoteProviderId::from_name(provider);
+        let entry = self.per_channel.entry(channel.to_string()).or_default();
+        let layer = entry.layer_mut(pid);
+        layer.clear();
         for emote in emotes {
-            map.entry(emote.name.clone())
+            layer
+                .entry(emote.name.clone())
                 .or_insert_with(|| Arc::new(emote));
         }
+        entry.rebuild_merged();
     }
 
     /// The shared global set, e.g. to seed another registry via
@@ -139,13 +232,13 @@ impl EmoteRegistry {
     pub fn resolve(&self, channel: &str, word: &str) -> Option<&Arc<Emote>> {
         self.per_channel
             .get(channel)
-            .and_then(|m| m.get(word))
+            .and_then(|c| c.merged.get(word))
             .or_else(|| self.global.get(word))
     }
 
     /// True if any emotes are loaded yet. The bridge skips resolution until then.
     pub fn is_empty(&self) -> bool {
-        self.global.is_empty() && self.per_channel.is_empty()
+        self.global.is_empty() && self.per_channel.values().all(|c| c.merged.is_empty())
     }
 
     /// Every emote usable in `channel` (its channel set plus the globals),
@@ -157,7 +250,7 @@ impl EmoteRegistry {
             by_name.insert(&emote.name, emote);
         }
         if let Some(channel_emotes) = self.per_channel.get(channel) {
-            for emote in channel_emotes.values() {
+            for emote in channel_emotes.merged.values() {
                 by_name.insert(&emote.name, emote);
             }
         }
@@ -180,6 +273,7 @@ impl EmoteRegistry {
         channel: &str,
         elements: Vec<MessageElement>,
     ) -> Vec<MessageElement> {
+        let channel_map = self.per_channel.get(channel).map(|c| &c.merged);
         let mut out = Vec::with_capacity(elements.len());
         for element in elements {
             let MessageElement::Text { text, color } = element else {
@@ -191,7 +285,10 @@ impl EmoteRegistry {
             let mut pending = String::new();
             let mut cursor = 0;
             for (offset, word) in split_word_indices(&text) {
-                if let Some(emote) = self.resolve(channel, word) {
+                let emote = channel_map
+                    .and_then(|m| m.get(word))
+                    .or_else(|| self.global.get(word));
+                if let Some(emote) = emote {
                     pending.push_str(&text[cursor..offset]);
                     if !pending.is_empty() {
                         out.push(MessageElement::Text {
@@ -257,12 +354,24 @@ impl EmoteRegistry {
         let fetched =
             futures_util::future::join_all(providers.iter().map(|p| p.load_channel(fetch_id)))
                 .await;
+        let entry = self.per_channel.entry(channel.to_string()).or_default();
+        entry.ensure_provider_order(
+            providers
+                .iter()
+                .map(|p| EmoteProviderId::from_name(p.name())),
+        );
         let mut loaded = 0;
         for (provider, result) in providers.iter().zip(fetched) {
             match result {
                 Ok(channel_emotes) => {
                     let count = channel_emotes.len();
-                    self.replace_provider_channel_emotes(channel, provider.name(), channel_emotes);
+                    let layer = entry.layer_mut(EmoteProviderId::from_name(provider.name()));
+                    layer.clear();
+                    for emote in channel_emotes {
+                        layer
+                            .entry(emote.name.clone())
+                            .or_insert_with(|| Arc::new(emote));
+                    }
                     tracing::debug!(
                         "loaded {count} channel {} emotes for {channel}",
                         provider.name()
@@ -274,6 +383,7 @@ impl EmoteRegistry {
                 }
             }
         }
+        entry.rebuild_merged();
         loaded
     }
 }
@@ -430,5 +540,117 @@ mod tests {
         assert!(reg.resolve("chan", "Old7TV").is_none());
         assert!(reg.resolve("chan", "New7TV").is_some());
         assert_eq!(reg.resolve("chan", "KEKW").unwrap().tooltip.provider, "FFZ");
+    }
+
+    fn provider_emote(provider: &str, id: &str, name: &str) -> Emote {
+        Emote {
+            id: id.into(),
+            name: name.into(),
+            url: format!("https://cdn/{provider}/{id}.webp"),
+            animated: false,
+            tooltip: bks_core::EmoteTooltip {
+                provider: provider.into(),
+                author: None,
+            },
+        }
+    }
+
+    #[test]
+    fn removing_higher_priority_emote_resurfaces_shadowed_lower_priority_emote() {
+        let mut reg = EmoteRegistry::new();
+        // Establish 7TV as higher priority than BTTV and FFZ.
+        reg.insert_channel("chan", provider_emote("7TV", "stv_1", "KEKW"));
+        reg.insert_channel("chan", provider_emote("BTTV", "bttv_1", "KEKW"));
+        reg.insert_channel("chan", provider_emote("FFZ", "ffz_1", "KEKW"));
+
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "stv_1");
+
+        // Removing 7TV's KEKW resurfaces BTTV's shadowed KEKW.
+        assert_eq!(
+            reg.remove_channel_emote_by_id("chan", "7TV", "stv_1")
+                .as_deref(),
+            Some("KEKW")
+        );
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "bttv_1");
+
+        // Removing BTTV's KEKW resurfaces FFZ's shadowed KEKW.
+        assert_eq!(
+            reg.remove_channel_emote_by_id("chan", "BTTV", "bttv_1")
+                .as_deref(),
+            Some("KEKW")
+        );
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "ffz_1");
+    }
+
+    #[test]
+    fn replacing_higher_priority_provider_overrides_and_resurfaces_lower_priority_emotes() {
+        let mut reg = EmoteRegistry::new();
+        // 7TV is higher priority than BTTV.
+        reg.replace_provider_channel_emotes(
+            "chan",
+            "7TV",
+            vec![provider_emote("7TV", "stv_old", "Only7TV")],
+        );
+        reg.replace_provider_channel_emotes(
+            "chan",
+            "BTTV",
+            vec![provider_emote("BTTV", "bttv_kekw", "KEKW")],
+        );
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "bttv_kekw");
+
+        // Higher-priority 7TV adds a colliding KEKW -> must override BTTV's KEKW.
+        reg.replace_provider_channel_emotes(
+            "chan",
+            "7TV",
+            vec![provider_emote("7TV", "stv_kekw", "KEKW")],
+        );
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "stv_kekw");
+
+        // Replacing 7TV with a set that no longer contains KEKW resurfaces BTTV's KEKW.
+        reg.replace_provider_channel_emotes(
+            "chan",
+            "7TV",
+            vec![provider_emote("7TV", "stv_new", "BrandNew")],
+        );
+        assert_eq!(reg.resolve("chan", "KEKW").unwrap().id, "bttv_kekw");
+        assert_eq!(reg.resolve("chan", "BrandNew").unwrap().id, "stv_new");
+    }
+
+    #[test]
+    fn renaming_higher_priority_emote_resurfaces_old_name_and_shadows_new_name() {
+        let mut reg = EmoteRegistry::new();
+        reg.insert_channel("chan", provider_emote("7TV", "stv_1", "Alpha"));
+        reg.insert_channel("chan", provider_emote("BTTV", "bttv_a", "Alpha"));
+        reg.insert_channel("chan", provider_emote("BTTV", "bttv_b", "Beta"));
+
+        assert_eq!(reg.resolve("chan", "Alpha").unwrap().id, "stv_1");
+        assert_eq!(reg.resolve("chan", "Beta").unwrap().id, "bttv_b");
+
+        assert_eq!(
+            reg.rename_channel_emote_by_id("chan", "7TV", "stv_1", "Beta")
+                .as_deref(),
+            Some("Alpha")
+        );
+        // Old name resurfaces BTTV's Alpha; new name is now shadowed by higher-priority 7TV.
+        assert_eq!(reg.resolve("chan", "Alpha").unwrap().id, "bttv_a");
+        assert_eq!(reg.resolve("chan", "Beta").unwrap().id, "stv_1");
+    }
+
+    #[test]
+    fn provider_layer_ownership_does_not_depend_on_tooltip_string() {
+        let mut reg = EmoteRegistry::new();
+        let mut stv = provider_emote("Custom Tooltip Label", "e1", "Wave");
+        stv.tooltip.provider = "Localized 7TV Label".into();
+        reg.replace_provider_channel_emotes("chan", "7TV", vec![stv]);
+        assert_eq!(reg.resolve("chan", "Wave").unwrap().id, "e1");
+
+        // Removal by provider id ("7TV") works regardless of hover tooltip text.
+        assert_eq!(
+            reg.remove_channel_emote_by_id("chan", "7TV", "e1")
+                .as_deref(),
+            Some("Wave")
+        );
+        assert!(reg.resolve("chan", "Wave").is_none());
+        assert!(reg.is_empty());
     }
 }

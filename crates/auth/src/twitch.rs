@@ -222,44 +222,20 @@ pub async fn login(client_id: &str, choice: ScopeChoice) -> anyhow::Result<Crede
     // firing a request at localhost) could inject a *different* account's valid
     // token — `validate` only proves the token is real, not that it's ours.
     // Twitch echoes it back in the fragment, which the bootstrap page forwards.
-    let state = server::random_token(24);
-    let auth_url = format!(
-        "{AUTHORIZE_URL}?response_type=token&client_id={}\
-         &redirect_uri={}&scope={}&state={state}",
-        server::urlencode(client_id),
-        server::urlencode(&redirect),
-        server::urlencode(&choice.scope_string())
-    );
-
-    let listener = server::bind(REDIRECT_PORT).await?;
-    open::that(&auth_url).context("opening browser for Twitch login")?;
-    tracing::info!("opened browser for Twitch login; waiting for approval");
-
     // Implicit flow: the token is in the URL fragment, so forward it via JS.
-    let params = server::wait_for_redirect(&listener, true).await?;
-    let get = |key: &str| {
-        params
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
+    let outcome =
+        server::run_redirect_flow("Twitch", REDIRECT_PORT, true, "access_token", |_, state| {
+            format!(
+                "{AUTHORIZE_URL}?response_type=token&client_id={}\
+                 &redirect_uri={}&scope={}&state={state}",
+                bks_core::encode_url_component(client_id),
+                bks_core::encode_url_component(&redirect),
+                bks_core::encode_url_component(&choice.scope_string()),
+            )
+        })
+        .await?;
 
-    if let Some(err) = get("error") {
-        let desc = get("error_description").unwrap_or_default();
-        return Err(if desc.is_empty() {
-            anyhow::anyhow!("Twitch refused the login: {err}")
-        } else {
-            anyhow::anyhow!("Twitch refused the login: {err} ({desc})")
-        });
-    }
-    if get("state").as_deref() != Some(&state) {
-        return Err(anyhow::anyhow!(
-            "Twitch login state mismatch (possible CSRF)"
-        ));
-    }
-    let token = get("access_token").context("no access_token in Twitch redirect")?;
-
-    validate(client_id, &token).await
+    validate(client_id, &outcome.value).await
 }
 
 /// Validates the token against Twitch and resolves login + user id + scopes.

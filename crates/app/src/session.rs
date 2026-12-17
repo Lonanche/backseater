@@ -16,6 +16,7 @@
 //! disabled) until login returns.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -47,34 +48,45 @@ impl TwitchBlockedUsers {
             || (!login.is_empty() && self.logins.contains(&login.to_ascii_lowercase()))
     }
 
-    fn clear(&mut self) {
+    fn clear(&mut self) -> bool {
+        let changed = !self.ids.is_empty() || !self.logins.is_empty();
         self.ids.clear();
         self.logins.clear();
+        changed
     }
 
-    fn replace(&mut self, users: &[bks_twitch::Chatter]) {
-        self.clear();
+    fn replace(&mut self, users: &[bks_twitch::Chatter]) -> bool {
+        let mut next = Self::default();
         for user in users {
-            self.mark(user.user_id.clone(), user.user_login.clone());
+            next.mark(user.user_id.clone(), user.user_login.clone());
         }
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
     }
 
-    fn mark(&mut self, user_id: String, login: String) {
+    fn mark(&mut self, user_id: String, login: String) -> bool {
+        let mut changed = false;
         if !user_id.is_empty() {
-            self.ids.insert(user_id);
+            changed |= self.ids.insert(user_id);
         }
         if !login.is_empty() {
-            self.logins.insert(login.to_ascii_lowercase());
+            changed |= self.logins.insert(login.to_ascii_lowercase());
         }
+        changed
     }
 
-    fn unmark(&mut self, user_id: &str, login: &str) {
+    fn unmark(&mut self, user_id: &str, login: &str) -> bool {
+        let mut changed = false;
         if !user_id.is_empty() {
-            self.ids.remove(user_id);
+            changed |= self.ids.remove(user_id);
         }
         if !login.is_empty() {
-            self.logins.remove(&login.to_ascii_lowercase());
+            changed |= self.logins.remove(&login.to_ascii_lowercase());
         }
+        changed
     }
 }
 
@@ -92,12 +104,10 @@ pub fn subscribe_twitch_blocks() -> tokio::sync::watch::Receiver<u64> {
     block_watch_tx().subscribe()
 }
 
-fn with_blocked_users(f: impl FnOnce(&mut TwitchBlockedUsers)) {
+fn with_blocked_users(f: impl FnOnce(&mut TwitchBlockedUsers) -> bool) {
     let mut guard = TWITCH_BLOCKED.write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
-    let before = map.clone();
-    f(map);
-    if *map != before {
+    if f(map) {
         let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
         let _ = block_watch_tx().send(next);
     }
@@ -127,9 +137,7 @@ fn set_twitch_blocked_if_gen(
         return;
     }
     let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
-    let before = map.clone();
-    map.replace(users);
-    if *map != before {
+    if map.replace(users) {
         let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
         let _ = block_watch_tx().send(next);
     }
@@ -238,46 +246,182 @@ impl LoginState {
     }
 }
 
-/// The mutable login state behind the session mutex. The `Arc` action handles and
-/// auth are what tabs pull at send/connect time; the booleans mirror into the
-/// broadcast snapshot.
-#[derive(Default)]
-struct State {
-    twitch_generation: u64,
-    twitch_actions: Option<Arc<TwitchActions>>,
-    twitch_auth: Option<TwitchAuth>,
+/// Lightweight handle cloned out of a [`PlatformAuthSlot`] so background disk
+/// saves/clears/refreshes can serialize against each other and check the
+/// slot's generation without holding the async `State` mutex.
+#[derive(Clone)]
+struct SlotGuard {
+    generation: Arc<AtomicU64>,
+    persist_lock: Arc<std::sync::Mutex<()>>,
+}
+
+struct RefreshPersistence<C> {
+    platform: &'static str,
+    expected_gen: u64,
+    expected_id: String,
+    load: fn() -> anyhow::Result<Option<C>>,
+    id_of: fn(&C) -> &str,
+    save: fn(&C) -> anyhow::Result<()>,
+}
+
+impl SlotGuard {
+    async fn run_if_gen<R: Send + 'static>(
+        self,
+        expected_gen: u64,
+        op: impl FnOnce() -> anyhow::Result<R> + Send + 'static,
+    ) -> anyhow::Result<Option<R>> {
+        tokio::task::spawn_blocking(move || {
+            let _lock = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.generation.load(Ordering::Acquire) != expected_gen {
+                return Ok(None);
+            }
+            op().map(Some)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+    }
+
+    /// Persists a background token refresh off the Tokio async worker thread,
+    /// verifying both session generation and account id under `persist_lock` so
+    /// a refresh racing a logout/account-switch cannot overwrite cleared or
+    /// different credentials.
+    fn persist_refresh<C: Send + 'static>(
+        &self,
+        rt: &Handle,
+        spec: RefreshPersistence<C>,
+        update: impl FnOnce(&mut C) + Send + 'static,
+    ) {
+        let guard = self.clone();
+        rt.spawn_blocking(move || {
+            let _lock = guard.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation.load(Ordering::Acquire) != spec.expected_gen {
+                tracing::debug!(
+                    "skipping {} refresh persist: session generation changed",
+                    spec.platform
+                );
+                return;
+            }
+            match (spec.load)() {
+                Ok(Some(mut creds))
+                    if refresh_still_valid(
+                        &guard.generation,
+                        spec.expected_gen,
+                        (spec.id_of)(&creds),
+                        &spec.expected_id,
+                    ) =>
+                {
+                    update(&mut creds);
+                    if let Err(err) = (spec.save)(&creds) {
+                        tracing::warn!(
+                            "could not persist refreshed {} token: {err:#}",
+                            spec.platform
+                        );
+                    }
+                }
+                Ok(Some(_)) => {
+                    tracing::debug!(
+                        "skipping {} refresh persist: active account changed",
+                        spec.platform
+                    );
+                }
+                _ => tracing::warn!(
+                    "refreshed {} token but no stored credentials to update",
+                    spec.platform
+                ),
+            }
+        });
+    }
+}
+
+/// Per-platform auth slot owning the active credentials/actions, the single
+/// monotonic generation counter, and the disk persistence lock.
+struct PlatformAuthSlot<T> {
+    active: Option<T>,
+    generation: Arc<AtomicU64>,
+    persist_lock: Arc<std::sync::Mutex<()>>,
+}
+
+impl<T> Default for PlatformAuthSlot<T> {
+    fn default() -> Self {
+        Self {
+            active: None,
+            generation: Arc::new(AtomicU64::new(0)),
+            persist_lock: Arc::new(std::sync::Mutex::new(())),
+        }
+    }
+}
+
+impl<T> PlatformAuthSlot<T> {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn guard(&self) -> SlotGuard {
+        SlotGuard {
+            generation: Arc::clone(&self.generation),
+            persist_lock: Arc::clone(&self.persist_lock),
+        }
+    }
+
+    fn bump(&mut self) -> (u64, SlotGuard) {
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        (next, self.guard())
+    }
+
+    fn set_with(&mut self, build: impl FnOnce(u64, SlotGuard) -> T) -> (u64, SlotGuard) {
+        let (generation, guard) = self.bump();
+        self.active = Some(build(generation, guard.clone()));
+        (generation, guard)
+    }
+
+    fn clear(&mut self) -> (u64, SlotGuard) {
+        self.active = None;
+        self.bump()
+    }
+}
+
+struct TwitchSlotData {
+    actions: Arc<TwitchActions>,
+    auth: TwitchAuth,
     /// Credentials for the EventSub moderator feed (token + granted scopes) —
     /// what a tab passes to `run_twitch` so it can subscribe as this user.
-    twitch_eventsub: Option<EventsubAuth>,
-    kick_generation: u64,
-    kick_actions: Option<Arc<KickActions>>,
-    kick_login: Option<String>,
-    youtube_generation: u64,
-    youtube_actions: Option<Arc<YoutubeActions>>,
+    eventsub: EventsubAuth,
+}
+
+struct KickSlotData {
+    actions: Arc<KickActions>,
+    login: String,
+}
+
+struct YoutubeSlotData {
+    actions: Arc<YoutubeActions>,
     /// (channel title, channel id) of the YouTube login.
-    youtube_account: Option<(String, String)>,
+    account: (String, String),
+}
+
+/// The mutable login state behind the session mutex. The `Arc` action handles and
+/// auth are what tabs pull at send/connect time; the account names and
+/// generations mirror into the broadcast snapshot.
+#[derive(Default)]
+struct State {
+    twitch: PlatformAuthSlot<TwitchSlotData>,
+    kick: PlatformAuthSlot<KickSlotData>,
+    youtube: PlatformAuthSlot<YoutubeSlotData>,
 }
 
 impl State {
     fn snapshot(&self) -> LoginState {
         LoginState {
-            twitch: self.twitch_auth.as_ref().map(|a| a.login.clone()),
-            kick: self.kick_login.clone(),
-            youtube: self.youtube_account.as_ref().map(|(name, _)| name.clone()),
-            youtube_channel_id: self.youtube_account.as_ref().map(|(_, id)| id.clone()),
-            twitch_generation: self.twitch_generation,
-            kick_generation: self.kick_generation,
-            youtube_generation: self.youtube_generation,
+            twitch: self.twitch.active.as_ref().map(|d| d.auth.login.clone()),
+            kick: self.kick.active.as_ref().map(|d| d.login.clone()),
+            youtube: self.youtube.active.as_ref().map(|d| d.account.0.clone()),
+            youtube_channel_id: self.youtube.active.as_ref().map(|d| d.account.1.clone()),
+            twitch_generation: self.twitch.generation(),
+            kick_generation: self.kick.generation(),
+            youtube_generation: self.youtube.generation(),
         }
     }
 }
-
-/// Serializes disk read-modify-write for Twitch login/logout.
-static TWITCH_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Serializes disk read-modify-write for Kick token refreshes vs. login/logout.
-static KICK_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Serializes disk read-modify-write for YouTube token refreshes vs. login/logout.
-static YOUTUBE_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shared, app-wide login. Clone is cheap (`Arc`/`Handle`/`watch`).
 #[derive(Clone)]
@@ -288,9 +432,6 @@ pub struct Session {
     changes: watch::Sender<LoginState>,
     /// Built-in/overridable Twitch app id (Twitch needs no secret).
     twitch_client_id: String,
-    twitch_gen: Arc<AtomicU64>,
-    kick_gen: Arc<AtomicU64>,
-    youtube_gen: Arc<AtomicU64>,
     #[cfg(test)]
     persist: bool,
 }
@@ -304,9 +445,6 @@ impl Session {
             rt: Handle::current(),
             changes,
             twitch_client_id: "test-client".into(),
-            twitch_gen: Arc::new(AtomicU64::new(0)),
-            kick_gen: Arc::new(AtomicU64::new(0)),
-            youtube_gen: Arc::new(AtomicU64::new(0)),
             persist: false,
         }
     }
@@ -314,70 +452,47 @@ impl Session {
     #[cfg(test)]
     pub(crate) async fn set_kick_actions_for_test(&self, login: &str, actions: KickActions) {
         let mut s = self.state.lock().await;
-        s.kick_generation += 1;
-        let generation = s.kick_generation;
-        self.kick_gen.store(generation, Ordering::Release);
-        s.kick_actions = Some(Arc::new(actions));
-        s.kick_login = Some(login.to_string());
+        s.kick.set_with(|_, _| KickSlotData {
+            actions: Arc::new(actions),
+            login: login.to_string(),
+        });
         self.publish_locked(&s, &format!("logged in to Kick as {login} (test)"));
     }
+
     /// Builds the session, synchronously loading any saved logins so tabs connect
     /// authenticated from their very first join (no anonymous→authed reconnect
     /// race at startup).
     pub fn new(rt: Handle, twitch_client_id: String) -> Self {
         let mut state = State::default();
-        let twitch_gen = Arc::new(AtomicU64::new(0));
-        let kick_gen = Arc::new(AtomicU64::new(0));
-        let youtube_gen = Arc::new(AtomicU64::new(0));
         if let Ok(Some(creds)) = bks_auth::twitch::load() {
-            state.twitch_generation = 1;
-            twitch_gen.store(1, Ordering::Release);
-            set_twitch_scopes(Some(&creds.scopes));
-            state.twitch_auth = Some(TwitchAuth {
-                login: creds.login.clone(),
-                oauth_pass: creds.irc_pass(),
-            });
-            state.twitch_eventsub = Some(EventsubAuth {
-                client_id: twitch_client_id.clone(),
-                token: creds.access_token.clone(),
-                user_id: creds.user_id.clone(),
-                scopes: creds.scopes.clone(),
-            });
-            let actions = Arc::new(TwitchActions::new(
-                twitch_client_id.clone(),
-                creds.access_token,
-                creds.user_id,
-            ));
-            spawn_block_list_sync(
-                &rt,
-                Arc::clone(&actions),
-                &creds.scopes,
-                Arc::clone(&twitch_gen),
-                1,
-            );
-            state.twitch_actions = Some(actions);
+            let scopes = creds.scopes.clone();
+            let (generation, guard) = state
+                .twitch
+                .set_with(|_, _| build_twitch_slot(&twitch_client_id, creds));
+            set_twitch_scopes(Some(&scopes));
+            if let Some(ref data) = state.twitch.active {
+                spawn_block_list_sync(
+                    &rt,
+                    Arc::clone(&data.actions),
+                    &scopes,
+                    guard.generation,
+                    generation,
+                );
+            }
         }
         if let Ok(Some(creds)) = bks_auth::kick::load() {
-            state.kick_generation = 1;
-            kick_gen.store(1, Ordering::Release);
-            state.kick_actions = Some(Arc::new(kick_actions(
-                &creds,
-                rt.clone(),
-                Arc::clone(&kick_gen),
-                state.kick_generation,
-            )));
-            state.kick_login = Some(creds.username);
+            let username = creds.username.clone();
+            state.kick.set_with(|generation, guard| KickSlotData {
+                actions: Arc::new(kick_actions(&creds, rt.clone(), guard, generation)),
+                login: username,
+            });
         }
         if let Ok(Some(creds)) = bks_auth::youtube::load() {
-            state.youtube_generation = 1;
-            youtube_gen.store(1, Ordering::Release);
-            state.youtube_actions = Some(Arc::new(youtube_actions(
-                &creds,
-                rt.clone(),
-                Arc::clone(&youtube_gen),
-                state.youtube_generation,
-            )));
-            state.youtube_account = Some((creds.channel_title, creds.channel_id));
+            let account = (creds.channel_title.clone(), creds.channel_id.clone());
+            state.youtube.set_with(|generation, guard| YoutubeSlotData {
+                actions: Arc::new(youtube_actions(&creds, rt.clone(), guard, generation)),
+                account,
+            });
         }
 
         let (changes, _) = watch::channel(state.snapshot());
@@ -386,9 +501,6 @@ impl Session {
             rt,
             changes,
             twitch_client_id,
-            twitch_gen,
-            kick_gen,
-            youtube_gen,
             #[cfg(test)]
             persist: true,
         }
@@ -404,7 +516,13 @@ impl Session {
     /// The current Twitch auth, if logged in (used in tests).
     #[cfg(test)]
     pub async fn twitch_auth(&self) -> Option<TwitchAuth> {
-        self.state.lock().await.twitch_auth.clone()
+        self.state
+            .lock()
+            .await
+            .twitch
+            .active
+            .as_ref()
+            .map(|d| d.auth.clone())
     }
 
     /// Snapshots IRC and EventSub auth atomically under one lock so a reconnect
@@ -412,15 +530,30 @@ impl Session {
     /// concurrent login/logout.
     pub async fn twitch_connect_auth(&self) -> (Option<TwitchAuth>, Option<EventsubAuth>) {
         let s = self.state.lock().await;
-        (s.twitch_auth.clone(), s.twitch_eventsub.clone())
+        match &s.twitch.active {
+            Some(d) => (Some(d.auth.clone()), Some(d.eventsub.clone())),
+            None => (None, None),
+        }
     }
 
     pub async fn twitch_actions(&self) -> Option<Arc<TwitchActions>> {
-        self.state.lock().await.twitch_actions.clone()
+        self.state
+            .lock()
+            .await
+            .twitch
+            .active
+            .as_ref()
+            .map(|d| Arc::clone(&d.actions))
     }
 
     pub async fn kick_actions(&self) -> Option<Arc<KickActions>> {
-        self.state.lock().await.kick_actions.clone()
+        self.state
+            .lock()
+            .await
+            .kick
+            .active
+            .as_ref()
+            .map(|d| Arc::clone(&d.actions))
     }
 
     pub fn kick_logged_in(&self) -> bool {
@@ -428,17 +561,99 @@ impl Session {
     }
 
     pub async fn youtube_actions(&self) -> Option<Arc<YoutubeActions>> {
-        self.state.lock().await.youtube_actions.clone()
+        self.state
+            .lock()
+            .await
+            .youtube
+            .active
+            .as_ref()
+            .map(|d| Arc::clone(&d.actions))
     }
 
     pub fn youtube_logged_in(&self) -> bool {
         self.changes.borrow().youtube()
     }
 
+    /// The current login snapshot, read synchronously (no await) so the GPUI side
+    /// can render account status. Reflects the latest broadcast state.
+    pub fn login_state(&self) -> LoginState {
+        self.changes.borrow().clone()
+    }
+
+    /// Runs a browser OAuth flow, applies the credentials to in-memory state
+    /// (bumping the slot's generation first so racing refreshes/logouts observe
+    /// it under the persist lock), and saves them to disk.
+    fn login_and_persist<C, LoginFut, ApplyFut>(
+        &self,
+        platform: &'static str,
+        events: Sink,
+        login_fut: LoginFut,
+        apply: impl FnOnce(Session, C) -> ApplyFut + Send + 'static,
+        save: fn(&C) -> anyhow::Result<()>,
+    ) where
+        C: Clone + Send + 'static,
+        LoginFut: Future<Output = anyhow::Result<C>> + Send + 'static,
+        ApplyFut: Future<Output = (u64, SlotGuard)> + Send + 'static,
+    {
+        let this = self.clone();
+        tracing::info!("opening browser for {platform} login");
+        self.rt.spawn(async move {
+            let creds = match login_fut.await {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = events
+                        .send(ChatEvent::Error(format!(
+                            "{} login failed: {err:#}",
+                            platform.to_ascii_lowercase()
+                        )))
+                        .await;
+                    return;
+                }
+            };
+            let (expected_gen, guard) = apply(this, creds.clone()).await;
+            if let Err(err) = guard.run_if_gen(expected_gen, move || save(&creds)).await {
+                let _ = events
+                    .send(ChatEvent::Error(format!(
+                        "could not save {platform} login: {err:#}"
+                    )))
+                    .await;
+            }
+        });
+    }
+
+    /// Clears in-memory state and advances generation BEFORE clearing disk
+    /// storage so any racing refresh/login observes the generation change under
+    /// the slot's persist lock.
+    fn logout_and_clear<R, PostFut>(
+        &self,
+        clear_state: impl FnOnce(&mut State) -> (u64, SlotGuard, &'static str) + Send + 'static,
+        clear_disk: impl FnOnce() -> anyhow::Result<R> + Send + 'static,
+        post_clear: impl FnOnce(R) -> PostFut + Send + 'static,
+    ) where
+        R: Send + 'static,
+        PostFut: Future<Output = ()> + Send + 'static,
+    {
+        let this = self.clone();
+        self.rt.spawn(async move {
+            let (expected_gen, guard) = {
+                let mut s = this.state.lock().await;
+                let (expected_gen, guard, notice) = clear_state(&mut s);
+                this.publish_locked(&s, notice);
+                (expected_gen, guard)
+            };
+            #[cfg(test)]
+            if !this.persist {
+                return;
+            }
+            if let Ok(Some(result)) = guard.run_if_gen(expected_gen, clear_disk).await {
+                post_clear(result).await;
+            }
+        });
+    }
+
     /// Runs the Google login in the browser with the app's Google client (see
     /// `bks_auth::youtube::active_client`), saves, and applies it.
     pub fn youtube_login(&self, events: Sink) {
-        let this = self.clone();
         let Some(client) = bks_auth::youtube::active_client() else {
             if let Err(smol::channel::TrySendError::Full(delivered)) = events.try_send(
                 ChatEvent::Error("YouTube login isn't available in this build".into()),
@@ -449,83 +664,32 @@ impl Session {
             }
             return;
         };
-        tracing::info!("opening browser for YouTube login");
-        self.rt.spawn(async move {
-            let creds = match bks_auth::youtube::login(client).await {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = events
-                        .send(ChatEvent::Error(format!("youtube login failed: {err:#}")))
-                        .await;
-                    return;
-                }
-            };
-            // Apply + bump generation BEFORE saving so any concurrent refresh/logout
-            // sees the new generation under `YOUTUBE_PERSIST_LOCK`.
-            let expected_gen = this.apply_youtube(creds.clone()).await;
-            let youtube_gen = Arc::clone(&this.youtube_gen);
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                let _guard = YOUTUBE_PERSIST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if youtube_gen.load(Ordering::Acquire) != expected_gen {
-                    return Ok(());
-                }
-                bks_auth::youtube::save(&creds)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-            {
-                let _ = events
-                    .send(ChatEvent::Error(format!(
-                        "could not save YouTube login: {err:#}"
-                    )))
-                    .await;
-            }
-        });
+        self.login_and_persist(
+            "YouTube",
+            events,
+            bks_auth::youtube::login(client),
+            |this, creds| async move { this.apply_youtube(creds).await },
+            bks_auth::youtube::save,
+        );
     }
 
     pub fn youtube_logout(&self) {
-        let this = self.clone();
-        self.rt.spawn(async move {
-            // Bump generation and clear active state BEFORE clearing disk storage so
-            // any in-flight token refresh either finishes before `load()+clear()` (and
-            // gets revoked) or observes the generation change under `YOUTUBE_PERSIST_LOCK`.
-            let expected_gen = {
-                let mut s = this.state.lock().await;
-                s.youtube_actions = None;
-                s.youtube_account = None;
-                s.youtube_generation += 1;
-                this.youtube_gen
-                    .store(s.youtube_generation, Ordering::Release);
-                this.publish_locked(&s, "logged out of YouTube");
-                s.youtube_generation
-            };
-            let youtube_gen = Arc::clone(&this.youtube_gen);
-            let stored = tokio::task::spawn_blocking(move || {
-                let _guard = YOUTUBE_PERSIST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if youtube_gen.load(Ordering::Acquire) != expected_gen {
-                    return None;
-                }
+        self.logout_and_clear(
+            |s| {
+                let (generation, guard) = s.youtube.clear();
+                (generation, guard, "logged out of YouTube")
+            },
+            || {
                 let stored = bks_auth::youtube::load().ok().flatten();
                 let _ = bks_auth::youtube::clear();
-                stored
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some(creds) = stored {
-                bks_auth::youtube::revoke(&creds).await;
-            }
-        });
-    }
-
-    /// The current login snapshot, read synchronously (no await) so the GPUI side
-    /// can render account status. Reflects the latest broadcast state.
-    pub fn login_state(&self) -> LoginState {
-        self.changes.borrow().clone()
+                Ok(stored)
+            },
+            |stored| async move {
+                if let Some(creds) = stored {
+                    bks_auth::youtube::revoke(&creds).await;
+                }
+            },
+        );
     }
 
     /// Runs Twitch OAuth in the browser with the scopes `choice` selects, saves,
@@ -533,247 +697,124 @@ impl Session {
     /// *this attempt* go (the issuing feed); the resulting state change is
     /// broadcast to all tabs.
     pub fn twitch_login(&self, events: Sink, choice: ScopeChoice) {
-        let this = self.clone();
-        tracing::info!("opening browser for Twitch login");
-        self.rt.spawn(async move {
-            let creds = match bks_auth::twitch::login(&this.twitch_client_id, choice).await {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = events
-                        .send(ChatEvent::Error(format!("twitch login failed: {err:#}")))
-                        .await;
-                    return;
-                }
-            };
-            let expected_gen = this.apply_twitch(creds.clone()).await;
-            let twitch_gen = Arc::clone(&this.twitch_gen);
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                let _guard = TWITCH_PERSIST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if twitch_gen.load(Ordering::Acquire) != expected_gen {
-                    return Ok(());
-                }
-                bks_auth::twitch::save(&creds)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-            {
-                let _ = events
-                    .send(ChatEvent::Error(format!(
-                        "could not save Twitch login: {err:#}"
-                    )))
-                    .await;
-            }
-        });
+        let client_id = self.twitch_client_id.clone();
+        self.login_and_persist(
+            "Twitch",
+            events,
+            async move { bks_auth::twitch::login(&client_id, choice).await },
+            |this, creds| async move { this.apply_twitch(creds).await },
+            bks_auth::twitch::save,
+        );
     }
 
     pub fn twitch_logout(&self) {
-        let this = self.clone();
-        self.rt.spawn(async move {
-            let expected_gen = {
-                let mut s = this.state.lock().await;
-                s.twitch_actions = None;
-                s.twitch_auth = None;
-                s.twitch_eventsub = None;
-                s.twitch_generation += 1;
-                this.twitch_gen
-                    .store(s.twitch_generation, Ordering::Release);
+        self.logout_and_clear(
+            |s| {
+                let (generation, guard) = s.twitch.clear();
                 // Updated under the state lock so concurrent login/logout
                 // cannot interleave `TWITCH_SCOPES` out of sync with `state`.
                 set_twitch_scopes(None);
                 clear_twitch_blocked();
-                this.publish_locked(&s, "logged out of Twitch");
-                s.twitch_generation
-            };
-            let twitch_gen = Arc::clone(&this.twitch_gen);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = TWITCH_PERSIST_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if twitch_gen.load(Ordering::Acquire) != expected_gen {
-                    return Ok(());
-                }
-                bks_auth::twitch::clear()
-            })
-            .await;
-        });
+                (generation, guard, "logged out of Twitch")
+            },
+            bks_auth::twitch::clear,
+            |()| async {},
+        );
     }
 
     pub fn kick_login(&self, events: Sink) {
         let broker = bks_auth::kick::broker_url();
-        let this = self.clone();
-        tracing::info!("opening browser for Kick login");
-        self.rt.spawn(async move {
-            let creds = match bks_auth::kick::login(&broker).await {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = events
-                        .send(ChatEvent::Error(format!("kick login failed: {err:#}")))
-                        .await;
-                    return;
-                }
-            };
-            // Apply + bump generation BEFORE saving so any concurrent refresh/logout
-            // sees the new generation under `KICK_PERSIST_LOCK`.
-            let expected_gen = this.apply_kick(creds.clone()).await;
-            let kick_gen = Arc::clone(&this.kick_gen);
-            if let Err(err) = tokio::task::spawn_blocking(move || {
-                let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if kick_gen.load(Ordering::Acquire) != expected_gen {
-                    return Ok(());
-                }
-                bks_auth::kick::save(&creds)
-            })
-            .await
-            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-            {
-                let _ = events
-                    .send(ChatEvent::Error(format!(
-                        "could not save Kick login: {err:#}"
-                    )))
-                    .await;
-            }
-        });
+        self.login_and_persist(
+            "Kick",
+            events,
+            async move { bks_auth::kick::login(&broker).await },
+            |this, creds| async move { this.apply_kick(creds).await },
+            bks_auth::kick::save,
+        );
     }
 
     pub fn kick_logout(&self) {
-        let this = self.clone();
-        self.rt.spawn(async move {
-            // Invalidate the generation before clearing stored tokens so a racing
-            // background refresh or login cannot interleave out of order.
-            let expected_gen = {
-                let mut s = this.state.lock().await;
-                s.kick_actions = None;
-                s.kick_login = None;
-                s.kick_generation += 1;
-                this.kick_gen.store(s.kick_generation, Ordering::Release);
-                this.publish_locked(&s, "logged out of Kick");
-                s.kick_generation
-            };
-            #[cfg(test)]
-            if !this.persist {
-                return;
-            }
-            let kick_gen = Arc::clone(&this.kick_gen);
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                if kick_gen.load(Ordering::Acquire) != expected_gen {
-                    return Ok(());
-                }
-                bks_auth::kick::clear()
-            })
-            .await;
-        });
+        self.logout_and_clear(
+            |s| {
+                let (generation, guard) = s.kick.clear();
+                (generation, guard, "logged out of Kick")
+            },
+            bks_auth::kick::clear,
+            |()| async {},
+        );
     }
 
-    async fn apply_twitch(&self, creds: bks_auth::twitch::Credentials) -> u64 {
+    async fn apply_twitch(&self, creds: bks_auth::twitch::Credentials) -> (u64, SlotGuard) {
+        let login = creds.login.clone();
         let scopes = creds.scopes.clone();
-        let auth = TwitchAuth {
-            login: creds.login.clone(),
-            oauth_pass: creds.irc_pass(),
-        };
-        let eventsub = EventsubAuth {
-            client_id: self.twitch_client_id.clone(),
-            token: creds.access_token.clone(),
-            user_id: creds.user_id.clone(),
-            scopes: creds.scopes,
-        };
-        let actions = Arc::new(TwitchActions::new(
-            self.twitch_client_id.clone(),
-            creds.access_token,
-            creds.user_id,
-        ));
+        let slot_data = build_twitch_slot(&self.twitch_client_id, creds);
+        let actions = Arc::clone(&slot_data.actions);
         let mut s = self.state.lock().await;
-        s.twitch_auth = Some(auth);
-        s.twitch_eventsub = Some(eventsub);
-        s.twitch_actions = Some(Arc::clone(&actions));
-        s.twitch_generation += 1;
-        let expected_gen = s.twitch_generation;
-        self.twitch_gen.store(expected_gen, Ordering::Release);
+        let (expected_gen, guard) = s.twitch.set_with(|_, _| slot_data);
         set_twitch_scopes(Some(&scopes));
         clear_twitch_blocked();
         spawn_block_list_sync(
             &self.rt,
             actions,
             &scopes,
-            Arc::clone(&self.twitch_gen),
+            Arc::clone(&guard.generation),
             expected_gen,
         );
-        this_publish_locked(
-            &self.changes,
-            &s,
-            &format!("logged in to Twitch as {}", creds.login),
-        );
-        expected_gen
+        self.publish_locked(&s, &format!("logged in to Twitch as {login}"));
+        (expected_gen, guard)
     }
 
-    async fn apply_kick(&self, creds: bks_auth::kick::Credentials) -> u64 {
+    async fn apply_kick(&self, creds: bks_auth::kick::Credentials) -> (u64, SlotGuard) {
+        let username = creds.username.clone();
         let mut s = self.state.lock().await;
-        s.kick_generation += 1;
-        let generation = s.kick_generation;
-        self.kick_gen.store(generation, Ordering::Release);
-        let actions = Arc::new(kick_actions(
-            &creds,
-            self.rt.clone(),
-            Arc::clone(&self.kick_gen),
-            generation,
-        ));
-        s.kick_actions = Some(actions);
-        s.kick_login = Some(creds.username.clone());
-        self.publish_locked(&s, &format!("logged in to Kick as {}", creds.username));
-        generation
+        let (generation, guard) = s.kick.set_with(|generation, guard| KickSlotData {
+            actions: Arc::new(kick_actions(&creds, self.rt.clone(), guard, generation)),
+            login: creds.username.clone(),
+        });
+        self.publish_locked(&s, &format!("logged in to Kick as {username}"));
+        (generation, guard)
     }
 
-    async fn apply_youtube(&self, creds: bks_auth::youtube::Credentials) -> u64 {
-        let mut s = self.state.lock().await;
-        s.youtube_generation += 1;
-        let generation = s.youtube_generation;
-        self.youtube_gen.store(generation, Ordering::Release);
-        let actions = Arc::new(youtube_actions(
-            &creds,
-            self.rt.clone(),
-            Arc::clone(&self.youtube_gen),
-            generation,
-        ));
+    async fn apply_youtube(&self, creds: bks_auth::youtube::Credentials) -> (u64, SlotGuard) {
         let title = creds.channel_title.clone();
-        s.youtube_actions = Some(actions);
-        s.youtube_account = Some((creds.channel_title, creds.channel_id));
+        let mut s = self.state.lock().await;
+        let (generation, guard) = s.youtube.set_with(|generation, guard| YoutubeSlotData {
+            actions: Arc::new(youtube_actions(&creds, self.rt.clone(), guard, generation)),
+            account: (creds.channel_title.clone(), creds.channel_id.clone()),
+        });
         self.publish_locked(&s, &format!("logged in to YouTube as {title}"));
-        generation
+        (generation, guard)
     }
 
     /// Pushes the new login snapshot to subscribers while the caller holds
     /// `self.state`'s mutex so concurrent mutations cannot publish out of order.
     fn publish_locked(&self, state: &State, notice: &str) {
-        this_publish_locked(&self.changes, state, notice);
+        tracing::info!("{notice}");
+        self.changes.send_replace(state.snapshot());
     }
 }
 
-fn this_publish_locked(changes: &watch::Sender<LoginState>, state: &State, notice: &str) {
-    tracing::info!("{notice}");
-    changes.send_replace(state.snapshot());
-}
-
-/// Builds a refresh-aware [`KickActions`] from saved credentials (carrying the
-/// refresh token + broker so it can renew an expired access token on a 401).
-fn kick_actions(
-    creds: &bks_auth::kick::Credentials,
-    rt: Handle,
-    kick_gen: Arc<AtomicU64>,
-    expected_gen: u64,
-) -> KickActions {
-    KickActions::new(
-        creds.access_token.clone(),
-        creds.refresh_token.clone(),
-        creds.broker_url.clone(),
-    )
-    .with_on_refreshed(persist_refreshed_kick(
-        creds.user_id.clone(),
-        rt,
-        kick_gen,
-        expected_gen,
-    ))
+fn build_twitch_slot(client_id: &str, creds: bks_auth::twitch::Credentials) -> TwitchSlotData {
+    let auth = TwitchAuth {
+        login: creds.login.clone(),
+        oauth_pass: creds.irc_pass(),
+    };
+    let eventsub = EventsubAuth {
+        client_id: client_id.to_string(),
+        token: creds.access_token.clone(),
+        user_id: creds.user_id.clone(),
+        scopes: creds.scopes,
+    };
+    let actions = Arc::new(TwitchActions::new(
+        client_id.to_string(),
+        creds.access_token,
+        creds.user_id,
+    ));
+    TwitchSlotData {
+        actions,
+        auth,
+        eventsub,
+    }
 }
 
 /// Returns true only when the stored account matches and no logout/re-login has
@@ -787,48 +828,39 @@ fn refresh_still_valid(
     gen_counter.load(Ordering::Acquire) == expected_gen && stored_id == expected_id
 }
 
-/// The callback the actions invoke after refreshing their token: merge the rotated
-/// `(access, refresh)` tokens into the stored Kick credentials and re-save them
-/// off the Tokio async worker thread, verifying both session generation and
-/// `user_id` under [`KICK_PERSIST_LOCK`] so a refresh racing a logout/account-switch
-/// cannot overwrite cleared or different credentials.
-fn persist_refreshed_kick(
-    expected_user_id: String,
+/// Builds a refresh-aware [`KickActions`] from saved credentials (carrying the
+/// refresh token + broker so it can renew an expired access token on a 401).
+fn kick_actions(
+    creds: &bks_auth::kick::Credentials,
     rt: Handle,
-    kick_gen: Arc<AtomicU64>,
+    guard: SlotGuard,
     expected_gen: u64,
-) -> bks_kick::OnRefreshed {
-    Arc::new(move |access_token: String, refresh_token: String| {
-        let expected_user_id = expected_user_id.clone();
-        let kick_gen = Arc::clone(&kick_gen);
-        rt.spawn_blocking(move || {
-            let _guard = KICK_PERSIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if kick_gen.load(Ordering::Acquire) != expected_gen {
-                tracing::debug!("skipping Kick refresh persist: session generation changed");
-                return;
-            }
-            match bks_auth::kick::load() {
-                Ok(Some(mut creds))
-                    if refresh_still_valid(
-                        &kick_gen,
-                        expected_gen,
-                        &creds.user_id,
-                        &expected_user_id,
-                    ) =>
-                {
+) -> KickActions {
+    let expected_user_id = creds.user_id.clone();
+    KickActions::new(
+        creds.access_token.clone(),
+        creds.refresh_token.clone(),
+        creds.broker_url.clone(),
+    )
+    .with_on_refreshed(Arc::new(
+        move |access_token: String, refresh_token: String| {
+            guard.persist_refresh(
+                &rt,
+                RefreshPersistence {
+                    platform: "Kick",
+                    expected_gen,
+                    expected_id: expected_user_id.clone(),
+                    load: bks_auth::kick::load,
+                    id_of: |c| &c.user_id,
+                    save: bks_auth::kick::save,
+                },
+                move |creds| {
                     creds.access_token = access_token;
                     creds.refresh_token = refresh_token;
-                    if let Err(err) = bks_auth::kick::save(&creds) {
-                        tracing::warn!("could not persist refreshed Kick token: {err:#}");
-                    }
-                }
-                Ok(Some(_)) => {
-                    tracing::debug!("skipping Kick refresh persist: active account changed");
-                }
-                _ => tracing::warn!("refreshed Kick token but no stored credentials to update"),
-            }
-        });
-    })
+                },
+            );
+        },
+    ))
 }
 
 /// Builds [`YoutubeActions`] from saved credentials; a refreshed access token
@@ -836,7 +868,7 @@ fn persist_refreshed_kick(
 fn youtube_actions(
     creds: &bks_auth::youtube::Credentials,
     rt: Handle,
-    youtube_gen: Arc<AtomicU64>,
+    guard: SlotGuard,
     expected_gen: u64,
 ) -> YoutubeActions {
     let expected_channel_id = creds.channel_id.clone();
@@ -848,38 +880,22 @@ fn youtube_actions(
         creds.client.secret.clone(),
     );
     actions.set_on_refreshed(Arc::new(move |access, refresh, expires_at| {
-        let expected_channel_id = expected_channel_id.clone();
-        let youtube_gen = Arc::clone(&youtube_gen);
-        rt.spawn_blocking(move || {
-            let _guard = YOUTUBE_PERSIST_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if youtube_gen.load(Ordering::Acquire) != expected_gen {
-                tracing::debug!("skipping YouTube refresh persist: session generation changed");
-                return;
-            }
-            match bks_auth::youtube::load() {
-                Ok(Some(mut creds))
-                    if refresh_still_valid(
-                        &youtube_gen,
-                        expected_gen,
-                        &creds.channel_id,
-                        &expected_channel_id,
-                    ) =>
-                {
-                    creds.access_token = access;
-                    creds.refresh_token = refresh;
-                    creds.expires_at = expires_at;
-                    if let Err(err) = bks_auth::youtube::save(&creds) {
-                        tracing::warn!("could not persist refreshed YouTube token: {err:#}");
-                    }
-                }
-                Ok(Some(_)) => {
-                    tracing::debug!("skipping YouTube refresh persist: active account changed");
-                }
-                _ => tracing::warn!("refreshed YouTube token but no stored credentials to update"),
-            }
-        });
+        guard.persist_refresh(
+            &rt,
+            RefreshPersistence {
+                platform: "YouTube",
+                expected_gen,
+                expected_id: expected_channel_id.clone(),
+                load: bks_auth::youtube::load,
+                id_of: |c| &c.channel_id,
+                save: bks_auth::youtube::save,
+            },
+            move |creds| {
+                creds.access_token = access;
+                creds.refresh_token = refresh;
+                creds.expires_at = expires_at;
+            },
+        );
     }));
     actions
 }
@@ -933,23 +949,23 @@ mod tests {
         };
         session.apply_kick(kick_creds.clone()).await;
         let k_first = session.login_state();
-        session.apply_kick(kick_creds).await;
+        let (_, k_guard) = session.apply_kick(kick_creds).await;
         let k_second = session.login_state();
         assert!(k_second.kick_generation > k_first.kick_generation);
         assert!(!refresh_still_valid(
-            &session.kick_gen,
+            &k_guard.generation,
             k_first.kick_generation,
             "42",
             "42"
         ));
         assert!(refresh_still_valid(
-            &session.kick_gen,
+            &k_guard.generation,
             k_second.kick_generation,
             "42",
             "42"
         ));
         assert!(!refresh_still_valid(
-            &session.kick_gen,
+            &k_guard.generation,
             k_second.kick_generation,
             "99",
             "42"
@@ -968,17 +984,17 @@ mod tests {
         };
         session.apply_youtube(yt_creds.clone()).await;
         let y_first = session.login_state();
-        session.apply_youtube(yt_creds).await;
+        let (_, y_guard) = session.apply_youtube(yt_creds).await;
         let y_second = session.login_state();
         assert!(y_second.youtube_generation > y_first.youtube_generation);
         assert!(!refresh_still_valid(
-            &session.youtube_gen,
+            &y_guard.generation,
             y_first.youtube_generation,
             "UC123",
             "UC123"
         ));
         assert!(refresh_still_valid(
-            &session.youtube_gen,
+            &y_guard.generation,
             y_second.youtube_generation,
             "UC123",
             "UC123"
@@ -988,21 +1004,26 @@ mod tests {
     #[test]
     fn twitch_blocked_cache_tracks_updates() {
         let mut blocked = TwitchBlockedUsers::default();
-        blocked.replace(&[bks_twitch::Chatter {
+        let chatters = [bks_twitch::Chatter {
             user_id: "100".into(),
             user_login: "BadUser".into(),
             user_name: "BadUser".into(),
-        }]);
+        }];
+        assert!(blocked.replace(&chatters));
+        assert!(!blocked.replace(&chatters), "identical replace is a no-op");
         assert!(blocked.contains("100", ""));
         assert!(blocked.contains("", "baduser"));
         assert!(!blocked.contains("200", "other"));
 
-        blocked.mark("200".into(), "Troll".into());
+        assert!(blocked.mark("200".into(), "Troll".into()));
+        assert!(!blocked.mark("200".into(), "TROLL".into()));
         assert!(blocked.contains("200", "troll"));
-        blocked.unmark("200", "troll");
+        assert!(blocked.unmark("200", "troll"));
+        assert!(!blocked.unmark("200", "troll"));
         assert!(!blocked.contains("200", "troll"));
 
-        blocked.clear();
+        assert!(blocked.clear());
+        assert!(!blocked.clear());
         assert!(!blocked.contains("100", "baduser"));
     }
 }

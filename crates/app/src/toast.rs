@@ -3,6 +3,9 @@
 
 use crate::settings::ToastKind;
 
+#[cfg(windows)]
+const TOAST_QUEUE_CAPACITY: usize = 16;
+
 /// Sends a desktop notification when enabled for `kind`, Streamer Mode is off,
 /// and the Backseater window is unfocused/minimized.
 pub(crate) fn notify(kind: ToastKind, title: &str, body: &str) {
@@ -13,6 +16,14 @@ pub(crate) fn notify(kind: ToastKind, title: &str, body: &str) {
         return;
     }
     dispatch_toast(title, body);
+}
+
+/// Signals the background toast worker thread to remove any active tray icon,
+/// destroy its message-only window, and exit cleanly.
+#[allow(dead_code)] // Wired up on app quit in Wave 2.
+pub fn shutdown() {
+    #[cfg(windows)]
+    shutdown_worker();
 }
 
 /// Encodes `text` into `buf` as NUL-terminated UTF-16 without splitting scalar
@@ -58,23 +69,72 @@ fn is_app_focused() -> bool {
 }
 
 #[cfg(windows)]
-fn dispatch_toast(title: &str, body: &str) {
-    use std::sync::{OnceLock, mpsc};
+enum WorkerState {
+    Uninit,
+    Running {
+        tx: std::sync::mpsc::SyncSender<(String, String)>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    },
+    Stopped,
+}
 
-    static TX: OnceLock<mpsc::Sender<(String, String)>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(String, String)>();
-        std::thread::Builder::new()
-            .name("bks-toast".into())
-            .spawn(move || toast_worker(rx))
-            .ok();
-        tx
-    });
-    let _ = tx.send((title.to_string(), body.to_string()));
+#[cfg(windows)]
+static WORKER: std::sync::Mutex<WorkerState> = std::sync::Mutex::new(WorkerState::Uninit);
+
+#[cfg(windows)]
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn dispatch_toast(title: &str, body: &str) {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
+    if SHUTDOWN.load(Ordering::Acquire) {
+        return;
+    }
+
+    let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = match &mut *guard {
+        WorkerState::Uninit => {
+            let (tx, rx) = mpsc::sync_channel::<(String, String)>(TOAST_QUEUE_CAPACITY);
+            let handle = std::thread::Builder::new()
+                .name("bks-toast".into())
+                .spawn(move || toast_worker(rx))
+                .ok();
+            *guard = WorkerState::Running { tx, handle };
+            match &*guard {
+                WorkerState::Running { tx, .. } => tx,
+                _ => unreachable!(),
+            }
+        }
+        WorkerState::Running { tx, .. } => tx,
+        WorkerState::Stopped => return,
+    };
+    let _ = tx.try_send((title.to_string(), body.to_string()));
+}
+
+#[cfg(windows)]
+fn shutdown_worker() {
+    use std::sync::atomic::Ordering;
+
+    SHUTDOWN.store(true, Ordering::Release);
+    let running = {
+        let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, WorkerState::Stopped)
+    };
+    if let WorkerState::Running { tx, handle } = running {
+        // Dropping `tx` disconnects `rx` immediately, waking `recv` / `recv_timeout`
+        // so `NIM_DELETE` + `DestroyWindow` always run before process exit.
+        drop(tx);
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[cfg(windows)]
 fn toast_worker(rx: std::sync::mpsc::Receiver<(String, String)>) {
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -138,6 +198,9 @@ fn toast_worker(rx: std::sync::mpsc::Receiver<(String, String)>) {
             rx.recv().ok()
         };
 
+        if SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
         let Some((title, body)) = msg else {
             break;
         };

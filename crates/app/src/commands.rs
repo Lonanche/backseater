@@ -29,6 +29,9 @@ pub struct CommandDef {
     /// Whether the command needs to be the *broadcaster* (Twitch only lets the
     /// channel owner raid or grant roles) — hidden from mere mods the same way.
     pub broadcaster_only: bool,
+    /// What the command implicitly acts on when invoked from a mod button
+    /// without explicit `{user}`/`{msg-id}` placeholders.
+    pub implicit_target: Option<ImplicitTarget>,
     /// The scopes the logged-in *Twitch* token needs to run this (empty = none:
     /// IRC/UI-only commands). Logins request a user-chosen scope tier
     /// (Settings → Account), so the popup hides commands the token can't run —
@@ -78,6 +81,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "announceblue",
@@ -88,6 +92,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "announcegreen",
@@ -98,6 +103,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "announceorange",
@@ -108,6 +114,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "announcepurple",
@@ -118,6 +125,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "ban",
@@ -128,6 +136,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK_YOUTUBE,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "block",
@@ -138,6 +147,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "chatters",
@@ -148,6 +158,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "clear",
@@ -158,6 +169,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "clip",
@@ -168,6 +180,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "color",
@@ -178,6 +191,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: None,
     },
     CommandDef {
         name: "commercial",
@@ -188,6 +202,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "delete",
@@ -200,6 +215,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK_YOUTUBE,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::MessageId),
     },
     CommandDef {
         name: "emoteonly",
@@ -210,6 +226,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "emoteonlyoff",
@@ -220,6 +237,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "followers",
@@ -230,6 +248,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "followersoff",
@@ -240,6 +259,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "game",
@@ -250,6 +270,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "marker",
@@ -260,6 +281,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "me",
@@ -270,6 +292,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: None,
     },
     CommandDef {
         name: "mod",
@@ -280,6 +303,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "mods",
@@ -290,6 +314,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "pin",
@@ -300,6 +325,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "raid",
@@ -310,6 +336,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "shoutout",
@@ -320,6 +347,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "slow",
@@ -330,6 +358,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "slowoff",
@@ -340,6 +369,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "streamtools",
@@ -350,6 +380,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "subscribers",
@@ -360,6 +391,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "subscribersoff",
@@ -370,6 +402,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "timeout",
@@ -380,6 +413,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK_YOUTUBE,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "title",
@@ -390,6 +424,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "unban",
@@ -400,6 +435,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK_YOUTUBE,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "unblock",
@@ -410,6 +446,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "uniquechat",
@@ -420,6 +457,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "uniquechatoff",
@@ -430,6 +468,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "unmod",
@@ -440,6 +479,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "unpin",
@@ -451,6 +491,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "unraid",
@@ -461,6 +502,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "unvip",
@@ -471,6 +513,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "usercard",
@@ -481,6 +524,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH_KICK,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "vip",
@@ -491,6 +535,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "vips",
@@ -501,6 +546,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: true,
         mod_only: true,
+        implicit_target: None,
     },
     CommandDef {
         name: "w",
@@ -511,6 +557,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: false,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "warn",
@@ -521,6 +568,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "monitor",
@@ -531,6 +579,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "restrict",
@@ -541,6 +590,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "unmonitor",
@@ -551,6 +601,7 @@ pub const COMMANDS: &[CommandDef] = &[
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
 ];
 
@@ -600,14 +651,15 @@ fn leading_command(template: &str) -> Option<&str> {
 }
 
 /// The implicit target of the command named `name` (an alias works too), or
-/// `None` for commands that don't lead with `<user>`/`<message-id>` — those
-/// need explicit placeholders on a mod button (or take no target at all).
+/// `None` for commands without an implicit user/message-id target.
 pub fn implicit_target(name: &str) -> Option<ImplicitTarget> {
-    match def_for(name)?.usage.split_whitespace().nth(1) {
-        Some("<user>") => Some(ImplicitTarget::User),
-        Some("<message-id>") => Some(ImplicitTarget::MessageId),
-        _ => None,
-    }
+    def_for(name)?.implicit_target
+}
+
+/// Whether `name` (canonical name or alias) is restricted to the channel
+/// broadcaster in the command registry.
+pub fn is_broadcaster_only(name: &str) -> bool {
+    def_for(name).is_some_and(|c| c.broadcaster_only)
 }
 
 /// Whether a mod button's command template needs the row's real message id:
@@ -787,6 +839,19 @@ mod tests {
         assert_eq!(implicit_target("slow"), None);
         assert_eq!(implicit_target("raid"), None); // <channel>, not <user>
         assert_eq!(implicit_target("nonsense"), None);
+        // Every typed `implicit_target` stays aligned with its documented usage.
+        for cmd in COMMANDS {
+            let from_usage = match cmd.usage.split_whitespace().nth(1) {
+                Some("<user>") => Some(ImplicitTarget::User),
+                Some("<message-id>") => Some(ImplicitTarget::MessageId),
+                _ => None,
+            };
+            assert_eq!(
+                cmd.implicit_target, from_usage,
+                "/{} implicit_target drifted from usage {:?}",
+                cmd.name, cmd.usage
+            );
+        }
     }
 
     #[test]

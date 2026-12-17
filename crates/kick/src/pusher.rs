@@ -3,10 +3,12 @@
 use std::collections::VecDeque;
 
 use anyhow::Context;
+use bks_platform::transport::{KeepaliveAction, WsKeepalive};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message as WsMessage};
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct PusherFrame {
@@ -28,19 +30,47 @@ fn frame_data<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
 const PUSHER_IDLE_PING: std::time::Duration = std::time::Duration::from_secs(60);
 const PUSHER_PONG_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Keepalive state carried across cancel-safe [`next_frame_until`] calls so a
-/// caller deadline timeout never resets an in-flight Pusher ping grace timer.
-pub(crate) struct Keepalive {
-    ping_sent: bool,
-    deadline: tokio::time::Instant,
+type PusherSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Live Pusher WebSocket session for Kick channels that have not migrated to
+/// Centrifugo (Centrifugo connections run through [`crate::feed_manager`]).
+pub(crate) struct Session {
+    socket: Box<PusherSocket>,
+    keepalive: WsKeepalive,
 }
 
-impl Default for Keepalive {
-    fn default() -> Self {
-        Self {
-            ping_sent: false,
-            deadline: tokio::time::Instant::now() + PUSHER_IDLE_PING,
+impl Session {
+    pub(crate) async fn open(
+        url: String,
+        primary: &str,
+        aliases: &[String],
+    ) -> anyhow::Result<(Self, VecDeque<PusherFrame>)> {
+        let (mut ws, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .context("connecting to Kick Pusher timed out")?
+        .context("connecting to Kick Pusher")?;
+        let pending = handshake(&mut ws, primary).await?;
+        for alias in aliases {
+            subscribe(&mut ws, alias).await?;
         }
+        tracing::debug!("kick chat {primary} over Pusher");
+        Ok((
+            Self {
+                socket: Box::new(ws),
+                keepalive: WsKeepalive::new(PUSHER_IDLE_PING, PUSHER_PONG_GRACE),
+            },
+            pending,
+        ))
+    }
+
+    pub(crate) async fn next_frame_until(
+        &mut self,
+        deadline: Option<tokio::time::Instant>,
+    ) -> anyhow::Result<NextEvent> {
+        next_frame_until(&mut self.socket, &mut self.keepalive, deadline).await
     }
 }
 
@@ -57,7 +87,7 @@ pub(crate) async fn next_frame<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut keepalive = Keepalive::default();
+    let mut keepalive = WsKeepalive::new(PUSHER_IDLE_PING, PUSHER_PONG_GRACE);
     match next_frame_until(socket, &mut keepalive, None).await? {
         NextEvent::Frame(f) => Ok(Some(f)),
         NextEvent::Closed => Ok(None),
@@ -67,12 +97,17 @@ where
 
 pub(crate) async fn next_frame_until<S>(
     socket: &mut WebSocketStream<S>,
-    keepalive: &mut Keepalive,
+    keepalive: &mut WsKeepalive,
     caller_deadline: Option<tokio::time::Instant>,
 ) -> anyhow::Result<NextEvent>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    enum PollOutcome<T> {
+        Frame(T),
+        Keepalive,
+    }
+
     loop {
         let caller_sleep = async {
             match caller_deadline {
@@ -80,31 +115,34 @@ where
                 None => std::future::pending().await,
             }
         };
-        let frame = tokio::select! {
+        let outcome = tokio::select! {
             biased;
             frame = socket.next() => {
-                keepalive.ping_sent = false;
-                keepalive.deadline = tokio::time::Instant::now() + PUSHER_IDLE_PING;
+                keepalive.on_activity();
                 match frame {
-                    Some(frame) => frame,
+                    Some(frame) => PollOutcome::Frame(frame),
                     None => return Ok(NextEvent::Closed),
                 }
             }
             () = caller_sleep => return Ok(NextEvent::Timeout),
-            () = tokio::time::sleep_until(keepalive.deadline) => {
-                if !keepalive.ping_sent {
+            () = keepalive.wait() => PollOutcome::Keepalive,
+        };
+        let frame = match outcome {
+            PollOutcome::Frame(frame) => frame,
+            PollOutcome::Keepalive => match keepalive.on_timeout() {
+                KeepaliveAction::SendPing => {
                     socket
                         .send(WsMessage::Text(
                             r#"{"event":"pusher:ping","data":{}}"#.into(),
                         ))
                         .await
                         .context("sending Kick Pusher keepalive ping")?;
-                    keepalive.ping_sent = true;
-                    keepalive.deadline = tokio::time::Instant::now() + PUSHER_PONG_GRACE;
                     continue;
                 }
-                anyhow::bail!("Kick Pusher connection timed out");
-            }
+                KeepaliveAction::TimedOut => {
+                    anyhow::bail!("Kick Pusher connection timed out");
+                }
+            },
         };
         match frame.context("Kick websocket error")? {
             WsMessage::Text(text) => {

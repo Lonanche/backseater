@@ -431,19 +431,8 @@ impl ChatView {
         } else {
             (link_bottom + GAP).min(vh - card_h - 8.).max(8.)
         };
-        // `top`/`x` are window coords (like `anchor`), but the overlay layer's
-        // local origin sits below the window top — gpui offsets an `absolute`
-        // overlay that's a flow child of the non-`relative` root by the chrome
-        // stacked above it. Subtract that measured offset (see
-        // `link_preview_offset`) so the card lands where `anchor` says.
-        let offset = self.link_preview_offset.get();
-        let local_top = top - f32::from(offset.y);
-        let local_x = x - f32::from(offset.x);
 
         let mut card = v_flex()
-            .absolute()
-            .left(px(local_x))
-            .top(px(local_top))
             .w(px(CARD_W))
             .p_1p5()
             .gap_1()
@@ -487,25 +476,17 @@ impl ChatView {
             }
         }
 
-        Some(gpui::deferred(div().absolute().inset_0().child(card)).into_any_element())
-    }
-
-    /// A zero-cost element that continuously records the overlay layer's
-    /// window-space origin into [`link_preview_offset`]. Rendered *unconditionally*
-    /// (see [`render`](Self::render)) so the offset is always warm — otherwise the
-    /// first preview would paint one frame at the wrong spot (offset still `(0,0)`)
-    /// before the measure landed. Matches the `inset_0` layer the card renders in.
-    pub(super) fn link_preview_probe(&self) -> gpui::AnyElement {
-        let offset_cell = self.link_preview_offset.clone();
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                gpui::canvas(move |b, _, _| offset_cell.set(b.origin), |_, _, _, _| ())
-                    .absolute()
-                    .size_full(),
+        // Position in exact window coordinates via `gpui::anchored()` while
+        // preserving the explicit above/below flip math computed above so the
+        // hover card never overlaps the hovered link.
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(gpui::point(px(x), px(top)))
+                    .child(card),
             )
-            .into_any_element()
+            .into_any_element(),
+        )
     }
 
     /// The emote-info popup overlay when one is open, else `None`. A transparent
@@ -610,22 +591,6 @@ impl ChatView {
 /// and the message id — the chatter's identity is resolved from that message when
 /// the click fires, so a row's click target carries one cheap id, not a copy of
 /// every field.
-/// Builds a message row's right-click handler: opens the message menu at the
-/// pointer. Captures the view handle + message id, like the other row callbacks.
-pub(super) fn row_menu_click_for(
-    entity: &Entity<ChatView>,
-    msg: &Message,
-) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
-    let entity = entity.clone();
-    let platform = msg.platform;
-    let msg_id = msg.id.clone();
-    move |ev, window, cx| {
-        entity.update(cx, |this, cx| {
-            this.open_row_menu(platform, &msg_id, ev.position, window, cx);
-        });
-    }
-}
-
 pub(super) fn name_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::NameClick {
     let entity = entity.clone();
     let platform = msg.platform;
@@ -634,24 +599,6 @@ pub(super) fn name_click_for(entity: &Entity<ChatView>, msg: &Message) -> render
         entity.update(cx, |this, cx| {
             this.open_usercard(platform, &msg_id, cx);
             cx.notify();
-        });
-    })
-}
-
-/// Builds the right-click-to-tag callback for one message: inserts `@name ` into
-/// the composer and switches the send target to the chatter's platform. Captures
-/// the author's display name + the row's platform (not the send target — tagging
-/// a Kick chatter always targets Kick).
-pub(super) fn name_right_click_for(
-    entity: &Entity<ChatView>,
-    msg: &Message,
-) -> render::NameRightClick {
-    let entity = entity.clone();
-    let display_name = msg.author.display_name.clone();
-    let platform = msg.platform;
-    Box::new(move |window: &mut Window, cx: &mut App| {
-        entity.update(cx, |this, cx| {
-            this.tag_user(&display_name, platform, window, cx);
         });
     })
 }
@@ -677,65 +624,6 @@ pub(super) fn mention_click_for_platform(
         entity.update(cx, |this, cx| {
             this.open_usercard_named(login, platform, cx);
             cx.notify();
-        });
-    })
-}
-
-/// Builds the reply-button callback for one message: starts a reply to it on the
-/// owning [`ChatView`]. Captures only the view handle + message id; the reply
-/// identity is resolved from the still-present row when clicked.
-pub(super) fn reply_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ReplyClick {
-    let entity = entity.clone();
-    let platform = msg.platform;
-    let msg_id = msg.id.clone();
-    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-        entity.update(cx, |this, cx| {
-            this.start_reply(platform, &msg_id, window, cx);
-        });
-    })
-}
-
-/// Builds the "replying to" line's click callback for one reply message: opens
-/// the thread panel seeded from it. Captures the view handle + message id; the
-/// chain is rebuilt from the live buffer when the panel renders.
-pub(super) fn thread_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ThreadClick {
-    let entity = entity.clone();
-    let msg_id = msg.id.clone();
-    std::rc::Rc::new(
-        move |anchor: Point<Pixels>, _window: &mut Window, cx: &mut App| {
-            entity.update(cx, |this, cx| {
-                this.open_thread_panel(&msg_id, anchor, cx);
-            });
-        },
-    )
-}
-
-/// Builds the mod-button-strip callback for one message (only called for rows
-/// whose platform the user can moderate): receives the clicked button's command
-/// template and runs it through [`ChatView::run_mod_button`], which resolves
-/// the author from the still-present row and dispatches at the row's platform.
-pub(super) fn mod_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::ModClick {
-    let entity = entity.clone();
-    let platform = msg.platform;
-    let msg_id = msg.id.clone();
-    std::rc::Rc::new(move |command: &str, _window: &mut Window, cx: &mut App| {
-        let command = command.to_string();
-        entity.update(cx, |this, cx| {
-            this.run_mod_button(platform, &msg_id, &command, cx);
-        });
-    })
-}
-
-/// Builds the pin-button callback for one message (only called for rows whose
-/// platform the user can moderate — see [`ChatView::can_pin`]): pins it via the
-/// owning [`ChatView`], which resolves the message from the still-present row.
-pub(super) fn pin_click_for(entity: &Entity<ChatView>, msg: &Message) -> render::PinClick {
-    let entity = entity.clone();
-    let platform = msg.platform;
-    let msg_id = msg.id.clone();
-    std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
-        entity.update(cx, |this, cx| {
-            this.confirm_pin(platform, &msg_id, window, cx);
         });
     })
 }

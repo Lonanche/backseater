@@ -30,8 +30,7 @@ impl LinkPreviewProvider for YoutubePreviewProvider {
         "youtube"
     }
 
-    fn match_url(&self, url: &str) -> Option<PreviewTarget> {
-        let url = bks_preview::web_url(url)?;
+    fn match_url(&self, url: &bks_preview::Url) -> Option<PreviewTarget> {
         let segments: Vec<_> = url.path().trim_matches('/').split('/').collect();
         let id = match (url.host_str()?, segments.as_slice()) {
             ("youtu.be" | "www.youtu.be", [id]) => (*id).to_string(),
@@ -119,6 +118,10 @@ mod tests {
         YoutubePreviewProvider::new()
     }
 
+    fn match_str(p: &YoutubePreviewProvider, raw: &str) -> Option<PreviewTarget> {
+        bks_preview::web_url(raw).and_then(|url| p.match_url(&url))
+    }
+
     #[test]
     fn rejects_spoofed_hosts_and_non_web_links() {
         let provider = YoutubePreviewProvider::new();
@@ -130,7 +133,7 @@ mod tests {
             "https://youtube.com/watch?notv=dQw4w9WgXcQ",
         ] {
             assert!(
-                provider.match_url(url).is_none(),
+                match_str(&provider, url).is_none(),
                 "unexpected preview for {url}"
             );
         }
@@ -140,17 +143,15 @@ mod tests {
     fn matches_watch_and_short_urls() {
         let p = provider();
         assert_eq!(
-            p.match_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-                .map(|t| t.id),
+            match_str(&p, "https://www.youtube.com/watch?v=dQw4w9WgXcQ").map(|t| t.id),
             Some("dQw4w9WgXcQ".to_string())
         );
         assert_eq!(
-            p.match_url("https://youtu.be/dQw4w9WgXcQ?si=x")
-                .map(|t| t.id),
+            match_str(&p, "https://youtu.be/dQw4w9WgXcQ?si=x").map(|t| t.id),
             Some("dQw4w9WgXcQ".to_string())
         );
         assert_eq!(
-            p.match_url("youtube.com/live/dQw4w9WgXcQ").map(|t| t.id),
+            match_str(&p, "youtube.com/live/dQw4w9WgXcQ").map(|t| t.id),
             Some("dQw4w9WgXcQ".to_string())
         );
     }
@@ -159,13 +160,10 @@ mod tests {
     fn does_not_match_non_youtube_or_channel() {
         let p = provider();
         // A bare 11-char word that isn't a YouTube URL must not be claimed.
-        assert!(p.match_url("dQw4w9WgXcQ").is_none());
-        assert!(p.match_url("https://twitch.tv/somechannel").is_none());
+        assert!(match_str(&p, "dQw4w9WgXcQ").is_none());
+        assert!(match_str(&p, "https://twitch.tv/somechannel").is_none());
         // A channel/handle page has no video id.
-        assert!(
-            p.match_url("https://www.youtube.com/@somechannel")
-                .is_none()
-        );
+        assert!(match_str(&p, "https://www.youtube.com/@somechannel").is_none());
     }
 
     #[test]

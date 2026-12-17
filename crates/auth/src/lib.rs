@@ -8,8 +8,8 @@
 //! - [`youtube`]: Google's desktop authorization-code + PKCE flow (a public
 //!   client — no broker).
 //!
-//! Both run a throwaway local HTTP server ([`server`]) as the redirect target
-//! and persist credentials via [`store`] (the OS keyring on Windows).
+//! All three run a throwaway local HTTP server ([`server`]) as the redirect
+//! target and persist credentials via [`store`] (the OS keyring on Windows).
 
 pub mod kick;
 mod server;
@@ -20,7 +20,7 @@ pub mod twitch;
 pub mod youtube;
 
 /// The `reqwest::Client` for all auth-side requests (token validation, broker
-/// exchange/refresh, user lookup), with timeouts and redirects disabled so OAuth
+/// exchange, user lookup), with timeouts and redirects disabled so OAuth
 /// tokens/codes/verifiers are never replayed across redirects.
 pub(crate) fn http_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

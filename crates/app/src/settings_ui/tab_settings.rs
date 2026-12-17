@@ -50,18 +50,24 @@ impl SettingsView {
         let rail: Vec<gpui::AnyElement> = TabSettingsCategory::ALL
             .into_iter()
             .map(|cat| {
-                rail_item(cat.icon(), cat.label(), cat == selected, cx)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.tab_settings_category != cat {
-                                this.tab_settings_category = cat;
-                                this.reset_page_state();
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element()
+                rail_item(
+                    SharedString::from(format!("settings-cat-{}", cat.label())),
+                    cat.icon(),
+                    cat.label(),
+                    cat == selected,
+                    cx,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.tab_settings_category != cat {
+                            this.tab_settings_category = cat;
+                            this.reset_page_state();
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
             })
             .collect();
 
@@ -187,7 +193,6 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use gpui_component::checkbox::Checkbox;
-        use gpui_component::switch::Switch;
 
         let Some(tab) = self.tabs.get(ix) else {
             return div().into_any_element();
@@ -195,62 +200,54 @@ impl SettingsView {
         let show = tab.config.layout.contains(tabs::PanelKind::Events);
         let filter = tab.config.event_kinds;
 
-        let mut card = setting_card().child(setting_row(
+        let mut card = setting_card().child(switch_row(
+            "show-events-panel",
             "Show events panel",
             Some("Subs, raids, and other channel events in a side panel."),
-            Switch::new("show-events-panel")
-                .small()
-                .checked(show)
-                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        app.set_panel_shown(ix, tabs::PanelKind::Events, *checked, cx)
-                    });
-                }))
-                .into_any_element(),
+            show,
+            cx.listener(move |this, checked: &bool, _, cx| {
+                this.with_tab(cx, |app, ix, cx| {
+                    app.set_panel_shown(ix, tabs::PanelKind::Events, *checked, cx)
+                });
+            }),
         ));
 
         if show {
             let events_only = tab.config.events_only;
-            card = card.child(card_divider()).child(setting_row(
+            card = card.child(card_divider()).child(switch_row(
+                "events-only",
                 "Events only",
                 Some("Hide events from the chat log; they show only in the panel."),
-                Switch::new("events-only")
-                    .small()
-                    .checked(events_only)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| app.set_events_only(ix, *checked, cx));
-                    }))
-                    .into_any_element(),
+                events_only,
+                cx.listener(move |this, checked: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| app.set_events_only(ix, *checked, cx));
+                }),
             ));
 
-            card = card.child(card_divider()).child(setting_row(
+            card = card.child(card_divider()).child(switch_row(
+                "hide-sub-messages",
                 "Hide sub messages",
                 Some("Show only the sub info in the panel, without the attached chat message."),
-                Switch::new("hide-sub-messages")
-                    .small()
-                    .checked(tab.config.hide_sub_messages)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            app.set_hide_sub_messages(ix, *checked, cx)
-                        });
-                    }))
-                    .into_any_element(),
+                tab.config.hide_sub_messages,
+                cx.listener(move |this, checked: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| {
+                        app.set_hide_sub_messages(ix, *checked, cx)
+                    });
+                }),
             ));
 
-            card = card.child(card_divider()).child(setting_row(
+            card = card.child(card_divider()).child(switch_row(
+                "collapse-gift-subs",
                 "Collapse gift batches",
                 Some(
                     "One \"gifted 50 subs\" row, expandable to the recipients, instead of 50 rows.",
                 ),
-                Switch::new("collapse-gift-subs")
-                    .small()
-                    .checked(tab.config.collapse_gift_subs)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            app.set_collapse_gift_subs(ix, *checked, cx)
-                        });
-                    }))
-                    .into_any_element(),
+                tab.config.collapse_gift_subs,
+                cx.listener(move |this, checked: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| {
+                        app.set_collapse_gift_subs(ix, *checked, cx)
+                    });
+                }),
             ));
         }
 
@@ -297,33 +294,29 @@ impl SettingsView {
         );
 
         let show_mentions = tab.config.layout.contains(tabs::PanelKind::Mentions);
-        let mut mentions_card = setting_card().child(setting_row(
+        let mut mentions_card = setting_card().child(switch_row(
+            "show-mentions-panel",
             "Show mentions panel",
             Some("Messages that mention you, in a side panel."),
-            Switch::new("show-mentions-panel")
-                .small()
-                .checked(show_mentions)
-                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        app.set_panel_shown(ix, tabs::PanelKind::Mentions, *checked, cx)
-                    });
-                }))
-                .into_any_element(),
+            show_mentions,
+            cx.listener(move |this, checked: &bool, _, cx| {
+                this.with_tab(cx, |app, ix, cx| {
+                    app.set_panel_shown(ix, tabs::PanelKind::Mentions, *checked, cx)
+                });
+            }),
         ));
 
         if show_mentions {
-            mentions_card = mentions_card.child(card_divider()).child(setting_row(
+            mentions_card = mentions_card.child(card_divider()).child(switch_row(
+                "mentions-all-tabs",
                 "Mentions from all tabs",
                 Some("Click a mention to jump to its tab."),
-                Switch::new("mentions-all-tabs")
-                    .small()
-                    .checked(tab.config.mentions_all_tabs)
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            app.set_mentions_all_tabs(ix, *checked, cx)
-                        });
-                    }))
-                    .into_any_element(),
+                tab.config.mentions_all_tabs,
+                cx.listener(move |this, checked: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| {
+                        app.set_mentions_all_tabs(ix, *checked, cx)
+                    });
+                }),
             ));
         }
 

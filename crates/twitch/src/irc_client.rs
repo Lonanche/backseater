@@ -47,14 +47,6 @@ impl IrcClient<MaybeTlsStream<TcpStream>> {
         .context("connecting to Twitch IRC WebSocket")?;
         Self::from_socket(socket, auth).await
     }
-
-    /// Re-establishes the connection in place with the same credentials.
-    pub(crate) async fn reconnect(&mut self) -> anyhow::Result<()> {
-        let fresh = Self::connect(self.auth.clone()).await?;
-        self.socket = fresh.socket;
-        self.lines = fresh.lines;
-        Ok(())
-    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> IrcClient<S> {

@@ -509,6 +509,62 @@ pub(super) enum ScrollTarget {
     ReplyChain,
 }
 
+/// Per-tab message filters bundled behind an [`Arc`](std::sync::Arc) so
+/// `ChatView`, `SearchView`, and the mentions panel share one immutable copy
+/// without cloning three regex/term matchers on every update, and share one
+/// canonical ignore + Twitch-block check.
+#[derive(Clone, Default)]
+pub(crate) struct TabFilters {
+    pub(super) mentions: bks_core::MentionMatcher,
+    pub(super) ignore: bks_core::IgnoreList,
+    pub(super) suppress: bks_core::SuppressList,
+}
+
+impl TabFilters {
+    pub(crate) fn new(
+        mentions: bks_core::MentionMatcher,
+        ignore: bks_core::IgnoreList,
+        suppress: bks_core::SuppressList,
+    ) -> Self {
+        Self {
+            mentions,
+            ignore,
+            suppress,
+        }
+    }
+
+    /// Whether `msg` is hidden from chat/mentions/search: either matched by
+    /// this tab's ignore list or authored by a Twitch-blocked user.
+    pub(crate) fn is_hidden(&self, msg: &Message) -> bool {
+        self.ignore.matches_message(msg)
+            || (msg.platform == bks_core::Platform::Twitch
+                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
+    }
+
+    /// Whether `msg` should render dimmed (suppress list).
+    pub(crate) fn is_suppressed(&self, msg: &Message) -> bool {
+        self.suppress.matches_message(msg)
+    }
+
+    /// Whether `msg` matches any of this tab's mention terms.
+    pub(crate) fn is_mentioned(&self, msg: &Message) -> bool {
+        self.mentions.matches(&msg.raw_text)
+    }
+
+    /// Whether the matched mention term(s) want the alert ping sound.
+    pub(crate) fn mention_sound(&self, msg: &Message) -> bool {
+        self.mentions.sound_for(&msg.raw_text)
+    }
+}
+
+/// Emitted by a [`ChatView`] whenever the user mutates its panel layout inside
+/// the view (divider drag, panel-header arrow move, or aux-panel remove), so
+/// the app can sync and debounce-persist `TabConfig::layout` without polling
+/// every tab on every render frame.
+pub(crate) struct LayoutChanged;
+
+impl gpui::EventEmitter<LayoutChanged> for ChatView {}
+
 /// Emitted by a [`ChatView`] when new *live* activity (a chat message or a
 /// public event) lands in its channel, so the app can mark the owning tab
 /// unread when it isn't the active one. Emitted from the log's own

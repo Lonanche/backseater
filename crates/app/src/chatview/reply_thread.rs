@@ -6,7 +6,7 @@ use gpui_component::{ActiveTheme, h_flex, v_flex};
 use super::ChatView;
 use super::popups::*;
 use super::types::*;
-use crate::{commands, controller, render, selectable};
+use crate::{controller, render};
 
 impl ChatView {
     /// Starts a reply to the message with `msg_id`: stashes its reply identity so
@@ -165,32 +165,16 @@ impl ChatView {
         let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
-        let is_cmd = command.trim_start().starts_with('/');
-        // YouTube names aren't unique, so its commands get the author's
-        // channel id (plain-text templates keep the readable name).
-        let by_id =
-            msg.platform == bks_core::Platform::YouTube && is_cmd && !msg.author.user_id.is_empty();
-        let user = if by_id {
-            msg.author.user_id.as_str()
-        } else {
-            msg.author.login.as_str()
-        };
-        let Some(expanded) = commands::expand_mod_template(command, user, Some(&msg.id)) else {
-            return;
-        };
-        match expanded {
-            commands::ExpandedModTemplate::Message(text) => {
-                self.controller.send_at(text, msg.platform);
-            }
-            commands::ExpandedModTemplate::Command { cmd, args } => {
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                if self.handle_ui_command_at(&cmd, &arg_refs, msg.platform, cx) {
-                    return;
-                }
-                self.controller
-                    .handle_command_at(&cmd, &arg_refs, msg.platform);
-            }
-        }
+        let controller = self.controller.clone();
+        super::composer::dispatch_mod_template(
+            &controller,
+            command,
+            msg.platform,
+            &msg.author.login,
+            &msg.author.user_id,
+            Some(&msg.id),
+            |cmd, args, platform| self.handle_ui_command_at(cmd, args, platform, cx),
+        );
     }
 
     /// Finds a message row by `(platform, id)` so merged multi-platform tabs
@@ -473,11 +457,8 @@ impl ChatView {
         let thread = self.build_thread(&seed_id, cx)?;
         let entity = cx.entity();
 
-        // Each message renders against a throwaway selection (the panel isn't part
-        // of the log's drag-select); names + mentions open usercards like the log.
-        let selection = selectable::Selection::new();
-        selection.begin_frame();
-        let mut ordinal = 0usize;
+        // Each message renders without drag-select (the panel isn't part of the
+        // log's drag-select); names + mentions open usercards like the log.
         let font_size = self.font_size;
 
         // Read the shared model once to snapshot which of this thread's messages
@@ -503,15 +484,13 @@ impl ChatView {
                     ..Default::default()
                 };
                 let struck = struck_ids.contains(msg.id.as_str());
-                let body = render::render_message(
+                let body = render::render_message_plain(
                     msg,
                     render::RowFlags {
                         struck,
                         ..Default::default()
                     },
                     font_size,
-                    &selection,
-                    &mut ordinal,
                     handlers,
                 );
                 let mut row = div().w_full().px_2().py_0p5().child(body);
@@ -630,9 +609,7 @@ impl ChatView {
 
         // Place the card above the clicked line (its bottom GAP px above the
         // click), flipping below only when it won't fit; clamp to the viewport.
-        // Same window→overlay-local conversion as the link-preview card: this
-        // renders in the same `inset_0` layer, so it reuses `link_preview_offset`
-        // (kept warm by the always-on probe).
+        // Positioned in exact window coordinates via `gpui::anchored()`.
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
@@ -649,9 +626,6 @@ impl ChatView {
         } else {
             (line_bottom + GAP).min(vh - CARD_H - 8.).max(8.)
         };
-        let offset = self.link_preview_offset.get();
-        let local_x = x - f32::from(offset.x);
-        let local_top = top - f32::from(offset.y);
 
         // A full-window transparent layer catches an outside click to dismiss; the
         // card sits on top (its own clicks occluded so they don't dismiss).
@@ -664,13 +638,14 @@ impl ChatView {
                 cx.listener(|this, _, _, cx| this.close_thread_panel(cx)),
             )
             .child(
-                div()
-                    .absolute()
-                    .left(px(local_x))
-                    .top(px(local_top))
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, _| {})
-                    .child(card),
+                gpui::anchored()
+                    .position(gpui::point(px(x), px(top)))
+                    .child(
+                        div()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+                            .child(card),
+                    ),
             );
 
         Some(

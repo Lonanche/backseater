@@ -13,13 +13,13 @@
 //! The access token lasts ~1h: it's refreshed shortly before expiry and once
 //! more on a `401`; a refresh refused with `invalid_grant` is [`AuthExpired`].
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
+use bks_core::BoundedMap;
+use bks_platform::transport::{OAuthTokenManager, OAuthTokens, RefreshError, RefreshedTokens};
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 const API: &str = "https://www.googleapis.com/youtube/v3";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
@@ -31,6 +31,10 @@ const CHAT_ID_TTL: Duration = Duration::from_secs(600);
 /// How far a Data API message's `publishedAt` may sit from InnerTube's
 /// timestamp and still count as the same message.
 const MATCH_WINDOW_SECS: i64 = 10;
+/// Cap for cached `source -> liveChatId` entries.
+const MAX_CHAT_IDS: usize = 512;
+/// Cap for cached `(liveChatId, channelId) -> banId` entries.
+const MAX_BANS: usize = 512;
 
 /// Called after a token refresh with `(access_token, refresh_token, expires_at)`
 /// so the caller can persist the renewed login.
@@ -48,23 +52,17 @@ impl std::fmt::Display for AuthExpired {
 
 impl std::error::Error for AuthExpired {}
 
-struct Tokens {
-    access_token: String,
-    refresh_token: String,
-    expires_at: i64,
-}
-
 /// Authenticated YouTube client for one logged-in account.
 pub struct YoutubeActions {
     client: reqwest::Client,
-    tokens: Mutex<Tokens>,
+    token_url: String,
+    tokens: OAuthTokenManager,
     client_id: String,
     client_secret: String,
-    on_refreshed: std::sync::Mutex<Option<OnRefreshed>>,
     /// source → (video id, liveChatId, when resolved).
-    chat_ids: std::sync::Mutex<HashMap<String, (String, String, Instant)>>,
+    chat_ids: std::sync::Mutex<BoundedMap<String, (String, String, Instant)>>,
     /// (liveChatId, banned channel id) → ban resource id, for unban.
-    bans: std::sync::Mutex<HashMap<(String, String), String>>,
+    bans: std::sync::Mutex<BoundedMap<(String, String), String>>,
 }
 
 impl YoutubeActions {
@@ -75,23 +73,47 @@ impl YoutubeActions {
         client_id: String,
         client_secret: String,
     ) -> Self {
+        Self::with_token_url(
+            access_token,
+            refresh_token,
+            expires_at,
+            client_id,
+            client_secret,
+            TOKEN_URL.to_string(),
+        )
+    }
+
+    fn with_token_url(
+        access_token: String,
+        refresh_token: String,
+        expires_at: i64,
+        client_id: String,
+        client_secret: String,
+        token_url: String,
+    ) -> Self {
         Self {
             client: bks_core::http::shared_client().clone(),
-            tokens: Mutex::new(Tokens {
+            token_url,
+            tokens: OAuthTokenManager::new(OAuthTokens {
                 access_token,
                 refresh_token,
-                expires_at,
+                expires_at: Some(expires_at),
             }),
             client_id,
             client_secret,
-            on_refreshed: std::sync::Mutex::new(None),
-            chat_ids: std::sync::Mutex::new(HashMap::new()),
-            bans: std::sync::Mutex::new(HashMap::new()),
+            chat_ids: std::sync::Mutex::new(BoundedMap::new(MAX_CHAT_IDS)),
+            bans: std::sync::Mutex::new(BoundedMap::new(MAX_BANS)),
         }
     }
 
     pub fn set_on_refreshed(&self, cb: OnRefreshed) {
-        *self.on_refreshed.lock().unwrap() = Some(cb);
+        self.tokens.set_on_refreshed(Arc::new(move |tokens| {
+            cb(
+                tokens.access_token,
+                tokens.refresh_token,
+                tokens.expires_at.unwrap_or_default(),
+            );
+        }));
     }
 
     /// Posts `text` to `source`'s live chat.
@@ -215,7 +237,7 @@ impl YoutubeActions {
                 )
                 .await?;
             if let Some(ban_id) = resp["id"].as_str() {
-                self.bans.lock().unwrap().insert(
+                self.bans.lock().unwrap_or_else(|e| e.into_inner()).insert(
                     (chat_id.clone(), channel_id.to_string()),
                     ban_id.to_string(),
                 );
@@ -231,7 +253,7 @@ impl YoutubeActions {
             let ban_id = self
                 .bans
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove(&(chat_id.clone(), channel_id.to_string()))
                 .context(
                     "YouTube only lets an app lift bans it made itself — this user wasn't \
@@ -259,7 +281,10 @@ impl YoutubeActions {
         let chat_id = self.live_chat_id(source).await?;
         match op(chat_id).await {
             Err(err) if is_chat_gone(&err) => {
-                self.chat_ids.lock().unwrap().remove(source);
+                self.chat_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(source);
                 let chat_id = self.live_chat_id(source).await?;
                 op(chat_id).await
             }
@@ -269,7 +294,12 @@ impl YoutubeActions {
 
     pub(crate) async fn live_chat_id(&self, source: &str) -> anyhow::Result<String> {
         let reader_video = crate::seen::live_video(source);
-        if let Some((video, chat, at)) = self.chat_ids.lock().unwrap().get(source) {
+        if let Some((video, chat, at)) = self
+            .chat_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(source)
+        {
             let same_video = reader_video.as_deref().is_none_or(|v| v == video);
             if same_video && at.elapsed() < CHAT_ID_TTL {
                 return Ok(chat.clone());
@@ -294,10 +324,13 @@ impl YoutubeActions {
             .filter(|s| !s.is_empty())
             .context("this stream has no active live chat")?
             .to_string();
-        self.chat_ids.lock().unwrap().insert(
-            source.to_string(),
-            (video_id, chat_id.clone(), Instant::now()),
-        );
+        self.chat_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                source.to_string(),
+                (video_id, chat_id.clone(), Instant::now()),
+            );
         Ok(chat_id)
     }
 
@@ -339,14 +372,10 @@ impl YoutubeActions {
     }
 
     pub(crate) async fn fresh_token(&self) -> anyhow::Result<String> {
-        let (token, expires_at) = {
-            let t = self.tokens.lock().await;
-            (t.access_token.clone(), t.expires_at)
-        };
-        if expires_at - 60 > now_secs() {
-            return Ok(token);
-        }
-        self.refresh(&token).await
+        self.tokens
+            .fresh_token(|rt| self.exchange_refresh_token(rt))
+            .await
+            .map_err(map_refresh_error)
     }
 
     /// Refreshes after a rejected token (unless already replaced meanwhile).
@@ -356,50 +385,59 @@ impl YoutubeActions {
 
     /// Refreshes unless another caller already replaced `stale` meanwhile.
     async fn refresh(&self, stale: &str) -> anyhow::Result<String> {
-        let mut tokens = self.tokens.lock().await;
-        if tokens.access_token != stale && tokens.expires_at - 60 > now_secs() {
-            return Ok(tokens.access_token.clone());
-        }
-        let resp = self
-            .client
-            .post(TOKEN_URL)
+        self.tokens
+            .refresh_if_stale(stale, |rt| self.exchange_refresh_token(rt))
+            .await
+            .map_err(map_refresh_error)
+    }
+
+    /// Exchanges `refresh_token` via `no_redirect_client()` so credentials are
+    /// never replayed across HTTP redirects.
+    async fn exchange_refresh_token(
+        &self,
+        refresh_token: String,
+    ) -> Result<RefreshedTokens, RefreshError> {
+        let resp = bks_core::http::no_redirect_client()
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("refresh_token", tokens.refresh_token.as_str()),
+                ("refresh_token", refresh_token.as_str()),
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
             ])
             .send()
             .await
-            .context("refreshing the YouTube token")?;
+            .context("refreshing the YouTube token")
+            .map_err(RefreshError::Transient)?;
         let status = resp.status();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
             if body["error"].as_str() == Some("invalid_grant") {
-                return Err(anyhow!(AuthExpired));
+                return Err(RefreshError::Expired);
             }
-            return Err(anyhow!(
+            return Err(RefreshError::Transient(anyhow!(
                 "refreshing the YouTube token failed: {status} {body}"
-            ));
+            )));
         }
-        let access = body["access_token"]
+        let access_token = body["access_token"]
             .as_str()
-            .context("token refresh returned no access token")?
+            .context("token refresh returned no access token")
+            .map_err(RefreshError::Transient)?
             .to_string();
-        if let Some(rotated) = body["refresh_token"].as_str() {
-            tokens.refresh_token = rotated.to_string();
-        }
-        tokens.access_token = access.clone();
-        tokens.expires_at = now_secs() + body["expires_in"].as_i64().unwrap_or(3600);
-        let cb = self.on_refreshed.lock().unwrap().clone();
-        if let Some(cb) = cb {
-            cb(
-                access.clone(),
-                tokens.refresh_token.clone(),
-                tokens.expires_at,
-            );
-        }
-        Ok(access)
+        let rotated = body["refresh_token"].as_str().map(str::to_string);
+        let expires_at = Some(now_secs() + body["expires_in"].as_i64().unwrap_or(3600));
+        Ok(RefreshedTokens {
+            access_token,
+            refresh_token: rotated,
+            expires_at,
+        })
+    }
+}
+
+fn map_refresh_error(err: RefreshError) -> anyhow::Error {
+    match err {
+        RefreshError::Expired => anyhow!(AuthExpired),
+        RefreshError::Transient(err) => err,
     }
 }
 
@@ -564,5 +602,180 @@ mod tests {
             r#"{"error":{"message":"ended","errors":[{"reason":"liveChatEnded"}]}}"#,
         );
         assert!(is_chat_gone(&gone));
+    }
+
+    #[test]
+    fn chat_ids_and_bans_caches_are_bounded() {
+        let actions = YoutubeActions::new(
+            "access".into(),
+            "refresh".into(),
+            now_secs() + 3600,
+            "cid".into(),
+            "csecret".into(),
+        );
+        {
+            let mut chat_ids = actions.chat_ids.lock().unwrap();
+            for i in 0..(MAX_CHAT_IDS + 20) {
+                chat_ids.insert(
+                    format!("src-{i}"),
+                    (format!("vid-{i}"), format!("chat-{i}"), Instant::now()),
+                );
+            }
+            assert_eq!(chat_ids.len(), MAX_CHAT_IDS);
+            assert!(chat_ids.get("src-0").is_none());
+            assert!(
+                chat_ids
+                    .get(&format!("src-{}", MAX_CHAT_IDS + 19))
+                    .is_some()
+            );
+        }
+        {
+            let mut bans = actions.bans.lock().unwrap();
+            for i in 0..(MAX_BANS + 20) {
+                bans.insert((format!("chat-{i}"), format!("UC{i}")), format!("ban-{i}"));
+            }
+            assert_eq!(bans.len(), MAX_BANS);
+            assert!(bans.get(&("chat-0".into(), "UC0".into())).is_none());
+        }
+    }
+
+    async fn spawn_one_shot_json(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = tokio::spawn(async move {
+            let mut hits = 0usize;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hits += 1;
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+            hits
+        });
+        (format!("http://{addr}/token"), handle)
+    }
+
+    #[tokio::test]
+    async fn refresh_refuses_redirects_and_never_replays_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let target_hits_clone = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = target.accept().await {
+                target_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\n\r\n"
+        );
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut s, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(redirect_response.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let actions = YoutubeActions::with_token_url(
+            "stale-access".into(),
+            "secret-refresh".into(),
+            now_secs() - 10,
+            "cid".into(),
+            "csecret".into(),
+            format!("http://{redirect_addr}/token"),
+        );
+
+        let err = actions.fresh_token().await.unwrap_err();
+        assert!(format!("{err:#}").contains("307"));
+        assert!(err.downcast_ref::<AuthExpired>().is_none());
+        let _ = redirect_task.await;
+        target_task.abort();
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target must never receive replayed refresh credentials"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_drops_token_lock_before_on_refreshed_and_maps_invalid_grant() {
+        let (url, server) = spawn_one_shot_json(
+            "200 OK",
+            r#"{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}"#,
+        )
+        .await;
+        let actions = Arc::new(YoutubeActions::with_token_url(
+            "old-access".into(),
+            "old-refresh".into(),
+            now_secs() - 10,
+            "cid".into(),
+            "csecret".into(),
+            url,
+        ));
+
+        let cb_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cb_ran_clone = Arc::clone(&cb_ran);
+        let actions_for_cb = Arc::clone(&actions);
+        let handle = tokio::runtime::Handle::current();
+        actions.set_on_refreshed(Arc::new(move |access, refresh, expires_at| {
+            assert_eq!(access, "new-access");
+            assert_eq!(refresh, "new-refresh");
+            assert!(expires_at > now_secs());
+            // Verify token lock is already released: reading snapshot on another
+            // task completes immediately without deadlocking.
+            let actions_inner = Arc::clone(&actions_for_cb);
+            let handle_inner = handle.clone();
+            let snap = std::thread::spawn(move || {
+                handle_inner.block_on(async move {
+                    tokio::time::timeout(Duration::from_secs(2), actions_inner.tokens.snapshot())
+                        .await
+                        .expect("token lock must be dropped before invoking on_refreshed")
+                })
+            })
+            .join()
+            .unwrap();
+            assert_eq!(snap.access_token, "new-access");
+            cb_ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let tok = actions.fresh_token().await.unwrap();
+        assert_eq!(tok, "new-access");
+        assert!(cb_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(server.await.unwrap(), 1);
+
+        // Verify invalid_grant maps to AuthExpired.
+        let (bad_url, bad_server) =
+            spawn_one_shot_json("400 Bad Request", r#"{"error":"invalid_grant"}"#).await;
+        let expired_actions = YoutubeActions::with_token_url(
+            "old-access".into(),
+            "revoked-refresh".into(),
+            now_secs() - 10,
+            "cid".into(),
+            "csecret".into(),
+            bad_url,
+        );
+        let err = expired_actions.fresh_token().await.unwrap_err();
+        assert!(err.downcast_ref::<AuthExpired>().is_some());
+        assert_eq!(bad_server.await.unwrap(), 1);
     }
 }

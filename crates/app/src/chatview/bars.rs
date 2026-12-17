@@ -9,7 +9,7 @@ use gpui_component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
 use super::ChatView;
 use super::popups::*;
 use super::types::*;
-use crate::{commands, controller, render, selectable};
+use crate::{commands, controller, render};
 
 impl ChatView {
     pub(super) fn confirm_pin(
@@ -133,24 +133,93 @@ impl ChatView {
             && !crate::session::twitch_scope_missing(commands::SCOPE_CHAT_MESSAGES)
     }
 
+    /// Reconciles `viewer_anims` with the shared channel model's current live
+    /// status + viewer counts and arms the self-re-arming 50ms animation timer
+    /// while any platform count is still easing. Called from channel event
+    /// handling (`ViewersChanged`, `StatusChanged`, `WentLive`, `Row::Live`)
+    /// and view init/reconnect — never during `Render::render`.
+    pub(super) fn sync_viewer_anims(&mut self, cx: &mut Context<Self>) {
+        if !crate::settings::show_status_bar() {
+            // Drop the animations so re-enabling later doesn't roll up from a
+            // long-stale number.
+            self.viewer_anims.clear();
+            return;
+        }
+        let now = std::time::Instant::now();
+        let facts = {
+            let model = self.channel.read(cx);
+            [
+                bks_core::Platform::Twitch,
+                bks_core::Platform::Kick,
+                bks_core::Platform::YouTube,
+                bks_core::Platform::TikTok,
+            ]
+            .map(|platform| {
+                (
+                    platform,
+                    model.live_status.get(&platform).is_some_and(|s| s.live),
+                    model.viewer_counts.get(&platform).copied(),
+                )
+            })
+        };
+        for (platform, live, target) in facts {
+            let name = match platform {
+                bks_core::Platform::Kick => self.config.kick_channel.trim(),
+                bks_core::Platform::YouTube => self.config.youtube_channel.trim(),
+                bks_core::Platform::TikTok => self.config.tiktok_channel.trim(),
+                _ => self.config.twitch_channel.trim(),
+            };
+            if name.is_empty() || !live {
+                self.viewer_anims.remove(&platform);
+                continue;
+            }
+            match target {
+                None => {
+                    self.viewer_anims.remove(&platform);
+                }
+                Some(target) => match self.viewer_anims.get_mut(&platform) {
+                    Some(anim) => {
+                        if anim.to != target {
+                            // Retarget from the value currently on screen.
+                            *anim = ViewerAnim {
+                                from: anim.value_at(now),
+                                to: target,
+                                started: now,
+                            };
+                        }
+                    }
+                    // First count for this platform: show it as-is (from == to
+                    // reads as already done so no timer ticks for a static count).
+                    None => {
+                        self.viewer_anims.insert(
+                            platform,
+                            ViewerAnim {
+                                from: target,
+                                to: target,
+                                started: now,
+                            },
+                        );
+                    }
+                },
+            }
+        }
+        if self.viewer_anims.values().any(|a| !a.done(now)) {
+            self.schedule_viewer_anim_tick(cx);
+        }
+    }
+
     /// The live-status bar above the log: one segment per platform of this tab
     /// that is currently live — platform icon, channel name, a live dot, and the
     /// latest concurrent viewer count ("LIVE" until a count lands), plus a Total
     /// segment when 2+ platforms have counts. `None` (no bar at all) when nothing
     /// is live — the common case, which allocates nothing (like the pin banners'
-    /// empty case). A fresh count doesn't snap: the shown number counts up/down
-    /// to it ([`ViewerAnim`]), repainting on a coalesced [`VIEWER_ANIM_TICK`]
-    /// timer until it settles.
-    pub(super) fn render_status_bar(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// empty case). Pure read-only render: animation retargeting and timer
+    /// scheduling live in [`sync_viewer_anims`](Self::sync_viewer_anims).
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if !crate::settings::show_status_bar() {
-            // Drop the animations too, so re-enabling later doesn't roll up
-            // from a long-stale number.
-            self.viewer_anims.clear();
             return None;
         }
         let now = std::time::Instant::now();
-        // Copy the per-platform facts out first — the model borrow must end
-        // before the anim map below is touched.
         let model = self.channel.read(cx);
         let facts = [
             bks_core::Platform::Twitch,
@@ -177,48 +246,15 @@ impl ChatView {
                 _ => self.config.twitch_channel.trim(),
             };
             if name.is_empty() || !live {
-                // Not shown: drop any animation so a later count starts fresh
-                // instead of rolling up from the stale value.
-                self.viewer_anims.remove(&platform);
                 continue;
             }
-            let displayed = match target {
-                // Live but no count yet: a bare "LIVE" segment.
-                None => {
-                    self.viewer_anims.remove(&platform);
-                    None
-                }
-                Some(target) => Some(match self.viewer_anims.get_mut(&platform) {
-                    Some(anim) => {
-                        if anim.to != target {
-                            // Retarget from the value currently on screen.
-                            *anim = ViewerAnim {
-                                from: anim.value_at(now),
-                                to: target,
-                                started: now,
-                            };
-                        }
-                        anim.value_at(now)
-                    }
-                    // First count for this platform: show it as-is (nothing to
-                    // roll from; from == to reads as already done).
-                    None => {
-                        self.viewer_anims.insert(
-                            platform,
-                            ViewerAnim {
-                                from: target,
-                                to: target,
-                                started: now,
-                            },
-                        );
-                        target
-                    }
-                }),
-            };
+            let displayed = target.map(|t| {
+                self.viewer_anims
+                    .get(&platform)
+                    .filter(|anim| anim.to == t)
+                    .map_or(t, |anim| anim.value_at(now))
+            });
             segments.push((platform, SharedString::from(name.to_string()), displayed));
-        }
-        if self.viewer_anims.values().any(|a| !a.done(now)) {
-            self.schedule_viewer_anim_tick(cx);
         }
         if segments.is_empty() {
             return None;
@@ -390,9 +426,9 @@ impl ChatView {
             .into_any_element(),
         )
     }
-    /// Schedules one repaint tick for the viewer-count animation — coalesced: at
-    /// most one pending timer per view, re-armed by the next render while any
-    /// animation is still running.
+    /// Schedules one repaint tick for the viewer-count animation — coalesced
+    /// and self-re-arming while any animation is still running (never re-armed
+    /// from `Render::render`).
     pub(super) fn schedule_viewer_anim_tick(&mut self, cx: &mut Context<Self>) {
         if self.viewer_anim_tick_pending {
             return;
@@ -402,6 +438,12 @@ impl ChatView {
             cx.background_executor().timer(VIEWER_ANIM_TICK).await;
             let _ = view.update(cx, |view, cx| {
                 view.viewer_anim_tick_pending = false;
+                let now = std::time::Instant::now();
+                if crate::settings::show_status_bar()
+                    && view.viewer_anims.values().any(|a| !a.done(now))
+                {
+                    view.schedule_viewer_anim_tick(cx);
+                }
                 cx.notify();
             });
         })
@@ -530,15 +572,12 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let p = render::palette();
-        // The banner's message renders with the shared message renderer (badges,
-        // colored name, emotes) against a throwaway selection — banner text isn't
-        // part of the log's drag-select. The author name (and `@mentions` in the
-        // body) open the chatter's usercard on the pin's platform, like they do in
-        // the log; the click resolves the identity by name (the pinned message may
-        // no longer be in the log buffer, so we can't key on its id).
-        let selection = selectable::Selection::new();
-        selection.begin_frame();
-        let mut ordinal = 0usize;
+        // The banner's message renders with the shared non-selectable message
+        // renderer (badges, colored name, emotes) — banner text isn't part of
+        // the log's drag-select. The author name (and `@mentions` in the body)
+        // open the chatter's usercard on the pin's platform, like they do in
+        // the log; the click resolves the identity by name (the pinned message
+        // may no longer be in the log buffer, so we can't key on its id).
         let author_login = pin.message.author.login.clone();
         let name_click: render::NameClick = {
             let entity = cx.entity();
@@ -556,12 +595,10 @@ impl ChatView {
             mention_click: Some(mention_click),
             ..Default::default()
         };
-        let message = render::render_message(
+        let message = render::render_message_plain(
             &pin.message,
             render::RowFlags::default(),
             self.font_size,
-            &selection,
-            &mut ordinal,
             handlers,
         );
 
@@ -747,15 +784,10 @@ pub(super) fn pin_duration_chips(
 }
 
 pub(super) fn pin_dialog_preview(msg: &Message, font_size: f32) -> gpui::AnyElement {
-    let selection = selectable::Selection::new();
-    selection.begin_frame();
-    let mut ordinal = 0usize;
-    let rendered = render::render_message(
+    let rendered = render::render_message_plain(
         msg,
         render::RowFlags::default(),
         font_size,
-        &selection,
-        &mut ordinal,
         render::RowHandlers::default(),
     );
     let p = render::palette();

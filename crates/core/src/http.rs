@@ -33,3 +33,33 @@ pub fn shared_client() -> &'static reqwest::Client {
             .expect("building shared http client")
     })
 }
+
+/// Returns a shared [`reqwest::Client`] with the same TLS and timeout settings
+/// as [`shared_client`], but with redirects disabled
+/// ([`reqwest::redirect::Policy::none`]).
+///
+/// Use this for OAuth token refreshes and other credential-bearing requests so
+/// refresh tokens or client secrets are never replayed across redirects.
+pub fn no_redirect_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("building no-redirect http client")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_and_no_redirect_clients_initialize_distinct_singletons() {
+        let shared = shared_client();
+        let no_redirect = no_redirect_client();
+        assert!(!std::ptr::eq(shared, no_redirect));
+        assert!(std::ptr::eq(shared, shared_client()));
+        assert!(std::ptr::eq(no_redirect, no_redirect_client()));
+    }
+}

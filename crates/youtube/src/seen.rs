@@ -13,12 +13,14 @@
 //!
 //! Bounded: the oldest messages fall out past [`MAX_MESSAGES`].
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{LazyLock, Mutex};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
+use bks_core::BoundedMap;
 use chrono::{DateTime, Utc};
 
 const MAX_MESSAGES: usize = 20_000;
+const MAX_CHANNELS: usize = 512;
 
 /// What a delete needs to re-find a message through the Data API.
 #[derive(Clone, Debug)]
@@ -37,128 +39,155 @@ pub struct AuthorRoles {
     pub owner: bool,
 }
 
-#[derive(Default)]
 struct Seen {
-    live_videos: HashMap<String, String>,
-    messages: HashMap<String, SeenMessage>,
-    order: VecDeque<String>,
+    live_videos: BoundedMap<String, String>,
+    messages: BoundedMap<String, SeenMessage>,
     logins: HashMap<String, String>,
     /// The reverse of `logins` (channel id → login), for ban actions the
     /// reader sees, which name only the channel id.
-    names: HashMap<String, String>,
-    user_order: VecDeque<String>,
+    names: BoundedMap<String, String>,
     /// Keyed by (source, author channel id): a mod in one chat isn't in another.
-    roles: HashMap<(String, String), AuthorRoles>,
-    role_order: VecDeque<(String, String)>,
-    official_chat: std::collections::HashSet<String>,
-    last_chat: HashMap<String, DateTime<Utc>>,
+    roles: BoundedMap<(String, String), AuthorRoles>,
+    official_chat: BoundedMap<String, ()>,
+    last_chat: BoundedMap<String, DateTime<Utc>>,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self::with_capacities(MAX_MESSAGES, MAX_CHANNELS)
+    }
+}
+
+impl Seen {
+    fn with_capacities(max_messages: usize, max_channels: usize) -> Self {
+        Self {
+            live_videos: BoundedMap::new(max_channels),
+            messages: BoundedMap::new(max_messages),
+            logins: HashMap::new(),
+            names: BoundedMap::new(max_messages),
+            roles: BoundedMap::new(max_messages),
+            official_chat: BoundedMap::new(max_channels),
+            last_chat: BoundedMap::new(max_channels),
+        }
+    }
+
+    fn set_live_video(&mut self, source: &str, video_id: Option<&str>) {
+        match video_id {
+            Some(id) => {
+                let (_, evicted) = self
+                    .live_videos
+                    .insert_returning_evicted(source.to_string(), id.to_string());
+                if let Some((old_source, _)) = evicted {
+                    self.official_chat.remove(&old_source);
+                    self.last_chat.remove(&old_source);
+                }
+            }
+            None => {
+                self.live_videos.remove(source);
+                self.official_chat.remove(source);
+                self.last_chat.remove(source);
+            }
+        }
+    }
+
+    fn set_official_chat(&mut self, source: &str, on: bool) {
+        if on {
+            self.official_chat.insert(source.to_string(), ());
+        } else {
+            self.official_chat.remove(source);
+        }
+    }
+
+    fn note_shown(&mut self, source: &str, at: DateTime<Utc>) {
+        if let Some(existing) = self.last_chat.get_mut(source) {
+            if at > *existing {
+                *existing = at;
+            }
+        } else {
+            self.last_chat.insert(source.to_string(), at);
+        }
+    }
+
+    fn insert(&mut self, msg: &bks_core::Message, roles: AuthorRoles, official: bool) {
+        if msg.id.is_empty() || msg.author.user_id.is_empty() {
+            return;
+        }
+        if !msg.author.login.is_empty() {
+            let login = msg.author.login.to_lowercase();
+            let (prev_login, evicted) = self
+                .names
+                .insert_returning_evicted(msg.author.user_id.clone(), login.clone());
+            if let Some(old_login) = prev_login
+                && old_login != login
+                && self.logins.get(&old_login).map(String::as_str)
+                    == Some(msg.author.user_id.as_str())
+            {
+                self.logins.remove(&old_login);
+            }
+            if let Some((evicted_uid, evicted_login)) = evicted
+                && self.logins.get(&evicted_login).map(String::as_str) == Some(evicted_uid.as_str())
+            {
+                self.logins.remove(&evicted_login);
+            }
+            self.logins.insert(login, msg.author.user_id.clone());
+        }
+        let role_key = (msg.channel.clone(), msg.author.user_id.clone());
+        self.roles.insert(role_key, roles);
+        let entry = SeenMessage {
+            author_channel_id: msg.author.user_id.clone(),
+            timestamp: msg.timestamp,
+            text: msg.raw_text.clone(),
+            official,
+        };
+        self.messages.insert(msg.id.clone(), entry);
+    }
 }
 
 static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
+fn lock_seen() -> MutexGuard<'static, Seen> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn set_live_video(source: &str, video_id: Option<&str>) {
-    let mut seen = SEEN.lock().unwrap();
-    match video_id {
-        Some(id) => seen.live_videos.insert(source.to_string(), id.to_string()),
-        None => seen.live_videos.remove(source),
-    };
+    lock_seen().set_live_video(source, video_id);
 }
 
 /// The live video the reader is currently following for `source`, if any.
 pub fn live_video(source: &str) -> Option<String> {
-    SEEN.lock().unwrap().live_videos.get(source).cloned()
+    lock_seen().live_videos.get(source).cloned()
 }
 
 /// Turns official-API chat on or off for `source`; while on, the InnerTube
 /// reader stops emitting chat items.
 pub fn set_official_chat(source: &str, on: bool) {
-    let mut seen = SEEN.lock().unwrap();
-    if on {
-        seen.official_chat.insert(source.to_string());
-    } else {
-        seen.official_chat.remove(source);
-    }
+    lock_seen().set_official_chat(source, on);
 }
 
 pub(crate) fn official_chat(source: &str) -> bool {
-    SEEN.lock().unwrap().official_chat.contains(source)
+    lock_seen().official_chat.contains_key(source)
 }
 
 /// The publish time of the newest chat line the InnerTube reader showed for
 /// `source` (the official feed drops anything at or before it).
 pub fn last_chat_time(source: &str) -> Option<DateTime<Utc>> {
-    SEEN.lock().unwrap().last_chat.get(source).copied()
+    lock_seen().last_chat.get(source).copied()
 }
 
 pub(crate) fn note_shown(source: &str, at: DateTime<Utc>) {
-    let mut seen = SEEN.lock().unwrap();
-    let entry = seen.last_chat.entry(source.to_string()).or_insert(at);
-    if at > *entry {
-        *entry = at;
-    }
+    lock_seen().note_shown(source, at);
 }
 
 pub(crate) fn record(msg: &bks_core::Message, roles: AuthorRoles) {
-    insert(msg, roles, false);
+    lock_seen().insert(msg, roles, false);
 }
 
 pub(crate) fn record_official(msg: &bks_core::Message, roles: AuthorRoles) {
-    insert(msg, roles, true);
-}
-
-fn insert(msg: &bks_core::Message, roles: AuthorRoles, official: bool) {
-    if msg.id.is_empty() || msg.author.user_id.is_empty() {
-        return;
-    }
-    let mut seen = SEEN.lock().unwrap();
-    let seen = &mut *seen;
-    if !msg.author.login.is_empty() {
-        let login = msg.author.login.to_lowercase();
-        let prev = seen.names.insert(msg.author.user_id.clone(), login.clone());
-        if let Some(old_login) = &prev {
-            if old_login != &login {
-                seen.logins.remove(old_login);
-            }
-        } else {
-            seen.user_order.push_back(msg.author.user_id.clone());
-            while seen.user_order.len() > MAX_MESSAGES {
-                if let Some(old_uid) = seen.user_order.pop_front()
-                    && let Some(old_login) = seen.names.remove(&old_uid)
-                    && seen.logins.get(&old_login).map(String::as_str) == Some(old_uid.as_str())
-                {
-                    seen.logins.remove(&old_login);
-                }
-            }
-        }
-        seen.logins.insert(login, msg.author.user_id.clone());
-    }
-    let role_key = (msg.channel.clone(), msg.author.user_id.clone());
-    if seen.roles.insert(role_key.clone(), roles).is_none() {
-        seen.role_order.push_back(role_key);
-        while seen.role_order.len() > MAX_MESSAGES {
-            if let Some(old_key) = seen.role_order.pop_front() {
-                seen.roles.remove(&old_key);
-            }
-        }
-    }
-    let entry = SeenMessage {
-        author_channel_id: msg.author.user_id.clone(),
-        timestamp: msg.timestamp,
-        text: msg.raw_text.clone(),
-        official,
-    };
-    if seen.messages.insert(msg.id.clone(), entry).is_none() {
-        seen.order.push_back(msg.id.clone());
-        while seen.order.len() > MAX_MESSAGES {
-            if let Some(old) = seen.order.pop_front() {
-                seen.messages.remove(&old);
-            }
-        }
-    }
+    lock_seen().insert(msg, roles, true);
 }
 
 pub fn message(id: &str) -> Option<SeenMessage> {
-    SEEN.lock().unwrap().messages.get(id).cloned()
+    lock_seen().messages.get(id).cloned()
 }
 
 /// The channel id of a chatter we've seen, by login (case-insensitive). A raw
@@ -168,22 +197,17 @@ pub fn channel_id_for(user: &str) -> Option<String> {
     if is_channel_id(user) {
         return Some(user.to_string());
     }
-    SEEN.lock()
-        .unwrap()
-        .logins
-        .get(&user.to_lowercase())
-        .cloned()
+    lock_seen().logins.get(&user.to_lowercase()).cloned()
 }
 
 /// The login of a chatter we've seen, by channel id.
 pub fn login_for(channel_id: &str) -> Option<String> {
-    SEEN.lock().unwrap().names.get(channel_id).cloned()
+    lock_seen().names.get(channel_id).cloned()
 }
 
 /// The last-seen roles of the author with this channel id in `source`'s chat.
 pub fn author_roles(source: &str, channel_id: &str) -> Option<AuthorRoles> {
-    SEEN.lock()
-        .unwrap()
+    lock_seen()
         .roles
         .get(&(source.to_string(), channel_id.to_string()))
         .copied()
@@ -199,11 +223,116 @@ fn is_channel_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bks_core::{Author, Message, Platform};
+
+    fn make_msg(id: &str, channel: &str, uid: &str, login: &str) -> Message {
+        Message {
+            id: id.into(),
+            platform: Platform::YouTube,
+            channel: channel.into(),
+            timestamp: Utc::now(),
+            author: Author {
+                login: login.into(),
+                display_name: login.into(),
+                color: None,
+                badges: Vec::new(),
+                user_id: uid.into(),
+            },
+            elements: Vec::new(),
+            raw_text: "hi".into(),
+            reply: None,
+            first_message: false,
+            highlighted: false,
+            historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
+            reward_id: None,
+            source: None,
+        }
+    }
 
     #[test]
     fn accepts_raw_channel_ids() {
         let id = "UCabcdefghijklmnopqrstuv";
         assert_eq!(channel_id_for(id).as_deref(), Some(id));
         assert_eq!(channel_id_for("nobody-seen-yet"), None);
+    }
+
+    #[test]
+    fn bounded_eviction_keeps_reverse_login_index_and_channel_maps_in_sync() {
+        let mut seen = Seen::with_capacities(2, 2);
+
+        seen.insert(
+            &make_msg("m1", "c1", "UC1", "Alice"),
+            AuthorRoles {
+                moderator: true,
+                owner: false,
+            },
+            false,
+        );
+        seen.insert(
+            &make_msg("m2", "c1", "UC2", "Bob"),
+            AuthorRoles::default(),
+            false,
+        );
+        // Rename Alice -> AliceNew before eviction; old login must be removed.
+        seen.insert(
+            &make_msg("m2b", "c1", "UC1", "AliceNew"),
+            AuthorRoles::default(),
+            false,
+        );
+        assert_eq!(seen.logins.get("alice"), None);
+        assert_eq!(seen.logins.get("alicenew").map(String::as_str), Some("UC1"));
+
+        // Inserting UC3 evicts UC1 (FIFO) and removes its reverse login entry.
+        seen.insert(
+            &make_msg("m3", "c1", "UC3", "Carol"),
+            AuthorRoles::default(),
+            false,
+        );
+        assert_eq!(seen.names.len(), 2);
+        assert_eq!(seen.names.get("UC1"), None);
+        assert_eq!(seen.logins.get("alicenew"), None);
+        assert_eq!(seen.logins.get("bob").map(String::as_str), Some("UC2"));
+        assert_eq!(seen.logins.get("carol").map(String::as_str), Some("UC3"));
+        assert_eq!(seen.messages.len(), 2);
+        assert!(seen.messages.get("m1").is_none());
+        assert_eq!(seen.roles.len(), 2);
+
+        // Channel maps are capped at max_channels=2.
+        let t1 = Utc::now();
+        seen.set_official_chat("ch1", true);
+        seen.set_official_chat("ch2", true);
+        seen.set_official_chat("ch3", true);
+        assert_eq!(seen.official_chat.len(), 2);
+        assert!(!seen.official_chat.contains_key("ch1"));
+
+        seen.note_shown("ch1", t1);
+        seen.note_shown("ch2", t1);
+        seen.note_shown("ch3", t1);
+        assert_eq!(seen.last_chat.len(), 2);
+        assert!(seen.last_chat.get("ch1").is_none());
+    }
+
+    #[test]
+    fn clearing_live_video_cleans_up_channel_state() {
+        let mut seen = Seen::with_capacities(16, 16);
+        let now = Utc::now();
+        seen.set_live_video("@chan", Some("dQw4w9WgXcQ"));
+        seen.set_official_chat("@chan", true);
+        seen.note_shown("@chan", now);
+
+        assert_eq!(
+            seen.live_videos.get("@chan").map(String::as_str),
+            Some("dQw4w9WgXcQ")
+        );
+        assert!(seen.official_chat.contains_key("@chan"));
+        assert_eq!(seen.last_chat.get("@chan"), Some(&now));
+
+        seen.set_live_video("@chan", None);
+        assert!(seen.live_videos.get("@chan").is_none());
+        assert!(!seen.official_chat.contains_key("@chan"));
+        assert!(seen.last_chat.get("@chan").is_none());
     }
 }

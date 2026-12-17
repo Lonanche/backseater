@@ -6,7 +6,7 @@ mod api;
 mod builder;
 mod centrifugo;
 mod connector;
-mod feed;
+mod events;
 mod feed_manager;
 mod history;
 mod preview;

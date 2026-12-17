@@ -1,9 +1,18 @@
 use super::*;
 use gpui_component::input::Input;
 
+/// Window-bound inputs for the custom-theme editor (name field + 11 color
+/// pickers + their change subscriptions), allocated lazily on first use and
+/// reused in place across theme edits.
+pub(super) struct ThemeEditorState {
+    pub(super) name: Entity<InputState>,
+    pub(super) pickers: Vec<Entity<gpui_component::color_picker::ColorPickerState>>,
+    pub(super) _subs: Vec<Subscription>,
+}
+
 /// One editable color in the custom-theme editor. Each maps to a field on
 /// [`settings::CustomTheme`] and gets its own window-bound `ColorPickerState`
-/// (see [`SettingsView::settings_theme_pickers`]). The order here is the order shown.
+/// (see [`ThemeEditorState::pickers`]). The order here is the order shown.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ThemeColorField {
     ChatBg,
@@ -93,7 +102,11 @@ impl SettingsView {
     /// Renders the Themes section: a selector (Dark / Light / each saved custom
     /// theme), a "New theme" button, and — when a custom theme is being edited —
     /// the color-picker editor with Save / Cancel.
-    pub(super) fn themes_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn themes_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         use gpui_component::button::Button;
 
         let active = &self.settings.theme;
@@ -272,25 +285,44 @@ impl SettingsView {
             );
 
         if self.theme_draft.is_some() {
-            body = body.child(self.theme_editor(cx));
+            body = body.child(self.theme_editor(window, cx));
         }
         body.into_any_element()
     }
+    /// Lazily initializes [`Self::theme_editor`] from the current draft if it
+    /// has not been created yet.
+    pub(super) fn ensure_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.theme_editor.is_none() {
+            self.theme_editor = Some(Self::build_theme_editor(
+                self.theme_draft.as_ref(),
+                window,
+                cx,
+            ));
+        }
+    }
     /// The color-picker editor for the current [`theme_draft`](Self::theme_draft):
     /// a name field, one picker per curated color, and Save / Cancel.
-    pub(super) fn theme_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn theme_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         use gpui_component::button::Button;
         use gpui_component::color_picker::ColorPicker;
+
+        self.ensure_theme_editor(window, cx);
+        let editor = self
+            .theme_editor
+            .as_ref()
+            .expect("theme_editor initialized by ensure_theme_editor");
 
         let mut card = setting_card().child(setting_row(
             "Name",
             None,
-            Input::new(&self.settings_theme_name)
-                .w(px(200.))
-                .into_any_element(),
+            Input::new(&editor.name).w(px(200.)).into_any_element(),
         ));
         for (i, field) in ThemeColorField::ALL.into_iter().enumerate() {
-            let Some(picker) = self.settings_theme_pickers.get(i) else {
+            let Some(picker) = editor.pickers.get(i) else {
                 continue;
             };
             card = card.child(card_divider()).child(setting_row(
@@ -344,17 +376,7 @@ impl SettingsView {
         field.set(draft, color);
         let draft = draft.clone();
         self.with_app(cx, |app, cx| {
-            if app.settings.theme.custom_name() == Some(draft.name.as_str())
-                && let Some(saved) = app
-                    .settings
-                    .custom_themes
-                    .iter_mut()
-                    .find(|t| t.name == draft.name)
-            {
-                *saved = draft;
-                app.save_settings(cx);
-            }
-            app.reapply_theme_colors(cx);
+            app.update_active_custom_theme_draft(draft, cx)
         });
         cx.notify();
     }
@@ -382,19 +404,27 @@ impl SettingsView {
         self.theme_draft = None;
         cx.notify();
     }
-    /// Seeds the theme controls from a newly selected draft, within the same
-    /// settings window that owns all of the editor's inputs.
+    /// Seeds the theme controls from the current draft in place, creating the
+    /// editor entities lazily on first use rather than tearing down and
+    /// recreating all 12 entities on every edit.
     pub(super) fn reset_theme_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (name, pickers, subs) = Self::theme_inputs(self.theme_draft.as_ref(), window, cx);
-        self.settings_theme_name = name;
-        self.settings_theme_pickers = pickers;
-        self._settings_theme_subs = subs;
-        // Re-seed the name field from the draft (theme_inputs makes it blank).
-        if let Some(draft) = &self.theme_draft {
-            let value = draft.name.clone();
-            self.settings_theme_name.update(cx, |s, cx| {
-                s.set_value(value, window, cx);
-            });
+        let seed = self
+            .theme_draft
+            .clone()
+            .unwrap_or_else(|| default_custom_theme(true, String::new()));
+        if let Some(editor) = &self.theme_editor {
+            let name = editor.name.clone();
+            let pickers = editor.pickers.clone();
+            name.update(cx, |s, cx| s.set_value(seed.name.clone(), window, cx));
+            for (field, picker) in ThemeColorField::ALL.into_iter().zip(pickers.iter()) {
+                let color = packed_to_hsla(field.get(&seed));
+                picker.update(cx, |p, cx| {
+                    p.set_open(false, cx);
+                    p.set_value(color, window, cx);
+                });
+            }
+        } else {
+            self.theme_editor = Some(Self::build_theme_editor(Some(&seed), window, cx));
         }
     }
     /// Saves the current draft as a named profile (creating or overwriting by
@@ -403,27 +433,17 @@ impl SettingsView {
         let Some(mut draft) = self.theme_draft.clone() else {
             return;
         };
-        let name = self.settings_theme_name.read(cx).value().trim().to_string();
+        let name = self
+            .theme_editor
+            .as_ref()
+            .map(|editor| editor.name.read(cx).value().trim().to_string())
+            .unwrap_or_else(|| draft.name.trim().to_string());
         if name.is_empty() {
             return;
         }
-        draft.name = name.clone();
+        draft.name = name;
         self.theme_draft = Some(draft.clone());
-        self.with_app(cx, |app, cx| {
-            if let Some(existing) = app
-                .settings
-                .custom_themes
-                .iter_mut()
-                .find(|t| t.name == name)
-            {
-                *existing = draft;
-            } else {
-                app.settings.custom_themes.push(draft);
-            }
-            app.settings.theme = settings::ThemeChoice::Custom(name);
-            app.save_settings(cx);
-            app.reapply_theme(window, cx);
-        });
+        self.with_app(cx, |app, cx| app.save_custom_theme(draft, window, cx));
         cx.notify();
     }
     /// Deletes a saved theme profile. If it was the active theme, falls back to
@@ -436,21 +456,7 @@ impl SettingsView {
         {
             self.theme_draft = None;
         }
-        self.with_app(cx, |app, cx| {
-            app.settings
-                .custom_themes
-                .retain(|theme| theme.name != name);
-            let was_active = app.settings.theme.custom_name() == Some(name);
-            if was_active {
-                app.settings.theme = settings::ThemeChoice::Dark;
-            }
-            app.save_settings(cx);
-            if was_active {
-                app.reapply_theme(window, cx);
-            } else {
-                cx.notify();
-            }
-        });
+        self.with_app(cx, |app, cx| app.delete_custom_theme(name, window, cx));
         cx.notify();
     }
 }

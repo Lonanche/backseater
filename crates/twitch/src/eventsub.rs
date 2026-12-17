@@ -24,13 +24,16 @@ use anyhow::{Context, bail};
 use bks_core::Platform;
 use bks_platform::{
     ActivitySlot, ActivityUpdate, AutoModStatus, CharityActivity, ChatEvent, GoalActivity,
-    HypeContributor, HypeTrainActivity, PollActivity, PollChoice, PollStatus, PredictionActivity,
-    PredictionOutcome, PredictionStatus, SharedChatActivity, SharedChatParticipant, StreamActivity,
-    SuspiciousStatus,
+    SharedChatActivity, SharedChatParticipant, StreamActivity, SuspiciousStatus,
 };
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::activities::{
+    activity_event, hype_train_from_json, poll_from_json, prediction_from_json,
+};
+use crate::fragments::json_fragments_to_elements;
 
 pub(crate) const EVENTSUB_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 pub(crate) const SUBSCRIPTIONS_URL: &str = "https://api.twitch.tv/helix/eventsub/subscriptions";
@@ -540,7 +543,7 @@ fn moderate_notice(event: &Value, now: DateTime<Utc>) -> Option<String> {
         "timeout" => {
             let mut text = format!("{moderator} timed out {}", target_name(obj));
             if let Some(secs) = expires_in_secs(obj["expires_at"].as_str(), now) {
-                text.push_str(&format!(" for {}", format_secs(secs)));
+                text.push_str(&format!(" for {}", bks_core::format_duration_compact(secs)));
             }
             with_reason(text, obj)
         }
@@ -572,7 +575,7 @@ fn moderate_notice(event: &Value, now: DateTime<Utc>) -> Option<String> {
             Some(mins) if mins > 0 => {
                 format!(
                     "{moderator} enabled followers-only mode ({})",
-                    format_secs(mins.saturating_mul(60))
+                    bks_core::format_duration_compact(mins.saturating_mul(60))
                 )
             }
             _ => format!("{moderator} enabled followers-only mode"),
@@ -623,34 +626,12 @@ fn terms(obj: &Value) -> String {
 /// full duration, since the event arrives as the timeout starts. `None` when
 /// absent/unparsable/past.
 fn expires_in_secs(expires_at: Option<&str>, now: DateTime<Utc>) -> Option<u64> {
-    let expires = DateTime::parse_from_rfc3339(expires_at?).ok()?;
-    let ms = (expires.with_timezone(&Utc) - now).num_milliseconds();
+    let expires = bks_core::parse_rfc3339(expires_at?)?;
+    let ms = (expires - now).num_milliseconds();
     if ms <= 0 {
         return None;
     }
     Some(((ms as f64) / 1000.0).round() as u64)
-}
-
-/// Compact duration: the two most significant units ("30s", "10m", "1h30m",
-/// "1d2h"), matching the Kick connector's timeout notices.
-fn format_secs(total: u64) -> String {
-    let (d, h, m, s) = (
-        total / 86_400,
-        (total % 86_400) / 3_600,
-        (total % 3_600) / 60,
-        total % 60,
-    );
-    let parts = [(d, 'd'), (h, 'h'), (m, 'm'), (s, 's')];
-    let first = parts.iter().position(|(n, _)| *n > 0);
-    match first {
-        None => "0s".to_string(),
-        Some(i) => parts[i..]
-            .iter()
-            .take(2)
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, u)| format!("{n}{u}"))
-            .collect(),
-    }
 }
 
 /// Truncates to `max` chars with an ellipsis.
@@ -673,8 +654,7 @@ fn automod_held(event: &Value) -> Option<ChatEvent> {
     let reason = hold_reason(event);
     let timestamp = event["held_at"]
         .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(bks_core::parse_rfc3339)
         .unwrap_or_else(Utc::now);
     Some(ChatEvent::AutoModHeld(Box::new(
         bks_platform::AutoModHeldEvent {
@@ -745,46 +725,8 @@ fn suspicious_message(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
     let text = body["text"].as_str().unwrap_or_default().to_string();
     let login = event["user_login"].as_str().unwrap_or_default().to_string();
 
-    // Fragments → elements like the pinned-message parse: native emotes inline,
-    // everything else (text/cheermotes/mentions) as its literal text.
-    let mut elements: Vec<bks_core::MessageElement> = Vec::new();
-    if let Some(fragments) = body["fragments"].as_array() {
-        for fragment in fragments {
-            let frag_text = fragment["text"].as_str().unwrap_or_default();
-            if let Some(gif) = fragment["gif"]["id"].as_str().and_then(|id| {
-                crate::builder::gif_element(id, fragment["gif"]["url"].as_str()?, frag_text)
-            }) {
-                elements.push(gif);
-                continue;
-            }
-            match fragment["emote"]["id"].as_str() {
-                Some(emote_id) if !emote_id.is_empty() => {
-                    elements.push(bks_core::MessageElement::Emote(std::sync::Arc::new(
-                        bks_core::Emote {
-                            url: format!("{}/{emote_id}/default/dark/2.0", crate::helix::EMOTE_CDN),
-                            id: emote_id.to_string(),
-                            name: frag_text.to_string(),
-                            animated: false,
-                            tooltip: bks_core::EmoteTooltip::provider("Twitch"),
-                        },
-                    )));
-                }
-                _ if !frag_text.is_empty() => {
-                    elements.push(bks_core::MessageElement::Text {
-                        text: frag_text.to_string(),
-                        color: None,
-                    });
-                }
-                _ => {}
-            }
-        }
-    }
-    if elements.is_empty() && !text.is_empty() {
-        elements.push(bks_core::MessageElement::Text {
-            text: text.clone(),
-            color: None,
-        });
-    }
+    let elements =
+        json_fragments_to_elements(body["fragments"].as_array().map(Vec::as_slice), &text);
 
     let message = bks_core::Message {
         id,
@@ -805,7 +747,7 @@ fn suspicious_message(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
             user_id: event["user_id"].as_str().unwrap_or_default().to_string(),
         },
         raw_text: text,
-        elements: bks_core::mentionize(bks_core::linkify(elements)),
+        elements,
         reply: None,
         first_message: false,
         highlighted: false,
@@ -926,8 +868,7 @@ fn shoutout_received(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
     };
     let timestamp = event["started_at"]
         .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(bks_core::parse_rfc3339)
         .unwrap_or(now);
     Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::Twitch,
@@ -1048,189 +989,32 @@ fn shared_chat_activity(event: &Value) -> Option<ChatEvent> {
 }
 
 fn hype_train_activity(event: &Value, ended: bool) -> Option<ChatEvent> {
-    let id = event["id"].as_str()?.to_string();
-    let level = event["level"].as_u64().unwrap_or(1) as u32;
-    let total = event["total"].as_u64().unwrap_or(0);
-    let progress = event["progress"].as_u64().unwrap_or(0);
-    let goal = event["goal"].as_u64().unwrap_or(100);
-    let expires_at = event["expires_at"]
-        .as_str()
-        .and_then(bks_core::parse_rfc3339);
-    let cooldown_ends_at = if ended {
-        event["cooldown_ends_at"]
-            .as_str()
-            .and_then(bks_core::parse_rfc3339)
-    } else {
-        None
-    };
-    let mut top_contributions = Vec::new();
-    if let Some(arr) = event["top_contributions"].as_array() {
-        for item in arr {
-            let total_pts = item["total"].as_u64().unwrap_or(0);
-            let user_name = name_of(item, "user_name", "user_login");
-            let kind = item["type"].as_str().unwrap_or_default().to_string();
-            if total_pts > 0 {
-                top_contributions.push(HypeContributor {
-                    user_name,
-                    total: total_pts,
-                    kind,
-                });
-            }
-        }
-    }
-    let kind_str = event["type"].as_str().unwrap_or_default();
-    let is_golden_kappa =
-        kind_str == "golden_kappa" || event["is_golden_kappa_train"].as_bool() == Some(true);
-    let is_treasure = kind_str == "treasure";
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::HypeTrain,
-        activity: Some(StreamActivity::HypeTrain(HypeTrainActivity {
-            id,
-            level: level.max(1),
-            total,
-            progress,
-            goal: goal.max(1),
-            expires_at,
-            cooldown_ends_at,
-            top_contributions,
-            is_golden_kappa,
-            is_treasure,
-            ended,
-        })),
-    })))
+    hype_train_from_json(None, event, ended)
+        .map(|ht| activity_event(ActivitySlot::HypeTrain, Some(StreamActivity::HypeTrain(ht))))
 }
 
 fn poll_activity(sub_type: &str, event: &Value) -> Option<ChatEvent> {
-    let id = event["id"].as_str()?.to_string();
-    let broadcaster_id = event["broadcaster_user_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let title = event["title"].as_str().unwrap_or_default().to_string();
-    let status = match event["status"]
-        .as_str()
-        .unwrap_or(if sub_type == "channel.poll.end" {
-            "completed"
-        } else {
-            "active"
-        })
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "completed" => PollStatus::Completed,
-        "terminated" => PollStatus::Terminated,
-        "archived" => PollStatus::Archived,
-        "moderated" => PollStatus::Moderated,
-        "invalid" => PollStatus::Invalid,
-        _ => PollStatus::Active,
+    let default_status = if sub_type == "channel.poll.end" {
+        "completed"
+    } else {
+        "active"
     };
-    let choices = event["choices"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let cp = c["channel_points_votes"].as_u64().unwrap_or(0);
-                    let bits = c["bits_votes"].as_u64().unwrap_or(0);
-                    let votes = c["votes"].as_u64().unwrap_or(cp + bits);
-                    PollChoice {
-                        id: c["id"].as_str().unwrap_or_default().to_string(),
-                        title: c["title"].as_str().unwrap_or_default().to_string(),
-                        votes,
-                        channel_points_votes: cp,
-                        bits_votes: bits,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let cp_voting = &event["channel_points_voting"];
-    let channel_points_voting_enabled = cp_voting["is_enabled"].as_bool().unwrap_or(false);
-    let channel_points_per_vote = cp_voting["amount_per_vote"].as_u64().unwrap_or(0);
-    let started_at = event["started_at"]
-        .as_str()
-        .and_then(bks_core::parse_rfc3339);
-    let ends_at = event["ends_at"]
-        .as_str()
-        .or_else(|| event["ended_at"].as_str())
-        .and_then(bks_core::parse_rfc3339);
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::Poll,
-        activity: Some(StreamActivity::Poll(PollActivity {
-            id,
-            broadcaster_id,
-            title,
-            choices,
-            status,
-            channel_points_voting_enabled,
-            channel_points_per_vote,
-            started_at,
-            ends_at,
-        })),
-    })))
+    poll_from_json("", default_status, event)
+        .map(|p| activity_event(ActivitySlot::Poll, Some(StreamActivity::Poll(p))))
 }
 
 fn prediction_activity(sub_type: &str, event: &Value) -> Option<ChatEvent> {
-    let id = event["id"].as_str()?.to_string();
-    let broadcaster_id = event["broadcaster_user_id"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
-    let title = event["title"].as_str().unwrap_or_default().to_string();
-    let status = match event["status"]
-        .as_str()
-        .unwrap_or(match sub_type {
-            "channel.prediction.lock" => "locked",
-            "channel.prediction.end" => "resolved",
-            _ => "active",
-        })
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "locked" => PredictionStatus::Locked,
-        "resolved" => PredictionStatus::Resolved,
-        "canceled" | "cancelled" => PredictionStatus::Canceled,
-        _ => PredictionStatus::Active,
+    let default_status = match sub_type {
+        "channel.prediction.lock" => "locked",
+        "channel.prediction.end" => "resolved",
+        _ => "active",
     };
-    let winning_outcome_id = event["winning_outcome_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let outcomes = event["outcomes"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(ix, o)| PredictionOutcome {
-                    id: o["id"].as_str().unwrap_or_default().to_string(),
-                    title: o["title"].as_str().unwrap_or_default().to_string(),
-                    color: o["color"]
-                        .as_str()
-                        .unwrap_or(if ix % 2 == 0 { "blue" } else { "pink" })
-                        .to_ascii_uppercase(),
-                    users: o["users"].as_u64().unwrap_or(0),
-                    channel_points: o["channel_points"].as_u64().unwrap_or(0),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let locks_at = event["locks_at"].as_str().and_then(bks_core::parse_rfc3339);
-    let ended_at = event["ended_at"].as_str().and_then(bks_core::parse_rfc3339);
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::Prediction,
-        activity: Some(StreamActivity::Prediction(PredictionActivity {
-            id,
-            broadcaster_id,
-            title,
-            outcomes,
-            winning_outcome_id,
-            status,
-            locks_at,
-            ended_at,
-        })),
-    })))
+    prediction_from_json("", default_status, event).map(|pr| {
+        activity_event(
+            ActivitySlot::Prediction,
+            Some(StreamActivity::Prediction(pr)),
+        )
+    })
 }
 
 fn ad_break_event(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
@@ -1244,8 +1028,7 @@ fn ad_break_event(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
     };
     let timestamp = event["started_at"]
         .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(bks_core::parse_rfc3339)
         .unwrap_or(now);
     Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::Twitch,
@@ -1350,20 +1133,11 @@ fn charity_activity(event: &Value) -> Option<ChatEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bks_platform::{PollStatus, PredictionStatus};
     use serde_json::json;
 
     fn notice(event: Value) -> Option<String> {
         moderate_notice(&event, Utc::now())
-    }
-
-    #[test]
-    fn format_secs_picks_two_units() {
-        assert_eq!(format_secs(30), "30s");
-        assert_eq!(format_secs(600), "10m");
-        assert_eq!(format_secs(5400), "1h30m");
-        assert_eq!(format_secs(3601), "1h");
-        assert_eq!(format_secs(90_000), "1d1h");
-        assert_eq!(format_secs(0), "0s");
     }
 
     #[test]

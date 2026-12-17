@@ -6,8 +6,12 @@ impl SettingsView {
     /// Renders the Appearance section: a Font card (family + size) and a Chat
     /// card (7TV name colors, live status bar, pinned-message banners), each a
     /// label-left / control-right row.
-    pub(super) fn appearance_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui_component::switch::Switch;
+    pub(super) fn appearance_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let font_combobox = self.ensure_font_combobox(window, cx);
         let size = self.settings.font_size;
         let stepper = h_flex()
             .items_center()
@@ -58,7 +62,7 @@ impl SettingsView {
                     .child(setting_row(
                         "Font",
                         None,
-                        Combobox::new(&self.settings_font)
+                        Combobox::new(&font_combobox)
                             .w(px(220.))
                             .menu_max_h(px(320.))
                             .placeholder(DEFAULT_FONT_LABEL)
@@ -75,45 +79,39 @@ impl SettingsView {
             .child(section_title("Chat"))
             .child(
                 setting_card()
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-7tv-paints",
                         "7TV name colors",
                         Some("Render 7TV paints (gradient/solid name colors) and 7TV badges."),
-                        Switch::new("show-7tv-paints")
-                            .small()
-                            .checked(self.settings.show_7tv_paints)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_show_7tv_paints(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.show_7tv_paints,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_show_7tv_paints(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-7tv-emote-notices",
                         "7TV emote update notices",
                         Some(
                             "Show chat notices when channel 7TV emotes are added, removed, \
                              renamed, or switched.",
                         ),
-                        Switch::new("show-7tv-emote-notices")
-                            .small()
-                            .checked(self.settings.show_7tv_emote_notices)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_show_7tv_emote_notices(*checked, cx);
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.show_7tv_emote_notices,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_show_7tv_emote_notices(*checked, cx);
+                            });
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-status-bar",
                         "Live status bar",
                         Some("Channel + viewer count above chat while a stream is live."),
-                        Switch::new("show-status-bar")
-                            .small()
-                            .checked(self.settings.show_status_bar)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_show_status_bar(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.show_status_bar,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_show_status_bar(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
                     .child(setting_row(
@@ -135,120 +133,98 @@ impl SettingsView {
                         self.link_preview_mode_seg(),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "pause-chat-on-hover",
                         "Pause chat on hover",
                         Some(
                             "Hold the chat still while the pointer is over it; it \
                              catches up to the newest message when you move away.",
                         ),
-                        Switch::new("pause-chat-on-hover")
-                            .small()
-                            .checked(self.settings.pause_chat_on_hover)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_pause_chat_on_hover(*checked, cx)
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.pause_chat_on_hover,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_pause_chat_on_hover(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "compact-chat",
                         "Compact chat",
                         Some(
                             "Tighten the vertical space between messages so more \
                              lines fit on screen.",
                         ),
-                        Switch::new("compact-chat")
-                            .small()
-                            .checked(self.settings.compact_chat)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_compact_chat(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.compact_chat,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_compact_chat(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "flash-tab-on-live",
                         "Flash tab when a channel goes live",
                         Some(
                             "Briefly pulse a tab's chip when one of its Twitch, \
                              Kick, YouTube, or TikTok channels starts streaming.",
                         ),
-                        Switch::new("flash-tab-on-live")
-                            .small()
-                            .checked(self.settings.flash_tab_on_live)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_flash_tab_on_live(*checked, cx)
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.flash_tab_on_live,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_flash_tab_on_live(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "auto-expand-activity-cards",
                         "Auto-expand live activity cards",
                         Some(
                             "Automatically expand Hype Train, Poll, or Prediction cards when \
                              they go live instead of keeping them collapsed in the pill strip.",
                         ),
-                        Switch::new("auto-expand-activity-cards")
-                            .small()
-                            .checked(self.settings.auto_expand_activity_cards)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_auto_expand_activity_cards(*checked, cx)
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.auto_expand_activity_cards,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_auto_expand_activity_cards(*checked, cx)
+                            });
+                        }),
                     )),
             )
             .child(div().h_1())
             .child(section_title("Timestamps"))
             .child(
                 setting_card()
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-timestamps-chat",
                         "Chat",
                         Some("Show the time before each message in the chat log."),
-                        Switch::new("show-timestamps-chat")
-                            .small()
-                            .checked(self.settings.show_timestamps_chat)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_show_timestamps(TimestampSurface::Chat, *checked, cx)
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.show_timestamps_chat,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_show_timestamps(TimestampSurface::Chat, *checked, cx)
+                            });
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-timestamps-events",
                         "Events panel",
                         Some("Show the time on each row of the events panel."),
-                        Switch::new("show-timestamps-events")
-                            .small()
-                            .checked(self.settings.show_timestamps_events)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_show_timestamps(TimestampSurface::Events, *checked, cx)
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.show_timestamps_events,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_show_timestamps(TimestampSurface::Events, *checked, cx)
+                            });
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "show-timestamps-mentions",
                         "Mentions panel",
                         Some("Show the time on each row of the mentions panel."),
-                        Switch::new("show-timestamps-mentions")
-                            .small()
-                            .checked(self.settings.show_timestamps_mentions)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| {
-                                    app.set_show_timestamps(
-                                        TimestampSurface::Mentions,
-                                        *checked,
-                                        cx,
-                                    )
-                                });
-                            }))
-                            .into_any_element(),
+                        self.settings.show_timestamps_mentions,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_show_timestamps(TimestampSurface::Mentions, *checked, cx)
+                            });
+                        }),
                     )),
             )
             .child(div().h_1())
@@ -360,38 +336,30 @@ impl SettingsView {
                         streamer_seg,
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "streamer-mute-sounds",
                         "Mute alert sounds while active",
                         Some("Mention and event pings stay silent so they don't leak into the stream."),
-                        {
-                            use gpui_component::switch::Switch;
-                            Switch::new("streamer-mute-sounds")
-                                .small()
-                                .checked(self.settings.streamer_mute_sounds)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.with_app(cx, |app, cx| app.set_streamer_mute_sounds(*checked, cx));
-                                }))
-                                .into_any_element()
-                        },
+                        self.settings.streamer_mute_sounds,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_streamer_mute_sounds(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "streamer-hide-thumbnails",
                         "Hide link preview thumbnails while active",
                         Some(
                             "Link previews still show the title and channel, but the \
                              thumbnail image is hidden so it can't reveal what a posted \
                              link points at on stream.",
                         ),
-                        {
-                            use gpui_component::switch::Switch;
-                            Switch::new("streamer-hide-thumbnails")
-                                .small()
-                                .checked(self.settings.streamer_hide_thumbnails)
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.with_app(cx, |app, cx| app.set_streamer_hide_thumbnails(*checked, cx));
-                                }))
-                                .into_any_element()
-                        },
+                        self.settings.streamer_hide_thumbnails,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| {
+                                app.set_streamer_hide_thumbnails(*checked, cx)
+                            });
+                        }),
                     ))
                     .child(card_divider())
                     .child(
@@ -427,7 +395,6 @@ impl SettingsView {
     /// chat/window chrome).
     pub(super) fn about_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         use gpui_component::Icon;
-        use gpui_component::switch::Switch;
         let link = |id: &'static str, label: &'static str, url: String, cx: &Context<Self>| {
             h_flex()
                 .id(id)
@@ -466,19 +433,17 @@ impl SettingsView {
                             .into_any_element(),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "beta-updates",
                         "Get beta updates",
                         Some(
                             "Also install pre-release (beta) builds. A beta moves to the \
                              next stable release automatically.",
                         ),
-                        Switch::new("beta-updates")
-                            .small()
-                            .checked(self.settings.beta_updates)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_beta_updates(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.beta_updates,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_beta_updates(*checked, cx));
+                        }),
                     )),
             )
             .child(div().h_1())
@@ -519,28 +484,18 @@ impl SettingsView {
     /// The "Mentions tab" toggle in Highlights: shows/hides the pinned global
     /// Mentions pseudo-tab at the front of the tab strip.
     pub(super) fn mentions_tab_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        use gpui_component::switch::Switch;
         setting_card()
-            .child(setting_row(
+            .child(switch_row(
+                "show-mentions-tab",
                 "Mentions tab",
                 Some(
                     "A pinned tab collecting every tab's mentions in one feed; \
                      click a mention to jump to its tab.",
                 ),
-                Switch::new("show-mentions-tab")
-                    .small()
-                    .checked(self.settings.mentions_tab)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.with_app(cx, |app, cx| {
-                            app.settings.mentions_tab = *checked;
-                            if !*checked {
-                                app.mentions_tab_selected = false;
-                            }
-                            app.save_settings(cx);
-                            cx.notify();
-                        });
-                    }))
-                    .into_any_element(),
+                self.settings.mentions_tab,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.with_app(cx, |app, cx| app.set_mentions_tab(*checked, cx));
+                }),
             ))
             .child(card_divider())
             .child(setting_row(

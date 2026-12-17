@@ -19,22 +19,144 @@
 //! `ListState` scroll handler; bounds changes (window/panel resize, picker
 //! open/close) miss the cache key and re-render automatically.
 
+use std::rc::Rc;
+
 use gpui::prelude::*;
 use gpui::{
-    App, Context, FollowMode, FontWeight, MouseButton, Pixels, Point, SharedString, WeakEntity,
-    Window, div, image_cache, list, px,
+    App, Context, Entity, FollowMode, FontWeight, MouseButton, Pixels, Point, SharedString,
+    WeakEntity, Window, div, image_cache, list, px,
 };
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
-use super::popups::{
-    mention_click_for, mention_click_for_platform, mod_click_for, name_click_for,
-    name_right_click_for, pin_click_for, reply_click_for, row_menu_click_for, thread_click_for,
-};
+use super::popups::mention_click_for_platform;
 use super::{ChatView, EmotePopup, Row};
 use crate::channel_store::ChannelModel;
 use crate::{ORDINAL_STRIDE, SCROLLBAR_WIDTH, render};
-use bks_core::Message;
+use bks_core::{Emote, Message, Platform};
+
+/// Shared per-render callback dispatcher for all visible chat rows in
+/// [`LogView::render`]. Constructed once per render (`Rc<LogRowDelegate>`) so
+/// hot row loops allocate zero per-row `Box`/`Rc` closures.
+struct LogRowDelegate {
+    host: Entity<ChatView>,
+    log: Entity<LogView>,
+}
+
+impl render::RowDelegate for LogRowDelegate {
+    fn on_name_click(&self, platform: Platform, msg_id: &str, _window: &mut Window, cx: &mut App) {
+        self.host.update(cx, |this, cx| {
+            this.open_usercard(platform, msg_id, cx);
+            cx.notify();
+        });
+    }
+
+    fn on_name_right_click(
+        &self,
+        platform: Platform,
+        display_name: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.host.update(cx, |this, cx| {
+            this.tag_user(display_name, platform, window, cx);
+        });
+    }
+
+    fn on_mention_click(
+        &self,
+        platform: Platform,
+        login: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.host.update(cx, |this, cx| {
+            this.open_usercard_named(login, platform, cx);
+            cx.notify();
+        });
+    }
+
+    fn on_link_hover(&self, cx: &mut App) {
+        self.log.update(cx, |_, cx| cx.notify());
+    }
+
+    fn on_link_preview_hover(
+        &self,
+        url: &str,
+        entered: bool,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.host.update(cx, |this, cx| {
+            this.on_link_preview_hover(url, entered, pos, cx);
+        });
+    }
+
+    fn on_emote_click(
+        &self,
+        emote: &Emote,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let popup = EmotePopup::from_emote(emote, pos);
+        self.host.update(cx, |this, cx| {
+            this.emote_popup = Some(popup);
+            cx.notify();
+        });
+    }
+
+    fn on_seventv_link_click(
+        &self,
+        id: &str,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        let id = id.to_string();
+        self.host.update(cx, |this, cx| {
+            this.open_seventv_link(id, pos, cx);
+        });
+    }
+
+    fn on_reply_click(&self, platform: Platform, msg_id: &str, window: &mut Window, cx: &mut App) {
+        self.host.update(cx, |this, cx| {
+            this.start_reply(platform, msg_id, window, cx);
+        });
+    }
+
+    fn on_thread_click(
+        &self,
+        msg_id: &str,
+        pos: Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.host.update(cx, |this, cx| {
+            this.open_thread_panel(msg_id, pos, cx);
+        });
+    }
+
+    fn on_pin_click(&self, platform: Platform, msg_id: &str, window: &mut Window, cx: &mut App) {
+        self.host.update(cx, |this, cx| {
+            this.confirm_pin(platform, msg_id, window, cx);
+        });
+    }
+
+    fn on_mod_click(
+        &self,
+        platform: Platform,
+        msg_id: &str,
+        command: &str,
+        _window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.host.update(cx, |this, cx| {
+            this.run_mod_button(platform, msg_id, command, cx);
+        });
+    }
+}
 
 /// A row's local calendar date, when it has one (messages and events carry a
 /// timestamp; system/error/live notices don't and inherit their neighbors').
@@ -124,9 +246,9 @@ pub(super) fn trailing_day_label(
 fn build_inline_preview(
     msg: &Message,
     font_size: f32,
-    pal: render::Palette,
+    snap: &render::RenderSnapshot,
 ) -> Option<gpui::AnyElement> {
-    if crate::settings::link_preview_mode() != crate::settings::LinkPreviewMode::Inline {
+    if snap.settings.link_preview_mode != crate::settings::LinkPreviewMode::Inline {
         return None;
     }
     let url = crate::preview::first_previewable_url(msg)?;
@@ -144,7 +266,7 @@ fn build_inline_preview(
             .join(" · ");
             // Streamer mode can hide the thumbnail (it can reveal what a posted
             // link points at on stream); the rest of the card still shows.
-            let hidden = crate::settings::hide_preview_thumbnails();
+            let hidden = snap.settings.hide_preview_thumbnails();
             let thumbnail_url = if hidden {
                 None
             } else {
@@ -169,7 +291,10 @@ fn build_inline_preview(
         crate::preview::PreviewState::None => return None,
     };
     Some(render::inline_preview_card_with_palette(
-        preview, &msg.id, font_size, pal,
+        preview,
+        &msg.id,
+        font_size,
+        snap.palette,
     ))
 }
 
@@ -204,9 +329,7 @@ impl RowFilterCache {
         if let Some(&flags) = self.entries.get(&key) {
             return flags;
         }
-        let ignored = this.ignore.matches_message(msg)
-            || (msg.platform == bks_core::Platform::Twitch
-                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login));
+        let ignored = this.filters.is_hidden(msg);
         let flags = if ignored {
             CachedFilterFlags {
                 ignored: true,
@@ -216,8 +339,8 @@ impl RowFilterCache {
         } else {
             CachedFilterFlags {
                 ignored: false,
-                mentioned: this.mentions.matches(&msg.raw_text),
-                suppressed: this.suppress.matches_message(msg),
+                mentioned: this.filters.is_mentioned(msg),
+                suppressed: this.filters.is_suppressed(msg),
             }
         };
         self.entries.insert(key, flags);
@@ -287,56 +410,24 @@ impl Render for LogView {
         // since an unchanged cache key means nothing moved.
         selection.begin_frame();
 
-        // Repaints the log when a link's hover state changes (shared across all
-        // pieces of a wrapped link so the whole link underlines together). Must
-        // notify *this* view: the underline paints inside these rows, and a
-        // notify on ChatView alone would not dirty this cached child.
-        let link_hover: render::LinkHover = {
-            let log = cx.entity();
-            std::rc::Rc::new(move |cx: &mut App| {
-                log.update(cx, |_, cx| cx.notify());
-            })
-        };
-        // Hovering a previewable link (YouTube today) arms/disarms the preview
-        // tooltip on the host ChatView (which renders the overlay). A no-op unless
-        // previews are in Tooltip mode — decided inside `on_link_preview_hover`.
-        let link_preview_hover: render::LinkPreviewHover = {
-            let host = host.clone();
-            std::rc::Rc::new(
-                move |url: &str,
-                      entered: bool,
-                      pos: Point<Pixels>,
-                      _window: &mut Window,
-                      cx: &mut App| {
-                    let url = url.to_string();
-                    host.update(cx, |this, cx| {
-                        this.on_link_preview_hover(&url, entered, pos, cx);
-                    });
-                },
-            )
-        };
-        // Clicking an emote opens its info popup at the click position (the
-        // popup renders as a ChatView overlay, so that's who gets notified).
-        let emote_click: render::EmoteClick = {
-            let host = host.clone();
-            std::rc::Rc::new(
-                move |emote: &bks_core::Emote,
-                      pos: Point<Pixels>,
-                      _window: &mut Window,
-                      cx: &mut App| {
-                    let popup = EmotePopup::from_emote(emote, pos);
-                    host.update(cx, |this, cx| {
-                        this.emote_popup = Some(popup);
-                        cx.notify();
-                    });
-                },
-            )
-        };
+        // Hoist theme palette + runtime settings ONCE for the entire frame so
+        // hot row rendering acquires zero global `RwLock`s.
+        let snap = render::RenderSnapshot::capture();
+        let pal = snap.palette;
+        let row_hover = snap.row_hover;
+
+        // Build ONE shared row delegate for all visible message rows instead of
+        // allocating ~8 closures + cloning `msg.id` repeatedly per row.
+        let row_delegate: Rc<dyn render::RowDelegate> = Rc::new(LogRowDelegate {
+            host: host.clone(),
+            log: cx.entity(),
+        });
+
         // A held AutoMod row's Allow/Deny: forward to the controller (the row
         // resolves itself when the EventSub update comes back).
         let automod_click: render::AutoModClick = {
             let host = host.clone();
-            std::rc::Rc::new(
+            Rc::new(
                 move |message_id: &str, allow: bool, _window: &mut Window, cx: &mut App| {
                     let message_id = message_id.to_string();
                     host.update(cx, |this, _| {
@@ -345,20 +436,14 @@ impl Render for LogView {
                 },
             )
         };
-        // Clicking a 7TV emote *link* in chat fetches the emote by id, then opens
-        // the same popup. A loading placeholder shows immediately so the click
-        // feels responsive while the REST lookup runs.
-        let seventv_link_click: render::SeventvLinkClick = {
-            let host = host.clone();
-            std::rc::Rc::new(
-                move |id: &str, pos: Point<Pixels>, _window: &mut Window, cx: &mut App| {
-                    let id = id.to_string();
-                    host.update(cx, |this, cx| {
-                        this.open_seventv_link(id, pos, cx);
-                    });
-                },
-            )
-        };
+        // Hoist per-platform mention click callbacks once for Event/AutoMod rows.
+        let twitch_mention_click = mention_click_for_platform(&host, Platform::Twitch);
+        let kick_mention_click = mention_click_for_platform(&host, Platform::Kick);
+        let youtube_mention_click = mention_click_for_platform(&host, Platform::YouTube);
+
+        // Hoist the view's moderated platform list once per render instead of
+        // allocating a fresh `Vec<Platform>` on every visible message row.
+        let mod_platforms: Rc<[Platform]> = model.read(cx).mod_platforms().into();
 
         let render_entity = host.clone();
         let render_model = model.clone();
@@ -372,7 +457,6 @@ impl Render for LogView {
         // `refresh_log`, re-rendering this view before the next layout.
         let item_count = list_state.item_count();
         let session_today = self.today;
-        let pal = render::palette();
         let filter_cache = self.filter_cache.clone();
         let chat_list = list(list_state.clone(), move |ix, _window, cx: &mut App| {
             let this = render_entity.read(cx);
@@ -403,10 +487,14 @@ impl Render for LogView {
                     .w_full()
                     .min_w_0()
                     .when_some(divider.as_deref(), |w, label| {
-                        w.child(render::render_day_divider(label, font_size))
+                        w.child(render::render_day_divider_with_palette(
+                            label, font_size, pal,
+                        ))
                     })
                     .when_some(trailing.as_deref(), |w, label| {
-                        w.child(render::render_day_divider(label, font_size))
+                        w.child(render::render_day_divider_with_palette(
+                            label, font_size, pal,
+                        ))
                     })
                     .into_any_element()
             };
@@ -422,9 +510,9 @@ impl Render for LogView {
             // Set (to the message id) on rows that must track pointer hover for
             // the "On hover" mod-button mode; the wrapper below then carries an
             // `on_hover` listener that shows/hides the strip via the view.
-            let mut hover_track: Option<String> = None;
+            let mut hover_track: Option<SharedString> = None;
             // Message rows open the message menu on right-click.
-            let mut row_menu_click = None;
+            let mut row_menu: Option<(Platform, SharedString)> = None;
             let inner = match row {
                 Row::Message { msg, historical } => {
                     // This view's own filters (shared buffer, per-view display):
@@ -444,76 +532,44 @@ impl Render for LogView {
                         detail: m.detail.clone(),
                     });
                     let can_moderate = model.can_moderate(msg.platform);
-                    let show_returning = can_moderate && msg.returning_chatter;
-                    let animated_effect = match msg.effect {
-                        Some(bks_core::MessageEffect::Animated(anim)) => Some(anim),
-                        _ => None,
-                    };
-                    highlight = if suspicious.is_some() {
-                        Some(pal.highlight_suspicious())
-                    } else if mentioned {
-                        Some(pal.highlight_mention())
-                    } else if msg.first_message {
-                        Some(pal.highlight_first_message())
-                    } else if show_returning {
-                        Some(pal.highlight_returning_chatter())
-                    } else if msg.highlighted {
-                        Some(pal.highlight_highlighted())
-                    } else {
-                        animated_effect.map(|anim| pal.highlight_effect(anim))
-                    };
-                    row_menu_click = Some(row_menu_click_for(&render_entity, msg));
-                    let name_click = name_click_for(&render_entity, msg);
-                    let name_right_click = name_right_click_for(&render_entity, msg);
-                    let reply_click = matches!(
-                        msg.platform,
-                        bks_core::Platform::Twitch | bks_core::Platform::Kick
+                    highlight = render::resolve_message_highlight(
+                        msg,
+                        mentioned,
+                        suspicious.as_ref(),
+                        can_moderate,
+                        pal,
                     )
-                    .then(|| reply_click_for(&render_entity, msg));
-                    // A reply's context line is clickable to open the thread panel;
-                    // non-reply rows have no context line, so no handler.
-                    let thread_click = msg
-                        .reply
-                        .is_some()
-                        .then(|| thread_click_for(&render_entity, msg));
+                    .row_tint;
+                    // Allocate one shared id string for this row and reuse it
+                    // across right-click menu, hover tracking, and `RowIds`.
+                    let msg_id = SharedString::from(msg.id.as_str());
+                    row_menu = Some((msg.platform, msg_id.clone()));
+                    let can_reply = matches!(msg.platform, Platform::Twitch | Platform::Kick);
                     // The 📌 button only renders for Twitch rows the user can
                     // moderate that carry a real platform message id (not a
-                    // local echo) — pinning is Helix-only; Kick's site API
-                    // rejects third-party tokens.
-                    let pin_click = (msg.platform == bks_core::Platform::Twitch
+                    // local echo).
+                    let can_pin = msg.platform == Platform::Twitch
                         && can_moderate
-                        && !msg.id.starts_with("echo-"))
-                    .then(|| pin_click_for(&render_entity, msg));
-                    // The left-side mod-button strip. Always mode gives EVERY
-                    // message row the same-width gutter when this view
-                    // moderates anything (rows whose platform isn't moderated
-                    // get all-ghost slots), so a merged feed's messages stay
-                    // horizontally aligned; Hover renders it only on the
-                    // moderatable row under the pointer (tracked on the view
-                    // via the wrapper's `on_hover`, so every frame is laid out
-                    // consistently — a group-hover display switch panicked
-                    // when hover flipped between prepaint and paint).
-                    let mod_platforms = model.mod_platforms();
+                        && !msg.id.starts_with("echo-");
+                    // The left-side mod-button strip.
                     let strip_shown = !mod_platforms.is_empty()
-                        && match crate::settings::mod_button_mode() {
+                        && match snap.settings.mod_button_mode {
                             crate::settings::ModButtonMode::Off => false,
                             crate::settings::ModButtonMode::Always => true,
                             crate::settings::ModButtonMode::Hover => {
                                 can_moderate && {
-                                    hover_track = Some(msg.id.clone());
+                                    hover_track = Some(msg_id.clone());
                                     this.hover_strip_row.as_deref() == Some(msg.id.as_str())
                                 }
                             }
                         };
-                    let mod_strip = strip_shown.then(|| render::ModStrip {
-                        click: mod_click_for(&render_entity, msg),
-                        platforms: mod_platforms,
+                    let mod_strip = strip_shown.then(|| render::DelegatedModStrip {
+                        platforms: mod_platforms.clone(),
                         row_moderated: can_moderate,
                     });
                     // The inline link-preview card (Inline mode + a previewable
-                    // link): a fixed-height skeleton reserves its space up front,
-                    // filled in when the fetch (armed on append) lands.
-                    let inline_preview = build_inline_preview(msg, font_size, pal);
+                    // link).
+                    let inline_preview = build_inline_preview(msg, font_size, &snap);
                     // Struck (ban/delete) + cosmetics come from the shared model's
                     // side-tables, not baked onto the immutable message.
                     let struck = model.is_struck(msg);
@@ -524,37 +580,37 @@ impl Render for LogView {
                             struck,
                             mentioned,
                             external_highlight: true,
-                            hide_timestamp: !crate::settings::show_timestamps_chat(),
+                            hide_timestamp: !snap.settings.show_timestamps_chat,
                             suppressed: cached_filters.suppressed,
                             suspicious,
                             historical: *historical,
                             show_returning_chatter: can_moderate,
                             palette: Some(pal),
+                            snapshot: Some(&snap),
                         },
                         font_size,
                         &this.selection,
                         &mut ordinal,
                         render::RowHandlers {
-                            name_click: Some(name_click),
-                            name_right_click: Some(name_right_click),
-                            mention_click: Some(mention_click_for(&render_entity, msg)),
-                            link_hover: Some(link_hover.clone()),
-                            link_preview_hover: Some(link_preview_hover.clone()),
-                            emote_click: Some(emote_click.clone()),
-                            seventv_link_click: Some(seventv_link_click.clone()),
-                            reply_click,
-                            thread_click,
-                            pin_click,
-                            mod_strip,
+                            delegate: Some(render::DelegatedRow {
+                                delegate: row_delegate.clone(),
+                                msg_id,
+                                can_reply,
+                                can_pin,
+                                mod_strip,
+                            }),
                             inline_preview,
+                            ..Default::default()
                         },
                     )
                     .into_any_element()
                 }
-                Row::System(text) => render::render_system(text, font_size).into_any_element(),
+                Row::System(text) => {
+                    render::render_system_with_palette(text, font_size, pal).into_any_element()
+                }
                 Row::Error { text, action } => {
                     highlight = Some(pal.highlight_error());
-                    render::render_error(
+                    render::render_error_with_palette(
                         text,
                         action
                             .as_ref()
@@ -562,6 +618,7 @@ impl Render for LogView {
                         font_size,
                         &this.selection,
                         &mut ordinal,
+                        pal,
                     )
                     .into_any_element()
                 }
@@ -580,24 +637,30 @@ impl Render for LogView {
                     ..
                 } => {
                     highlight = Some(pal.highlight_event(*kind, *accent));
-                    let mention_click = mention_click_for_platform(&render_entity, *platform);
+                    let mention_click = match *platform {
+                        Platform::Twitch => Some(&twitch_mention_click),
+                        Platform::Kick => Some(&kick_mention_click),
+                        Platform::YouTube => Some(&youtube_mention_click),
+                        _ => None,
+                    };
                     let ev_cosmetics = message
                         .as_deref()
                         .and_then(|m| model.cosmetics_for(m.platform, &m.author.user_id));
-                    render::render_event(
+                    render::render_event_with_palette(
                         *platform,
                         *kind,
                         text,
                         // Event rows share the chat log's timestamp toggle.
-                        crate::settings::show_timestamps_chat().then_some(*timestamp),
+                        snap.settings.show_timestamps_chat.then_some(*timestamp),
                         message.as_deref(),
                         ev_cosmetics,
                         *accent,
                         actor.as_deref(),
                         source.as_ref(),
-                        Some(&mention_click),
+                        mention_click,
                         font_size,
                         false,
+                        pal,
                     )
                     .into_any_element()
                 }
@@ -607,7 +670,8 @@ impl Render for LogView {
                     title,
                 } => {
                     highlight = Some(pal.highlight_live(*live));
-                    render::render_live(*platform, *live, title, font_size).into_any_element()
+                    render::render_live_with_palette(*platform, *live, title, font_size, pal)
+                        .into_any_element()
                 }
                 Row::AutoMod {
                     message_id,
@@ -620,9 +684,7 @@ impl Render for LogView {
                     highlight = Some(pal.highlight_automod());
                     // AutoMod rows are Twitch-only (the EventSub feed they arrive
                     // on is Twitch's), so the chatter name opens a Twitch usercard.
-                    let name_click =
-                        mention_click_for_platform(&render_entity, bks_core::Platform::Twitch);
-                    render::render_automod(
+                    render::render_automod_with_palette(
                         message_id,
                         user,
                         text,
@@ -632,7 +694,8 @@ impl Render for LogView {
                         &this.selection,
                         &mut ordinal,
                         automod_click.clone(),
-                        Some(&name_click),
+                        Some(&twitch_mention_click),
+                        pal,
                     )
                     .into_any_element()
                 }
@@ -661,7 +724,9 @@ impl Render for LogView {
                 .min_w_0()
                 .pb_1()
                 .when_some(divider, |w, label| {
-                    w.child(render::render_day_divider(&label, font_size))
+                    w.child(render::render_day_divider_with_palette(
+                        &label, font_size, pal,
+                    ))
                 })
                 .child(
                     div()
@@ -694,20 +759,24 @@ impl Render for LogView {
                             // A whisper of tint while the pointer is over the
                             // row, so the row under the cursor (and its hover
                             // actions) reads at a glance.
-                            (None, None) => {
-                                let hover_tint = pal.row_hover();
-                                row.hover(move |s| s.bg(hover_tint))
-                            }
+                            (None, None) => row.hover(move |s| s.bg(row_hover)),
                         })
                         .child(inner),
                 )
                 // The trailing "new day started" band sits under the final
                 // row's content, outside its tint/fade.
                 .when_some(trailing, |w, label| {
-                    w.child(render::render_day_divider(&label, font_size))
+                    w.child(render::render_day_divider_with_palette(
+                        &label, font_size, pal,
+                    ))
                 })
-                .when_some(row_menu_click, |w, click| {
-                    w.on_mouse_down(MouseButton::Right, click)
+                .when_some(row_menu, |w, (platform, msg_id)| {
+                    let entity = render_entity.clone();
+                    w.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.open_row_menu(platform, &msg_id, ev.position, window, cx);
+                        });
+                    })
                 });
             // "On hover" mod-button mode: this row shows/hides its strip by
             // hover, tracked on the view (`hover_strip_row`) so the next log
@@ -722,11 +791,11 @@ impl Render for LogView {
                         .on_hover(move |hovered, _window, cx| {
                             entity.update(cx, |this, cx| {
                                 if *hovered {
-                                    if this.hover_strip_row.as_deref() != Some(msg_id.as_str()) {
-                                        this.hover_strip_row = Some(msg_id.clone());
+                                    if this.hover_strip_row.as_deref() != Some(msg_id.as_ref()) {
+                                        this.hover_strip_row = Some(msg_id.to_string());
                                         this.refresh_log(cx);
                                     }
-                                } else if this.hover_strip_row.as_deref() == Some(msg_id.as_str()) {
+                                } else if this.hover_strip_row.as_deref() == Some(msg_id.as_ref()) {
                                     this.hover_strip_row = None;
                                     this.refresh_log(cx);
                                 }
@@ -767,7 +836,7 @@ impl Render for LogView {
             // Slightly lighter than the window background so dark usernames (also
             // contrast-fixed in `render`) read better — the reference the name
             // contrast-fix lightens against.
-            .bg(gpui::rgb(render::chat_bg()))
+            .bg(gpui::rgb(pal.chat_bg))
             // Child rows inherit this; the size is an app preference.
             .text_size(px(font_size))
             // Drag-to-select: down starts, move extends, up ends. Focus

@@ -72,10 +72,7 @@ impl Harness {
                         ..Default::default()
                     },
                     persistence_enabled: false,
-                    settings_window: None,
-                    settings_view: None,
-                    settings_opening: false,
-                    pending_settings_panel: None,
+                    settings_window: child_window::ChildWindowSlot::default(),
                     main_window: window.window_handle(),
                     focus_handle: cx.focus_handle(),
                     popouts: Vec::new(),
@@ -113,18 +110,14 @@ impl Harness {
         });
         let app = app.unwrap();
         cx.update(|cx| {
-            cx.spawn({
-                let app = app.clone();
-                async move |cx| BackseaterApp::show_settings_window(app, panel, cx).await
-            })
-            .detach();
+            app.update(cx, |app, cx| app.show_settings_panel(panel, cx));
         });
         cx.run_until_parked();
         let (handle, view) = cx.update(|cx| {
             let app = app.read(cx);
             (
-                app.settings_window.unwrap().0,
-                app.settings_view.as_ref().unwrap().upgrade().unwrap(),
+                app.settings_window.window().unwrap(),
+                app.settings_window.view().unwrap(),
             )
         });
         drop(guard);
@@ -271,4 +264,242 @@ fn settings_snapshot_ignores_unrelated_notifications_and_theme_draft_stays_local
     harness
         .cx
         .update(|_, cx| assert!(!harness.view.read(cx).settings.mention_sound));
+}
+
+#[gpui::test]
+fn settings_lazily_builds_font_combobox_and_reuses_theme_editor_entities(cx: &mut TestAppContext) {
+    let mut harness = Harness::new(Panel::App, cx);
+    // Opening Settings on Account does not eagerly enumerate fonts or build the 12 theme entities.
+    harness.cx.update(|_, cx| {
+        let view = harness.view.read(cx);
+        assert!(view.font_combobox.is_none());
+        assert!(view.theme_editor.is_none());
+    });
+
+    // Switching to Appearance lazily constructs the font combobox, leaving theme editor unbuilt.
+    harness.cx.update(|_, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.settings_category = SettingsCategory::Appearance;
+            cx.notify();
+        });
+    });
+    harness.draw();
+    let font_entity_id = harness.cx.update(|_, cx| {
+        let view = harness.view.read(cx);
+        assert!(view.theme_editor.is_none());
+        view.font_combobox
+            .as_ref()
+            .expect("Appearance render should initialize font_combobox")
+            .entity_id()
+    });
+    // Subsequent Appearance renders reuse the same combobox entity.
+    harness.draw();
+    harness.cx.update(|_, cx| {
+        assert_eq!(
+            harness
+                .view
+                .read(cx)
+                .font_combobox
+                .as_ref()
+                .unwrap()
+                .entity_id(),
+            font_entity_id
+        );
+    });
+
+    // Visiting Themes with no active custom draft still does not allocate theme editor entities.
+    harness.cx.update(|_, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.settings_category = SettingsCategory::Themes;
+            cx.notify();
+        });
+    });
+    harness.draw();
+    harness.cx.update(|_, cx| {
+        assert!(harness.view.read(cx).theme_editor.is_none());
+    });
+
+    // Starting a new theme lazily allocates the 12 entities once and saves via typed app methods.
+    let (name_id, picker_ids) = harness.cx.update(|window, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.new_theme(window, cx);
+            let editor = view
+                .theme_editor
+                .as_ref()
+                .expect("new_theme should allocate theme_editor");
+            assert_eq!(editor.pickers.len(), ThemeColorField::ALL.len());
+            let name_id = editor.name.entity_id();
+            let picker_ids: Vec<_> = editor.pickers.iter().map(|p| p.entity_id()).collect();
+            editor
+                .name
+                .update(cx, |input, cx| input.set_value("Ocean", window, cx));
+            view.set_theme_color(ThemeColorField::ChatBg, 0x112233, cx);
+            view.save_theme(window, cx);
+            (name_id, picker_ids)
+        })
+    });
+    harness.draw();
+
+    // Verify saved custom theme persisted and live color edit updates it via typed method.
+    harness.cx.update(|_, cx| {
+        let app = harness.app.read(cx);
+        assert_eq!(
+            app.settings.theme,
+            settings::ThemeChoice::Custom("Ocean".into())
+        );
+        assert_eq!(app.settings.custom_themes.len(), 1);
+        assert_eq!(app.settings.custom_themes[0].chat_bg, 0x112233);
+
+        harness.view.update(cx, |view, cx| {
+            view.set_theme_color(ThemeColorField::ChatBg, 0x223344, cx);
+        });
+        assert_eq!(
+            harness.app.read(cx).settings.custom_themes[0].chat_bg,
+            0x223344
+        );
+    });
+    harness.draw();
+
+    // Switching to a new draft and back to editing "Ocean" reuses the exact same 12 entities.
+    harness.cx.update(|window, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.new_theme(window, cx);
+            let editor = view.theme_editor.as_ref().unwrap();
+            assert_eq!(editor.name.entity_id(), name_id);
+            assert_eq!(
+                editor
+                    .pickers
+                    .iter()
+                    .map(|p| p.entity_id())
+                    .collect::<Vec<_>>(),
+                picker_ids
+            );
+            assert!(editor.name.read(cx).value().is_empty());
+
+            view.edit_theme("Ocean", window, cx);
+            let editor = view.theme_editor.as_ref().unwrap();
+            assert_eq!(editor.name.entity_id(), name_id);
+            assert_eq!(
+                editor
+                    .pickers
+                    .iter()
+                    .map(|p| p.entity_id())
+                    .collect::<Vec<_>>(),
+                picker_ids
+            );
+            assert_eq!(editor.name.read(cx).value().as_str(), "Ocean");
+            assert_eq!(
+                hsla_to_packed(editor.pickers[0].read(cx).value().unwrap()),
+                0x223344
+            );
+
+            // Deleting the active custom theme falls back to Dark via delete_custom_theme.
+            view.delete_theme("Ocean", window, cx);
+        });
+        let app = harness.app.read(cx);
+        assert!(app.settings.custom_themes.is_empty());
+        assert_eq!(app.settings.theme, settings::ThemeChoice::Dark);
+    });
+}
+
+#[gpui::test]
+fn settings_selects_sync_only_when_snapshot_changes_and_mutations_use_app_methods(
+    cx: &mut TestAppContext,
+) {
+    let mut harness = Harness::new(Panel::App, cx);
+    harness.cx.update(|_, cx| {
+        let view = harness.view.read(cx);
+        assert_eq!(view.snapshot_rev, 0);
+        assert_eq!(view.synced_selects_rev, 0);
+    });
+
+    // Unrelated renders do not bump snapshot_rev or re-sync selects.
+    harness
+        .cx
+        .update(|_, cx| harness.view.update(cx, |_, cx| cx.notify()));
+    harness.draw();
+    harness.cx.update(|_, cx| {
+        let view = harness.view.read(cx);
+        assert_eq!(view.snapshot_rev, 0);
+        assert_eq!(view.synced_selects_rev, 0);
+    });
+
+    // Changing a select-backed setting bumps snapshot_rev and syncs selects once.
+    harness.cx.update(|_, cx| {
+        harness.app.update(cx, |app, cx| {
+            app.set_chat_modes_placement(settings::ChatModesPlacement::Bottom, cx);
+            app.set_streamer_mode(settings::StreamerModeChoice::On, cx);
+        });
+    });
+    harness.draw();
+    harness.cx.update(|_, cx| {
+        let view = harness.view.read(cx);
+        assert_eq!(view.snapshot_rev, 1);
+        assert_eq!(view.synced_selects_rev, 1);
+        let want_cm = settings::ChatModesPlacement::ALL
+            .iter()
+            .position(|v| *v == settings::ChatModesPlacement::Bottom)
+            .unwrap();
+        let want_sm = settings::StreamerModeChoice::ALL
+            .iter()
+            .position(|v| *v == settings::StreamerModeChoice::On)
+            .unwrap();
+        assert_eq!(
+            view.settings_chat_modes
+                .read(cx)
+                .selected_index(cx)
+                .map(|ix| ix.row),
+            Some(want_cm)
+        );
+        assert_eq!(
+            view.settings_streamer
+                .read(cx)
+                .selected_index(cx)
+                .map(|ix| ix.row),
+            Some(want_sm)
+        );
+    });
+
+    // Test mod-button move, remove, reset and twitch login scope persistence via SettingsView.
+    harness.cx.update(|_, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.reset_mod_buttons(cx);
+        });
+    });
+    harness.draw();
+    harness.cx.update(|_, cx| {
+        let first_cmd = harness.app.read(cx).settings.mod_buttons[0].command.clone();
+        let second_cmd = harness.app.read(cx).settings.mod_buttons[1].command.clone();
+        harness.view.update(cx, |view, cx| {
+            view.move_mod_button(0, 1, cx);
+        });
+        assert_eq!(
+            harness.app.read(cx).settings.mod_buttons[0].command,
+            second_cmd
+        );
+        assert_eq!(
+            harness.app.read(cx).settings.mod_buttons[1].command,
+            first_cmd
+        );
+
+        let before = harness.app.read(cx).settings.mod_buttons.len();
+        harness.view.update(cx, |view, cx| {
+            view.remove_mod_button(0, cx);
+        });
+        assert_eq!(harness.app.read(cx).settings.mod_buttons.len(), before - 1);
+
+        let choice = bks_auth::twitch::ScopeChoice {
+            preset: bks_auth::twitch::ScopePreset::BasicModeration,
+            broadcaster: true,
+            whispers: false,
+        };
+        harness.view.update(cx, |view, cx| {
+            view.twitch_perm_choice = choice;
+            view.confirm_twitch_login(cx);
+        });
+        assert_eq!(
+            harness.app.read(cx).settings.twitch_login_scopes,
+            Some(choice)
+        );
+    });
 }

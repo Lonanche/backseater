@@ -11,6 +11,8 @@ use chrono::{DateTime, Utc};
 use tokio::sync::mpsc;
 pub use tokio::sync::mpsc::error::TrySendError;
 
+pub mod transport;
+
 /// The kind of a public channel event, so the UI can filter events (e.g. an
 /// events panel that only shows subs + raids). Connectors classify each event
 /// they emit into one of these; the pre-formatted `text` is still what's shown.

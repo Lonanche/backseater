@@ -12,7 +12,7 @@ use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use super::{ChatView, Row};
 use crate::channel_store::{ChannelEvent, ChannelModel, RowChange};
 use crate::image_cache::LruImageCache;
-use crate::{USERCARD_MESSAGES, child_window, commands, controller, render, selectable, usercard};
+use crate::{USERCARD_MESSAGES, child_window, commands, controller, render, usercard};
 
 const WINDOW_SIZE: gpui::Size<gpui::Pixels> = gpui::Size {
     width: px(440.),
@@ -37,128 +37,66 @@ enum Mod {
     Unban,
 }
 
-pub(super) async fn open(
-    host: gpui::WeakEntity<ChatView>,
+pub(super) fn open_in_slot(
+    host: &mut ChatView,
     card: usercard::UserCard,
-    cx: &mut gpui::AsyncApp,
+    cx: &mut Context<ChatView>,
 ) {
     let title = format!("{}'s Usercard", card.display_name);
-    struct OpenParams {
-        parent: gpui::AnyWindowHandle,
-        channel: Entity<ChannelModel>,
-        image_cache: Entity<LruImageCache>,
-        font_size: f32,
-        card: usercard::UserCard,
-    }
-    let mut card = Some(card);
-    let next = cx.update(|cx| {
-        let host_entity = host.upgrade()?;
-        let existing = {
-            let h = host_entity.read(cx);
-            h.usercard_window
-                .zip(h.usercard_view.as_ref().and_then(gpui::WeakEntity::upgrade))
-        };
-        if let Some((handle, view)) = existing
-            && child_window::focus_existing(handle, Some(&title), cx)
-        {
-            let (channel, font_size) = {
-                let h = host_entity.read(cx);
-                (h.channel.clone(), h.font_size)
-            };
-            let card = card.take().expect("card unused");
+    let parent = host.parent_window;
+    let channel = host.channel.clone();
+    let opened_channel = channel.clone();
+    let image_cache = host.image_cache.clone();
+    let font_size = host.font_size;
+    let weak_host = cx.entity().downgrade();
+    child_window::ChildWindowSlot::open_or_focus(
+        host,
+        |this| &mut this.usercard,
+        child_window::ChildWindowSpec {
+            title,
+            size: WINDOW_SIZE,
+            min_size: MIN_SIZE,
+            parent,
+            persist: Some("usercard"),
+        },
+        card,
+        |this, handle, view, card, cx| {
+            let channel = this.channel.clone();
+            let font_size = this.font_size;
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.bind_channel(channel, font_size, cx);
                     view.set_card(card, window, cx);
                 });
             });
-            host_entity.update(cx, |h, _| {
-                h.usercard_opening = false;
-                h.pending_usercard = None;
-            });
-            return None;
-        }
-        let h = host_entity.read(cx);
-        Some(OpenParams {
-            parent: h.parent_window,
-            channel: h.channel.clone(),
-            image_cache: h.image_cache.clone(),
-            font_size: h.font_size,
-            card: card.take().expect("card unused"),
-        })
-    });
-    let Some(OpenParams {
-        parent,
-        channel,
-        image_cache,
-        font_size,
-        card,
-    }) = next
-    else {
-        return;
-    };
-    let opened_channel = channel.clone();
-    let opened = child_window::open_owned(
-        &title,
-        WINDOW_SIZE,
-        MIN_SIZE,
-        parent,
-        Some("usercard"),
-        move |window, cx| UserCardView::new(card, channel, image_cache, font_size, window, cx),
-        cx,
-    )
-    .await;
-    match opened {
-        Ok((handle, view)) => {
-            cx.update(|cx| {
-                let Some(host_entity) = host.upgrade() else {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    return;
-                };
-                let (live_channel, live_font_size, pending) = host_entity.update(cx, |h, cx| {
-                    h.usercard_opening = false;
-                    h.usercard_window = Some(handle);
-                    h.usercard_view = Some(view.downgrade());
-                    cx.observe_release(&view, move |this, _, _| {
-                        if this.usercard_window == Some(handle) {
-                            this.usercard_window = None;
-                            this.usercard_view = None;
-                        }
-                    })
-                    .detach();
-                    (h.channel.clone(), h.font_size, h.pending_usercard.take())
+        },
+        move |card, window, cx| {
+            UserCardView::new(weak_host, card, channel, image_cache, font_size, window, cx)
+        },
+        move |host_entity, handle, view, pending, cx| {
+            let (live_channel, live_font_size) = {
+                let h = host_entity.read(cx);
+                (h.channel.clone(), h.font_size)
+            };
+            if live_channel != opened_channel || (live_font_size - font_size).abs() > f32::EPSILON {
+                view.update(cx, |view, cx| {
+                    view.reconnect(live_channel, live_font_size, cx);
                 });
-                if live_channel != opened_channel
-                    || (live_font_size - font_size).abs() > f32::EPSILON
-                {
-                    view.update(cx, |view, cx| {
-                        view.reconnect(live_channel, live_font_size, cx);
-                    });
-                }
-                if let Some(pending) = pending {
-                    let new_title = format!("{}'s Usercard", pending.display_name);
-                    let _ = handle.update(cx, |_, window, cx| {
-                        window.set_window_title(&new_title);
-                        view.update(cx, |view, cx| view.set_card(pending, window, cx));
-                    });
-                }
-            });
-        }
-        Err(error) => {
-            cx.update(|cx| {
-                if let Some(host_entity) = host.upgrade() {
-                    host_entity.update(cx, |h, _| {
-                        h.usercard_opening = false;
-                        h.pending_usercard = None;
-                    });
-                }
-            });
-            tracing::warn!("could not open usercard: {error:#}");
-        }
-    }
+            }
+            if let Some(pending) = pending {
+                let new_title = format!("{}'s Usercard", pending.display_name);
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.set_window_title(&new_title);
+                    view.update(cx, |view, cx| view.set_card(pending, window, cx));
+                });
+            }
+        },
+        cx,
+    );
 }
 
 pub(super) struct UserCardView {
+    host: gpui::WeakEntity<ChatView>,
     card: usercard::UserCard,
     channel: Entity<ChannelModel>,
     controller: controller::Controller,
@@ -177,6 +115,7 @@ pub(super) struct UserCardView {
 
 impl UserCardView {
     fn new(
+        host: gpui::WeakEntity<ChatView>,
         card: usercard::UserCard,
         channel: Entity<ChannelModel>,
         image_cache: Entity<LruImageCache>,
@@ -200,6 +139,7 @@ impl UserCardView {
             }),
         ];
         let mut this = Self {
+            host,
             controller: channel.read(cx).controller.clone(),
             history: RecentMessages::new(channel.read(cx), &card),
             channel_subscription: cx.subscribe(&channel, Self::on_channel_event),
@@ -558,8 +498,8 @@ impl UserCardView {
                     .when(destructive, |b| b.danger())
                     .xsmall()
                     .compact()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.run_usercard_mod_button(&command, &to_login, platform);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_usercard_mod_button(&command, &to_login, platform, cx);
                     }))
                     .into_any_element()
             })
@@ -859,26 +799,40 @@ impl UserCardView {
         }
     }
 
-    fn run_usercard_mod_button(&self, command: &str, login: &str, platform: bks_core::Platform) {
-        let is_cmd = command.trim_start().starts_with('/');
-        let user =
-            if platform == bks_core::Platform::YouTube && is_cmd && !self.card.user_id.is_empty() {
-                self.card.user_id.as_str()
-            } else {
-                login
-            };
-        let Some(expanded) = commands::expand_mod_template(command, user, None) else {
-            return;
-        };
-        match expanded {
-            commands::ExpandedModTemplate::Message(text) => {
-                self.controller.send_at(text, platform);
-            }
-            commands::ExpandedModTemplate::Command { cmd, args } => {
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                self.controller.handle_command_at(&cmd, &arg_refs, platform);
-            }
-        }
+    fn run_usercard_mod_button(
+        &self,
+        command: &str,
+        login: &str,
+        platform: bks_core::Platform,
+        cx: &mut Context<Self>,
+    ) {
+        let controller = self.controller.clone();
+        let host = self.host.clone();
+        let command = command.to_string();
+        let login = login.to_string();
+        let user_id = self.card.user_id.clone();
+        // Run outside both this `UserCardView` lease and its window lease so
+        // UI-intercepted commands that focus/update this child window (e.g.
+        // `/usercard {user}`) never hit a window/entity re-entrancy failure.
+        cx.spawn(async move |_, cx| {
+            cx.update(|cx| {
+                super::composer::dispatch_mod_template(
+                    &controller,
+                    &command,
+                    platform,
+                    &login,
+                    &user_id,
+                    None,
+                    |cmd, args, platform| {
+                        host.update(cx, |host, cx| {
+                            host.handle_ui_command_at(cmd, args, platform, cx)
+                        })
+                        .unwrap_or(false)
+                    },
+                );
+            });
+        })
+        .detach();
     }
 
     fn message_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -889,12 +843,9 @@ impl UserCardView {
                 .child("No recent messages in this channel.")
                 .into_any_element()
         } else {
-            let selection = selectable::Selection::new();
-            selection.begin_frame();
-            let mut ordinal = 0;
             let model = self.channel.read(cx);
             let rows = self.history.rows.iter().map(|(_, msg)| {
-                render::render_message(
+                render::render_message_plain(
                     msg,
                     render::RowFlags {
                         cosmetics: model.cosmetics_for(msg.platform, &msg.author.user_id),
@@ -902,8 +853,6 @@ impl UserCardView {
                         ..Default::default()
                     },
                     self.font_size,
-                    &selection,
-                    &mut ordinal,
                     render::RowHandlers::default(),
                 )
                 .into_any_element()
@@ -936,8 +885,7 @@ impl UserCardView {
 }
 
 impl Render for UserCardView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::stale_hover::clear(window, cx);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let reveal = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
             this.card.avatar_revealed = true;
             cx.notify();
@@ -1181,6 +1129,7 @@ mod tests {
             let image_cache = LruImageCache::try_shared(cx).unwrap();
             let view = cx.new(|cx| {
                 UserCardView::new(
+                    gpui::WeakEntity::new_invalid(),
                     card(Platform::Kick),
                     channel.clone(),
                     image_cache,
@@ -1249,6 +1198,7 @@ mod tests {
             let image_cache = LruImageCache::try_shared(cx).unwrap();
             cx.new(|cx| {
                 UserCardView::new(
+                    gpui::WeakEntity::new_invalid(),
                     card(Platform::Twitch),
                     channel,
                     image_cache,
@@ -1305,5 +1255,85 @@ mod tests {
             old_channel.upgrade().is_none(),
             "reconnect releases the old model"
         );
+    }
+
+    #[gpui::test]
+    fn usercard_mod_button_routes_ui_commands_through_host_chatview(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            LruImageCache::install_for_test(cx);
+        });
+        let mut chat_entity = None;
+        let main_window = cx.add_window(|window, cx| {
+            let session = crate::session::Session::for_test();
+            let _channel = crate::channel_store::register_for_test(session.clone(), "fixture", cx);
+            let mention_store = cx.new(|_| crate::mentions::MentionStore::default());
+            let mut config = crate::tabs::TabConfig::empty();
+            config.twitch_channel = "fixture".into();
+            let chat = cx.new(|cx| {
+                ChatView::new(
+                    session,
+                    config,
+                    14.,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    1,
+                    mention_store,
+                    window,
+                    cx,
+                )
+            });
+            chat_entity = Some(chat.clone());
+            gpui_component::Root::new(chat, window, cx)
+        });
+        let chat = chat_entity.unwrap();
+        let mut main_visual = gpui::VisualTestContext::from_window(main_window.into(), cx);
+        main_visual.update(|_, cx| {
+            chat.update(cx, |this, cx| {
+                this.show_usercard(card(Platform::Twitch), cx);
+            });
+        });
+        main_visual.run_until_parked();
+
+        let (card_window, card_view) = main_visual.update(|_, cx| {
+            let h = chat.read(cx);
+            (
+                h.usercard.window().expect("usercard window open"),
+                h.usercard.view().expect("usercard view open"),
+            )
+        });
+        let mut card_visual = gpui::VisualTestContext::from_window(card_window, cx);
+        // Running `/usercard {user}` from a custom mod button inside UserCardView
+        // must route through ChatView::handle_ui_command_at and retarget the open
+        // card to `bob` without double-leasing UserCardView or its window.
+        card_visual.update(|_, cx| {
+            card_view.update(cx, |view, cx| {
+                view.run_usercard_mod_button("/usercard {user}", "bob", Platform::Twitch, cx);
+            });
+        });
+        card_visual.run_until_parked();
+        card_visual.update(|_, cx| {
+            assert_eq!(card_view.read(cx).card.login, "bob");
+        });
+
+        // Running `/chatters` from a custom mod button must open the host's viewer list.
+        card_visual.update(|_, cx| {
+            card_view.update(cx, |view, cx| {
+                view.run_usercard_mod_button("/chatters", "bob", Platform::Twitch, cx);
+            });
+        });
+        card_visual.run_until_parked();
+        main_visual.update(|_, cx| {
+            assert!(
+                chat.read(cx).viewer_list.view().is_some(),
+                "/chatters mod button from UserCardView must open the viewer list window"
+            );
+        });
     }
 }

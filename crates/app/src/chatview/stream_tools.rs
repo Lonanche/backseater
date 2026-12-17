@@ -1,18 +1,20 @@
 use bks_core::Platform;
 use bks_platform::{ActivitySlot, PollStatus, PredictionStatus, StreamActivity};
 use gpui::prelude::*;
-use gpui::{App, Context, Entity, FontWeight, SharedString, Window, div, px, size};
+use gpui::{App, Context, Entity, FontWeight, ScrollHandle, SharedString, Window, div, px, size};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
-use gpui_component::scroll::ScrollableElement;
-use gpui_component::{ActiveTheme, Disableable, Icon, IconName, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 
 use super::ChatView;
 use super::activity::inline_option_bar;
-use crate::channel_store::ChannelModel;
+use crate::channel_store::{ChannelEvent, ChannelModel};
 use crate::child_window;
 use crate::controller::Controller;
 use crate::render;
+use crate::settings_ui::widgets::{
+    card_divider, rail_item, section_title, setting_card, setting_row, sidebar_shell,
+};
 
 const STREAM_TOOLS_SIZE: gpui::Size<gpui::Pixels> = size(px(620.), px(540.));
 const STREAM_TOOLS_MIN: gpui::Size<gpui::Pixels> = size(px(480.), px(380.));
@@ -56,6 +58,7 @@ pub(super) struct StreamToolsView {
     channel_name: String,
     controller: Controller,
     active_tab: StreamToolsTab,
+    scroll: ScrollHandle,
     // Poll form
     poll_title: Entity<InputState>,
     poll_choices: [Entity<InputState>; 4],
@@ -83,7 +86,7 @@ impl StreamToolsView {
         let channel = host_read.channel.clone();
         let channel_name = host_read.config.twitch_channel.clone();
         let controller = host_read.controller.clone();
-        let _channel_sub = cx.observe(&channel, |_, _, cx| cx.notify());
+        let _channel_sub = Self::subscribe_channel(&channel, cx);
 
         let poll_title =
             cx.new(|cx| InputState::new(window, cx).placeholder("Ask chat a question…"));
@@ -110,6 +113,7 @@ impl StreamToolsView {
             channel_name,
             controller,
             active_tab: StreamToolsTab::Polls,
+            scroll: ScrollHandle::new(),
             poll_title,
             poll_choices,
             poll_duration: 120,
@@ -123,6 +127,20 @@ impl StreamToolsView {
             fetch_task: None,
             _channel_sub,
         }
+    }
+
+    fn subscribe_channel(
+        channel: &Entity<ChannelModel>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(channel, |_, _, event: &ChannelEvent, cx| {
+            if matches!(
+                event,
+                ChannelEvent::ActivityChanged | ChannelEvent::RedemptionsChanged
+            ) {
+                cx.notify();
+            }
+        })
     }
 
     pub(super) fn refresh_redemptions(&mut self, cx: &mut Context<Self>) {
@@ -153,7 +171,7 @@ impl StreamToolsView {
     ) {
         self.channel_name = channel.to_owned();
         self.channel = channel_model.clone();
-        self._channel_sub = cx.observe(&channel_model, |_, _, cx| cx.notify());
+        self._channel_sub = Self::subscribe_channel(&channel_model, cx);
         self.controller = controller;
         self.updating_ids.clear();
         self.form_error = None;
@@ -310,7 +328,7 @@ impl StreamToolsView {
 
             col = col.child(
                 v_flex().gap_2().child(section_title("Live Poll")).child(
-                    grouped_card()
+                    setting_card()
                         .p_3()
                         .gap_2()
                         .child(
@@ -377,7 +395,7 @@ impl StreamToolsView {
 
         col = col.child(
             v_flex().gap_2().child(section_title("New Poll")).child(
-                grouped_card()
+                setting_card()
                     .child(
                         v_flex()
                             .p_3()
@@ -420,50 +438,16 @@ impl StreamToolsView {
                             ),
                     )
                     .child(card_divider())
-                    .child(
-                        h_flex()
-                            .px_3()
-                            .py_2()
-                            .justify_between()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(cx.theme().foreground)
-                                    .child("Duration"),
-                            )
-                            .child(dur_row),
-                    )
+                    .child(setting_row("Duration", None, dur_row.into_any_element()))
                     .child(card_divider())
-                    .child(
-                        h_flex()
-                            .px_3()
-                            .py_2()
-                            .justify_between()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                v_flex()
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(cx.theme().foreground)
-                                            .child("Channel Points vote"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("Leave empty to disable"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(180.))
-                                    .child(Input::new(&self.poll_points_cost).small()),
-                            ),
-                    )
+                    .child(setting_row(
+                        "Channel Points vote",
+                        Some("Leave empty to disable"),
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(&self.poll_points_cost).small())
+                            .into_any_element(),
+                    ))
                     .when_some(self.form_error.as_ref(), |c, err| {
                         c.child(card_divider()).child(
                             div()
@@ -590,7 +574,7 @@ impl StreamToolsView {
                         "Live Prediction"
                     }))
                     .child(
-                        grouped_card()
+                        setting_card()
                             .p_3()
                             .gap_2()
                             .child(
@@ -635,7 +619,7 @@ impl StreamToolsView {
                 .gap_2()
                 .child(section_title("New Prediction"))
                 .child(
-                    grouped_card()
+                    setting_card()
                         .child(
                             v_flex()
                                 .p_3()
@@ -678,21 +662,11 @@ impl StreamToolsView {
                                 ),
                         )
                         .child(card_divider())
-                        .child(
-                            h_flex()
-                                .px_3()
-                                .py_2()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .text_color(cx.theme().foreground)
-                                        .child("Submission window"),
-                                )
-                                .child(win_row),
-                        )
+                        .child(setting_row(
+                            "Submission window",
+                            None,
+                            win_row.into_any_element(),
+                        ))
                         .when_some(self.form_error.as_ref(), |c, err| {
                             c.child(card_divider()).child(
                                 div()
@@ -881,49 +855,34 @@ impl StreamToolsView {
                         .child(SharedString::from(err.clone())),
                 )
             })
-            .child(grouped_card().child(card_content))
+            .child(setting_card().child(card_content))
             .into_any_element()
     }
 }
 
 impl Render for StreamToolsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::stale_hover::clear(window, cx);
-
-        let rail: Vec<_> = StreamToolsTab::ALL
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let rail: Vec<gpui::AnyElement> = StreamToolsTab::ALL
             .into_iter()
             .map(|tab| {
-                let is_sel = self.active_tab == tab;
-                h_flex()
-                    .id(("st-tab", tab as usize))
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .when(is_sel, |s| {
-                        s.bg(cx.theme().secondary).font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!is_sel, |s| s.text_color(cx.theme().muted_foreground))
-                    .hover(|s| s.bg(cx.theme().secondary))
-                    .child(Icon::new(tab.icon()).size(px(15.)).text_color(if is_sel {
-                        cx.theme().foreground
+                rail_item(
+                    ("st-tab", tab as usize),
+                    tab.icon(),
+                    tab.title(),
+                    self.active_tab == tab,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = tab;
+                    this.form_error = None;
+                    this.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                    if tab == StreamToolsTab::Redemptions {
+                        this.refresh_redemptions(cx);
                     } else {
-                        cx.theme().muted_foreground
-                    }))
-                    .child(tab.title())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        this.form_error = None;
-                        if tab == StreamToolsTab::Redemptions {
-                            this.refresh_redemptions(cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
+                        cx.notify();
+                    }
+                }))
+                .into_any_element()
             })
             .collect();
 
@@ -933,84 +892,28 @@ impl Render for StreamToolsView {
             StreamToolsTab::Redemptions => self.render_redemptions_tab(cx),
         };
 
-        h_flex()
-            .size_full()
-            .items_stretch()
-            .bg(gpui::rgb(render::panel_bg()))
-            .text_color(cx.theme().foreground)
-            .child(
-                v_flex()
-                    .flex_none()
-                    .w(px(148.))
-                    .h_full()
-                    .gap_0p5()
-                    .p_2()
-                    .bg(cx.theme().sidebar)
-                    .border_r_1()
-                    .border_color(cx.theme().sidebar_border)
-                    .children(rail)
-                    .child(
-                        div()
-                            .mt_auto()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(SharedString::from(self.channel_name.clone())),
-                    ),
-            )
-            .child(
-                div()
-                    .id("st-body-scroll")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_y_scrollbar()
-                    .px_5()
-                    .py_4()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(520.))
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.active_tab.title()),
-                            )
-                            .child(body),
-                    ),
-            )
+        let footer = div()
+            .mt_auto()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .truncate()
+            .child(SharedString::from(self.channel_name.clone()))
+            .into_any_element();
+
+        sidebar_shell(
+            rail,
+            Some(footer),
+            self.active_tab.title(),
+            body,
+            "st-body-scroll",
+            &self.scroll,
+            cx,
+        )
+        .bg(gpui::rgb(render::panel_bg()))
+        .text_color(cx.theme().foreground)
     }
-}
-
-fn section_title(text: &str) -> gpui::AnyElement {
-    div()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_size(px(11.))
-        .text_color(gpui::rgb(render::offline_text()))
-        .child(SharedString::from(text.to_uppercase()))
-        .into_any_element()
-}
-
-fn grouped_card() -> gpui::Div {
-    v_flex()
-        .w_full()
-        .rounded_lg()
-        .border_1()
-        .border_color(gpui::rgb(render::panel_border()))
-        .bg(render::row_hover())
-        .overflow_hidden()
-}
-
-fn card_divider() -> gpui::AnyElement {
-    div()
-        .h(px(1.))
-        .w_full()
-        .bg(gpui::rgb(render::panel_border()))
-        .into_any_element()
 }
 
 fn duration_chip(
@@ -1046,123 +949,53 @@ impl ChatView {
                 .notice("Stream Tools are available on your own Twitch channel only.");
             return;
         }
-        if let Some(handle) = self.stream_tools_window
-            && child_window::focus_existing(
-                handle,
-                Some(&format!("Stream Tools - {}", self.config.twitch_channel)),
-                cx,
-            )
-        {
-            if let Some(content) = self.stream_tools_view.as_ref().and_then(|v| v.upgrade()) {
+        let opened_channel = self.config.twitch_channel.clone();
+        let title = format!("Stream Tools - {opened_channel}");
+        let host = cx.entity();
+        child_window::ChildWindowSlot::open_or_focus(
+            self,
+            |this| &mut this.stream_tools,
+            child_window::ChildWindowSpec {
+                title,
+                size: STREAM_TOOLS_SIZE,
+                min_size: STREAM_TOOLS_MIN,
+                parent: self.parent_window,
+                persist: None,
+            },
+            (),
+            |_, _, content, (), cx| {
                 content.update(cx, |this, cx| this.refresh_redemptions(cx));
-            }
-            return;
-        }
-        if self.stream_tools_opening {
-            return;
-        }
-        self.stream_tools_opening = true;
-        let view = cx.entity().downgrade();
-        cx.spawn(async move |_, cx| {
-            Self::show_stream_tools_window(view, cx).await;
-        })
-        .detach();
+            },
+            move |(), window, cx| StreamToolsView::new(&host, window, cx),
+            move |host_entity, handle, content, _, cx| {
+                let (current_channel, is_broadcaster, channel_model, controller) = {
+                    let h = host_entity.read(cx);
+                    (
+                        h.config.twitch_channel.clone(),
+                        h.channel.read(cx).is_broadcaster(Platform::Twitch),
+                        h.channel.clone(),
+                        h.controller.clone(),
+                    )
+                };
+                if current_channel.is_empty() || !is_broadcaster {
+                    host_entity.update(cx, |this, cx| this.stream_tools.close(cx));
+                    return;
+                }
+                if current_channel != opened_channel {
+                    let new_title = format!("Stream Tools - {current_channel}");
+                    let _ = handle.update(cx, |_, window, _| window.set_window_title(&new_title));
+                    content.update(cx, |this, cx| {
+                        this.reconnect(&current_channel, channel_model, controller, cx);
+                    });
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn refresh_stream_tools_redemptions(&self, cx: &mut App) {
-        if let Some(content) = self.stream_tools_view.as_ref().and_then(|v| v.upgrade()) {
+        if let Some(content) = self.stream_tools.view() {
             content.update(cx, |this, cx| this.refresh_redemptions(cx));
         }
-    }
-
-    async fn show_stream_tools_window(view: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
-        let next = cx.update(|cx| {
-            let view_entity = view.upgrade()?;
-            let (channel_name, is_broadcaster, existing_window, existing_view, parent_window) = {
-                let v = view_entity.read(cx);
-                (
-                    v.config.twitch_channel.clone(),
-                    v.channel.read(cx).is_broadcaster(Platform::Twitch),
-                    v.stream_tools_window,
-                    v.stream_tools_view.as_ref().and_then(|c| c.upgrade()),
-                    v.parent_window,
-                )
-            };
-            if channel_name.is_empty() || !is_broadcaster {
-                view_entity.update(cx, |this, _| this.stream_tools_opening = false);
-                return None;
-            }
-            let title = format!("Stream Tools - {channel_name}");
-            if let Some(handle) = existing_window
-                && child_window::focus_existing(handle, Some(&title), cx)
-            {
-                if let Some(content) = existing_view {
-                    content.update(cx, |this, cx| this.refresh_redemptions(cx));
-                }
-                view_entity.update(cx, |this, _| this.stream_tools_opening = false);
-                return None;
-            }
-            Some((channel_name, title, parent_window, view_entity))
-        });
-        let Some((opened_channel, title, parent_window, view_entity)) = next else {
-            return;
-        };
-        let host = view_entity.clone();
-        let Ok((handle, content)) = child_window::open_owned(
-            &title,
-            STREAM_TOOLS_SIZE,
-            STREAM_TOOLS_MIN,
-            parent_window,
-            None,
-            move |window, cx| StreamToolsView::new(&host, window, cx),
-            cx,
-        )
-        .await
-        else {
-            cx.update(|cx| {
-                if let Some(view_entity) = view.upgrade() {
-                    view_entity.update(cx, |this, _| this.stream_tools_opening = false);
-                }
-            });
-            return;
-        };
-        cx.update(|cx| {
-            let Some(view_entity) = view.upgrade() else {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                return;
-            };
-            let (current_channel, is_broadcaster, channel_model, controller) =
-                view_entity.update(cx, |this, cx| {
-                    this.stream_tools_opening = false;
-                    (
-                        this.config.twitch_channel.clone(),
-                        this.channel.read(cx).is_broadcaster(Platform::Twitch),
-                        this.channel.clone(),
-                        this.controller.clone(),
-                    )
-                });
-            if current_channel.is_empty() || !is_broadcaster {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
-                return;
-            }
-            if current_channel != opened_channel {
-                let new_title = format!("Stream Tools - {current_channel}");
-                let _ = handle.update(cx, |_, window, _| window.set_window_title(&new_title));
-                content.update(cx, |this, cx| {
-                    this.reconnect(&current_channel, channel_model, controller, cx);
-                });
-            }
-            view_entity.update(cx, |this, cx| {
-                this.stream_tools_window = Some(handle);
-                this.stream_tools_view = Some(content.downgrade());
-                cx.observe_release(&content, move |this, _, _| {
-                    if this.stream_tools_window == Some(handle) {
-                        this.stream_tools_window = None;
-                        this.stream_tools_view = None;
-                    }
-                })
-                .detach();
-            });
-        });
     }
 }

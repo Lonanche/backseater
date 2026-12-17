@@ -86,17 +86,19 @@ impl<T: Clone> TimedCache<T> {
         while self
             .order
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= COSMETICS_TTL)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= COSMETICS_TTL)
         {
-            let (_, key) = self.order.pop_front().unwrap();
-            self.values.remove(&key);
+            if let Some((_, expired_key)) = self.order.pop_front() {
+                self.values.remove(&expired_key);
+            }
         }
         if let Some(value) = self.values.get(key) {
             return value.clone();
         }
-        while self.values.len() >= self.capacity {
-            let (_, key) = self.order.pop_front().unwrap();
-            self.values.remove(&key);
+        while self.values.len() >= self.capacity
+            && let Some((_, oldest_key)) = self.order.pop_front()
+        {
+            self.values.remove(&oldest_key);
         }
         let value = create();
         self.values.insert(key.to_string(), value.clone());
@@ -110,7 +112,7 @@ type Cache<T> = Mutex<TimedCache<Arc<tokio::sync::OnceCell<T>>>>;
 fn cache_cell<T>(cache: &Cache<T>, key: &str) -> Arc<tokio::sync::OnceCell<T>> {
     cache
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get_or_insert(key, Instant::now(), || {
             Arc::new(tokio::sync::OnceCell::new())
         })
@@ -163,11 +165,31 @@ pub async fn resolve(twitch_id: &str) -> Cosmetics {
 }
 
 async fn resolve_style_cosmetics(style: UserStyle) -> Result<Cosmetics, ()> {
+    resolve_style_cosmetics_with(paint_cache(), badge_cache(), style, |ids| async move {
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        fetch_cosmetics_batch(&refs).await
+    })
+    .await
+}
+
+async fn resolve_style_cosmetics_with<F, Fut>(
+    paints: &Cache<Option<NamePaint>>,
+    badges: &Cache<Option<Arc<Badge>>>,
+    style: UserStyle,
+    fetch: F,
+) -> Result<Cosmetics, ()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GqlCosmetics>>,
+{
     // When both paint_id and badge_id are present and uncached, batch both IDs
-    // into one GraphQL request instead of firing two sequential POSTs.
+    // into one GraphQL request while coalescing through `p_cell.get_or_try_init`
+    // so concurrent chatters sharing a popular paint + badge share one POST
+    // instead of triggering a thundering herd. `b_cell.set` is non-blocking, so
+    // nesting cannot deadlock with concurrent badge-only lookups.
     if let (Some(pid), Some(bid)) = (&style.paint_id, &style.badge_id) {
-        let p_cell = cache_cell(paint_cache(), pid);
-        let b_cell = cache_cell(badge_cache(), bid);
+        let p_cell = cache_cell(paints, pid);
+        let b_cell = cache_cell(badges, bid);
         match (p_cell.get(), b_cell.get()) {
             (Some(paint), Some(badge)) => {
                 return Ok(Cosmetics {
@@ -176,34 +198,42 @@ async fn resolve_style_cosmetics(style: UserStyle) -> Result<Cosmetics, ()> {
                 });
             }
             (None, None) => {
-                let parsed = fetch_cosmetics_batch(&[pid.as_str(), bid.as_str()])
-                    .await
-                    .map_err(|err| {
-                        tracing::debug!("7tv cosmetics batch fetch failed: {err:#}");
-                    })?;
-                let paint = parsed
-                    .paints
-                    .into_iter()
-                    .find(|raw| raw.id.as_deref().is_none_or(|id| id == pid))
-                    .and_then(parse_paint);
-                let badge = parsed
-                    .badges
-                    .into_iter()
-                    .find(|raw| raw.id == *bid)
-                    .and_then(parse_badge);
-                let _ = p_cell.set(paint.clone());
-                let _ = b_cell.set(badge.clone());
+                let paint = p_cell
+                    .get_or_try_init(|| async {
+                        let parsed =
+                            fetch(vec![pid.clone(), bid.clone()]).await.map_err(|err| {
+                                tracing::debug!("7tv cosmetics batch fetch failed: {err:#}");
+                            })?;
+                        let paint = parsed
+                            .paints
+                            .into_iter()
+                            .find(|raw| raw.id.as_deref().is_none_or(|id| id == pid))
+                            .and_then(parse_paint);
+                        let badge = parsed
+                            .badges
+                            .into_iter()
+                            .find(|raw| raw.id == *bid)
+                            .and_then(parse_badge);
+                        let _ = b_cell.set(badge);
+                        Ok(paint)
+                    })
+                    .await?
+                    .clone();
+                let badge = match b_cell.get() {
+                    Some(badge) => badge.clone(),
+                    None => badge_def_with(badges, bid, &fetch).await?,
+                };
                 return Ok(Cosmetics { paint, badge });
             }
             _ => {}
         }
     }
     let paint = match style.paint_id {
-        Some(id) => paint_def(&id).await?,
+        Some(id) => paint_def_with(paints, &id, &fetch).await?,
         None => None,
     };
     let badge = match style.badge_id {
-        Some(id) => badge_def(&id).await?,
+        Some(id) => badge_def_with(badges, &id, &fetch).await?,
         None => None,
     };
     Ok(Cosmetics { paint, badge })
@@ -246,10 +276,18 @@ async fn fetch_user_style(twitch_id: &str) -> anyhow::Result<UserStyle> {
 /// Resolves (and caches) a paint id to a [`NamePaint`], `None` if unknown or it
 /// can't be rendered as a name color. Transient fetch errors propagate `Err(())`
 /// so they are not negative-cached.
-async fn paint_def(id: &str) -> Result<Option<NamePaint>, ()> {
-    cache_cell(paint_cache(), id)
+async fn paint_def_with<F, Fut>(
+    paints: &Cache<Option<NamePaint>>,
+    id: &str,
+    fetch: &F,
+) -> Result<Option<NamePaint>, ()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GqlCosmetics>>,
+{
+    cache_cell(paints, id)
         .get_or_try_init(|| async {
-            let parsed = fetch_cosmetics_batch(&[id]).await.map_err(|err| {
+            let parsed = fetch(vec![id.to_string()]).await.map_err(|err| {
                 tracing::debug!("7tv paint fetch failed for {id}: {err:#}");
             })?;
             Ok(parsed.paints.into_iter().find_map(parse_paint))
@@ -258,10 +296,18 @@ async fn paint_def(id: &str) -> Result<Option<NamePaint>, ()> {
         .cloned()
 }
 
-async fn badge_def(id: &str) -> Result<Option<Arc<Badge>>, ()> {
-    cache_cell(badge_cache(), id)
+async fn badge_def_with<F, Fut>(
+    badges: &Cache<Option<Arc<Badge>>>,
+    id: &str,
+    fetch: &F,
+) -> Result<Option<Arc<Badge>>, ()>
+where
+    F: Fn(Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<GqlCosmetics>>,
+{
+    cache_cell(badges, id)
         .get_or_try_init(|| async {
-            let parsed = fetch_cosmetics_batch(&[id]).await.map_err(|err| {
+            let parsed = fetch(vec![id.to_string()]).await.map_err(|err| {
                 tracing::debug!("7tv badge fetch failed for {id}: {err:#}");
             })?;
             Ok(parsed.badges.into_iter().find_map(parse_badge))
@@ -576,5 +622,111 @@ mod tests {
         };
         let paint = parse_paint(raw).unwrap();
         assert!(matches!(paint.kind, PaintKind::Linear { .. }));
+    }
+
+    fn raw_paint(id: &str, name: &str) -> RawPaint {
+        RawPaint {
+            id: Some(id.into()),
+            name: name.into(),
+            color: Some(0x112233FFu32 as i32 as i64),
+            function: Some("SOLID".into()),
+            angle: 0.0,
+            stops: vec![],
+            gradients: vec![],
+        }
+    }
+
+    fn raw_badge(id: &str, name: &str) -> RawBadge {
+        RawBadge {
+            id: id.into(),
+            name: name.into(),
+            tooltip: Some(format!("{name} tooltip")),
+            host: Host {
+                url: format!("//cdn.7tv.app/badge/{id}"),
+                files: vec![crate::seventv::File {
+                    name: "1x.webp".into(),
+                    format: "WEBP".into(),
+                }],
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_uncached_paint_and_badge_coalesce_to_one_batch_fetch() {
+        use std::sync::atomic::AtomicUsize;
+
+        let paints: Cache<Option<NamePaint>> = Mutex::new(TimedCache::new(16));
+        let badges: Cache<Option<Arc<Badge>>> = Mutex::new(TimedCache::new(16));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let style = UserStyle {
+            paint_id: Some("paint_popular".into()),
+            badge_id: Some("badge_popular".into()),
+        };
+
+        let make_fetch = || {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let release = Arc::clone(&release);
+            move |ids: Vec<String>| {
+                let calls = Arc::clone(&calls);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    assert_eq!(ids, vec!["paint_popular", "badge_popular"]);
+                    Ok(GqlCosmetics {
+                        paints: vec![raw_paint("paint_popular", "PopularPaint")],
+                        badges: vec![raw_badge("badge_popular", "PopularBadge")],
+                    })
+                }
+            }
+        };
+
+        let f1 = resolve_style_cosmetics_with(&paints, &badges, style.clone(), make_fetch());
+        let f2 = resolve_style_cosmetics_with(&paints, &badges, style.clone(), make_fetch());
+        let f3 = resolve_style_cosmetics_with(&paints, &badges, style.clone(), make_fetch());
+        let f4 = resolve_style_cosmetics_with(&paints, &badges, style, make_fetch());
+
+        let releaser = async {
+            started.notified().await;
+            tokio::task::yield_now().await;
+            release.notify_waiters();
+        };
+
+        let (r1, r2, r3, r4, ()) = tokio::join!(f1, f2, f3, f4, releaser);
+        for res in [r1, r2, r3, r4] {
+            let cosmetics = res.expect("coalesced resolution should succeed");
+            assert_eq!(
+                cosmetics.paint.as_ref().map(|p| p.name.as_str()),
+                Some("PopularPaint")
+            );
+            assert_eq!(
+                cosmetics.badge.as_ref().map(|b| b.id.as_str()),
+                Some("7tv:badge_popular")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "concurrent chatters sharing an uncached paint+badge must share one GraphQL POST"
+        );
+    }
+
+    #[test]
+    fn cache_cell_recovers_from_poisoned_mutex() {
+        let cache: Cache<u32> = Mutex::new(TimedCache::new(4));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("poison test mutex");
+        }));
+        assert!(cache.is_poisoned());
+        let cell = cache_cell(&cache, "k");
+        assert!(cell.set(7).is_ok());
+        assert_eq!(cache_cell(&cache, "k").get(), Some(&7));
     }
 }

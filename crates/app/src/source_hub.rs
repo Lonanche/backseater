@@ -570,4 +570,51 @@ mod tests {
         assert!(sub.events.try_recv().is_err());
         assert!(hub.subscribe(0).seed.is_empty());
     }
+
+    #[test]
+    fn shared_chat_preserves_participant_avatars_across_updates_and_replay() {
+        let hub = SourceHub::new();
+        let mut live = hub.subscribe(0);
+        let mk = |avatar: Option<&str>| {
+            ChatEvent::Activity(Box::new(bks_platform::ActivityUpdate {
+                platform: Platform::Twitch,
+                slot: bks_platform::ActivitySlot::SharedChat,
+                activity: Some(bks_platform::StreamActivity::SharedChat(
+                    bks_platform::SharedChatActivity {
+                        session_id: "s1".into(),
+                        host_broadcaster_id: "1".into(),
+                        participants: vec![bks_platform::SharedChatParticipant {
+                            broadcaster_id: "1".into(),
+                            login: "host".into(),
+                            display_name: "Host".into(),
+                            avatar_url: avatar.map(str::to_string),
+                            is_host: true,
+                        }],
+                    },
+                )),
+            }))
+        };
+        hub.publish(mk(Some("https://cdn.example/host.png")));
+        let _ = live.events.try_recv().unwrap();
+        // Follow-up EventSub update without avatars keeps the seeded avatar.
+        hub.publish(mk(None));
+        let updated = live.events.try_recv().unwrap();
+        let check = |ev: &ChatEvent| {
+            let ChatEvent::Activity(upd) = ev else {
+                panic!("expected activity");
+            };
+            let Some(bks_platform::StreamActivity::SharedChat(sc)) = &upd.activity else {
+                panic!("expected shared chat");
+            };
+            assert_eq!(
+                sc.participants[0].avatar_url.as_deref(),
+                Some("https://cdn.example/host.png")
+            );
+        };
+        check(&updated.event);
+        // Late joiner replay also receives the merged avatar.
+        let joined = hub.subscribe(0);
+        assert_eq!(joined.seed.len(), 1);
+        check(&joined.seed[0].event);
+    }
 }

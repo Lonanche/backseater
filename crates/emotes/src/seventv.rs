@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
 
 use crate::EmoteProvider;
-use crate::http::{fetch_cached, shared_client};
+use crate::http::{CACHE_TTL, fetch_cached, fetch_cached_with, shared_client};
 
 const GLOBAL_URL: &str = "https://7tv.io/v3/emote-sets/global";
 const TWITCH_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
@@ -106,9 +107,86 @@ pub struct SeventvChannelMeta {
     pub cache_url: String,
 }
 
-fn meta_cache() -> &'static Mutex<HashMap<String, Option<SeventvChannelMeta>>> {
-    static META: OnceLock<Mutex<HashMap<String, Option<SeventvChannelMeta>>>> = OnceLock::new();
-    META.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_META_CACHE_ENTRIES: usize = 256;
+const META_CACHE_TTL: Duration = CACHE_TTL;
+
+struct MetaCache {
+    entries: HashMap<String, (Instant, SeventvChannelMeta)>,
+    capacity: usize,
+    ttl: Duration,
+}
+
+impl MetaCache {
+    fn new(capacity: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            ttl,
+        }
+    }
+
+    fn get(&mut self, url: &str, now: Instant) -> Option<SeventvChannelMeta> {
+        let expired = self
+            .entries
+            .get(url)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= self.ttl);
+        if expired {
+            self.entries.remove(url);
+            return None;
+        }
+        self.entries.get(url).map(|(_, meta)| meta.clone())
+    }
+
+    fn put(&mut self, url: &str, meta: Option<SeventvChannelMeta>, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < ttl);
+        let Some(meta) = meta else {
+            self.entries.remove(url);
+            return;
+        };
+        if !self.entries.contains_key(url)
+            && self.entries.len() >= self.capacity
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(url.to_string(), (now, meta));
+    }
+
+    fn remove(&mut self, url: &str) {
+        self.entries.remove(url);
+    }
+}
+
+fn meta_cache() -> &'static Mutex<MetaCache> {
+    static META: OnceLock<Mutex<MetaCache>> = OnceLock::new();
+    META.get_or_init(|| Mutex::new(MetaCache::new(MAX_META_CACHE_ENTRIES, META_CACHE_TTL)))
+}
+
+fn meta_cache_get(url: &str) -> Option<SeventvChannelMeta> {
+    meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(url, Instant::now())
+}
+
+fn meta_cache_put(url: &str, meta: Option<SeventvChannelMeta>) {
+    meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(url, meta, Instant::now());
+}
+
+fn meta_cache_remove(url: &str) {
+    meta_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(url);
 }
 
 pub struct SeventvProvider {
@@ -167,22 +245,14 @@ impl SeventvProvider {
     /// for `channel_id`, if the channel has an active 7TV emote set or user id.
     pub fn cached_channel_meta(&self, channel_id: &str) -> Option<SeventvChannelMeta> {
         let url = self.channel_url(channel_id);
-        meta_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&url)
-            .cloned()
-            .flatten()
+        meta_cache_get(&url)
     }
 
     /// Drops any cached [`SeventvChannelMeta`] entry for `channel_id` so the next
     /// `load_channel_meta` refreshes it from the fetched response.
     pub fn invalidate_channel_meta(&self, channel_id: &str) {
         let url = self.channel_url(channel_id);
-        meta_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&url);
+        meta_cache_remove(&url);
     }
 }
 
@@ -270,43 +340,49 @@ impl EmoteProvider for SeventvProvider {
 
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
         let url = self.channel_url(channel_id);
+        let url_for_map = url.clone();
+        let url_for_not_found = url.clone();
         // Cached per channel URL so a reconnect (e.g. a login flip re-joining
         // every tab) reuses the set instead of re-fetching it. A channel with no
-        // 7TV account returns 404; treated as "no emotes".
-        fetch_cached(&self.client, &url, true, |user: UserResponse| {
-            let user_id = user.user.map(|u| u.id).filter(|id| !id.is_empty());
-            match user.emote_set {
-                Some(set) => {
-                    let emote_set_id = set.id.filter(|id| !id.is_empty());
-                    let emote_set_name = set.name.filter(|n| !n.is_empty());
-                    let meta =
-                        (emote_set_id.is_some() || user_id.is_some()).then(|| SeventvChannelMeta {
-                            emote_set_id,
-                            emote_set_name,
-                            user_id,
-                            cache_url: url.clone(),
+        // 7TV account returns 404; treated as "no emotes" and clears any stale
+        // EventAPI metadata previously cached for this URL.
+        fetch_cached_with(
+            &self.client,
+            &url,
+            true,
+            move |user: UserResponse| {
+                let user_id = user.user.map(|u| u.id).filter(|id| !id.is_empty());
+                match user.emote_set {
+                    Some(set) => {
+                        let emote_set_id = set.id.filter(|id| !id.is_empty());
+                        let emote_set_name = set.name.filter(|n| !n.is_empty());
+                        let meta = (emote_set_id.is_some() || user_id.is_some()).then(|| {
+                            SeventvChannelMeta {
+                                emote_set_id,
+                                emote_set_name,
+                                user_id,
+                                cache_url: url_for_map.clone(),
+                            }
                         });
-                    meta_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(url.clone(), meta);
-                    collect(set.emotes)
+                        meta_cache_put(&url_for_map, meta);
+                        collect(set.emotes)
+                    }
+                    None => {
+                        let meta = user_id.map(|uid| SeventvChannelMeta {
+                            emote_set_id: None,
+                            emote_set_name: None,
+                            user_id: Some(uid),
+                            cache_url: url_for_map.clone(),
+                        });
+                        meta_cache_put(&url_for_map, meta);
+                        Vec::new()
+                    }
                 }
-                None => {
-                    let meta = user_id.map(|uid| SeventvChannelMeta {
-                        emote_set_id: None,
-                        emote_set_name: None,
-                        user_id: Some(uid),
-                        cache_url: url.clone(),
-                    });
-                    meta_cache()
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(url.clone(), meta);
-                    Vec::new()
-                }
-            }
-        })
+            },
+            move || {
+                meta_cache_remove(&url_for_not_found);
+            },
+        )
         .await
     }
 }
@@ -455,5 +531,61 @@ mod tests {
             username: String::new(),
         };
         assert_eq!(empty.name(), None);
+    }
+
+    fn sample_meta(id: &str, url: &str) -> SeventvChannelMeta {
+        SeventvChannelMeta {
+            emote_set_id: Some(format!("set_{id}")),
+            emote_set_name: Some(format!("Set {id}")),
+            user_id: Some(format!("user_{id}")),
+            cache_url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn meta_cache_enforces_capacity_and_ttl() {
+        let mut cache = MetaCache::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+
+        cache.put("u1", Some(sample_meta("1", "u1")), t0);
+        cache.put("u2", Some(sample_meta("2", "u2")), t1);
+        // Inserting a 3rd entry evicts the oldest ("u1").
+        cache.put("u3", Some(sample_meta("3", "u3")), t2);
+        assert_eq!(cache.entries.len(), 2);
+        assert!(cache.get("u1", t2).is_none());
+        assert!(cache.get("u2", t2).is_some());
+        assert!(cache.get("u3", t2).is_some());
+
+        // Past TTL: entries expire and are evicted on read.
+        let expired = t2 + Duration::from_secs(60);
+        assert!(cache.get("u2", expired).is_none());
+        assert!(cache.get("u3", expired).is_none());
+        assert!(cache.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn not_found_response_clears_stale_meta_cache_entry() {
+        let url = "https://7tv.io/v3/users/twitch/test-404-meta-clear";
+        crate::http::invalidate_url(url);
+        meta_cache_put(url, Some(sample_meta("stale", url)));
+        assert!(meta_cache_get(url).is_some());
+
+        let url_for_404 = url.to_string();
+        let emotes = crate::http::fetch_single_flight_with(
+            url,
+            || async { Ok(crate::http::FetchOutcome::NotFound) },
+            move || meta_cache_remove(&url_for_404),
+        )
+        .await
+        .unwrap();
+
+        assert!(emotes.is_empty());
+        assert!(
+            meta_cache_get(url).is_none(),
+            "404 response must clear stale meta_cache entry"
+        );
+        crate::http::invalidate_url(url);
     }
 }

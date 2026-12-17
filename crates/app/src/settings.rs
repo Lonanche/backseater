@@ -535,7 +535,7 @@ impl Default for Settings {
 impl Settings {
     /// Loads saved settings, falling back to defaults if none are saved.
     pub fn load() -> Self {
-        match bks_auth::store::load::<Settings>(STORE_NAME) {
+        match crate::storage::load::<Settings>(STORE_NAME) {
             Ok(Some(mut s)) => {
                 s.font_size = s.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                 // One-time seed of the stock mod buttons into a pre-existing
@@ -552,7 +552,7 @@ impl Settings {
             Ok(None) => Settings::default(),
             Err(err) => {
                 tracing::warn!("failed to load settings (backing up and using defaults): {err:#}");
-                bks_auth::store::backup_corrupt(STORE_NAME);
+                crate::storage::backup_corrupt(STORE_NAME);
                 Settings::default()
             }
         }
@@ -571,72 +571,77 @@ impl Settings {
         self.custom_themes.iter().find(|t| t.name == name)
     }
 
-    /// Persists the settings, logging on failure (not fatal to the UI).
+    /// Persists the settings asynchronously via the coalesced background writer,
+    /// logging on serialization failure (not fatal to the UI).
     pub fn save(&self) {
-        if let Err(err) = bks_auth::store::save(STORE_NAME, self) {
+        if let Err(err) = crate::storage::save_async(STORE_NAME, self) {
             tracing::warn!("failed to save settings: {err:#}");
         }
     }
 
-    /// Applies all runtime-readable settings (visibility, sound, mod buttons)
-    /// in a single write lock.
+    /// Publishes a fresh immutable [`RuntimeSnapshot`] covering visibility,
+    /// sound, mod buttons, and `global_ignore` atomically under a single write
+    /// lock so runtime state can never drift from `Settings`.
     pub fn apply_runtime(&self) {
-        let mut r = runtime().write().unwrap();
-        r.apply_visibility(self);
-        r.apply_sound(self);
-        r.apply_mod_buttons(self);
+        let next = Arc::new(RuntimeSnapshot::from_settings(self));
+        *runtime().write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Pushes the pinned-banner and status-bar visibility into the process-wide
-    /// flags the chat views render against (same pattern as the theme flag).
+    /// snapshot the chat views render against (same pattern as the theme flag).
     /// Call on load and after every toggle.
     pub fn apply_visibility_flags(&self) {
-        runtime().write().unwrap().apply_visibility(self);
+        update_runtime(|snap| snap.apply_visibility(self));
     }
 
     /// Pushes the mention-sound master + streamer-mute toggles into the
-    /// process-wide flags the play path reads. Call on load and after toggles.
+    /// process-wide snapshot the play path reads. Call on load and after toggles.
     pub fn apply_sound_flags(&self) {
-        runtime().write().unwrap().apply_sound(self);
+        update_runtime(|snap| snap.apply_sound(self));
     }
 
     /// Pushes the mod-button mode + custom button list into the process-wide
-    /// state the chat rows render against. Call on load and after every edit.
+    /// snapshot the chat rows render against. Call on load and after every edit.
     pub fn apply_mod_buttons(&self) {
-        runtime().write().unwrap().apply_mod_buttons(self);
+        update_runtime(|snap| snap.apply_mod_buttons(self));
     }
 }
 
 use std::sync::{Arc, OnceLock, RwLock};
 
-struct RuntimeSettings {
-    mod_button_mode: ModButtonMode,
-    mod_buttons: Arc<Vec<ModButton>>,
-    mention_sound: bool,
-    whisper_sound: bool,
-    automod_sound: bool,
-    custom_sounds: CustomSounds,
-    desktop_toasts: ToastSettings,
-    streamer_mute_sounds: bool,
-    suppressed_opacity: f32,
-    font_size: f32,
-    show_pinned_twitch: bool,
-    show_pinned_kick: bool,
-    show_status_bar: bool,
-    chat_modes_placement: ChatModesPlacement,
-    show_timestamps_chat: bool,
-    show_timestamps_events: bool,
-    show_timestamps_mentions: bool,
-    pause_chat_on_hover: bool,
-    compact_chat: bool,
-    auto_expand_activity_cards: bool,
-    link_preview_mode: LinkPreviewMode,
-    streamer_hide_thumbnails: bool,
-    show_7tv_emote_notices: bool,
-    global_ignore: Option<bks_core::IgnoreList>,
+/// Immutable, process-wide snapshot of runtime-readable settings published
+/// atomically as `Arc<RuntimeSnapshot>`. Callers like `LogView::render` can
+/// clone one `Arc` via [`snapshot`] per frame and read every field with zero
+/// per-row `RwLock` acquisitions.
+#[derive(Clone)]
+pub struct RuntimeSnapshot {
+    pub mod_button_mode: ModButtonMode,
+    pub mod_buttons: Arc<Vec<ModButton>>,
+    pub mention_sound: bool,
+    pub whisper_sound: bool,
+    pub automod_sound: bool,
+    pub custom_sounds: CustomSounds,
+    pub desktop_toasts: ToastSettings,
+    pub streamer_mute_sounds: bool,
+    pub suppressed_opacity: f32,
+    pub font_size: f32,
+    pub show_pinned_twitch: bool,
+    pub show_pinned_kick: bool,
+    pub show_status_bar: bool,
+    pub chat_modes_placement: ChatModesPlacement,
+    pub show_timestamps_chat: bool,
+    pub show_timestamps_events: bool,
+    pub show_timestamps_mentions: bool,
+    pub pause_chat_on_hover: bool,
+    pub compact_chat: bool,
+    pub auto_expand_activity_cards: bool,
+    pub link_preview_mode: LinkPreviewMode,
+    pub streamer_hide_thumbnails: bool,
+    pub show_7tv_emote_notices: bool,
+    pub global_ignore: Option<Arc<bks_core::IgnoreList>>,
 }
 
-impl Default for RuntimeSettings {
+impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
             mod_button_mode: ModButtonMode::Always,
@@ -667,7 +672,18 @@ impl Default for RuntimeSettings {
     }
 }
 
-impl RuntimeSettings {
+impl RuntimeSnapshot {
+    fn from_settings(settings: &Settings) -> Self {
+        let mut snap = Self::default();
+        snap.apply_visibility(settings);
+        snap.apply_sound(settings);
+        snap.apply_mod_buttons(settings);
+        snap.global_ignore = Some(Arc::new(bks_core::IgnoreList::new(
+            settings.ignored_terms.iter().cloned(),
+        )));
+        snap
+    }
+
     fn apply_visibility(&mut self, settings: &Settings) {
         self.show_pinned_twitch = settings.show_pinned_twitch;
         self.show_pinned_kick = settings.show_pinned_kick;
@@ -702,146 +718,222 @@ impl RuntimeSettings {
         self.mod_button_mode = settings.mod_button_mode;
         self.mod_buttons = Arc::new(settings.mod_buttons.clone());
     }
+
+    /// Whether the pinned-message banner is enabled for `platform`.
+    pub fn show_pinned(&self, platform: bks_core::Platform) -> bool {
+        match platform {
+            bks_core::Platform::Twitch => self.show_pinned_twitch,
+            bks_core::Platform::Kick => self.show_pinned_kick,
+            _ => false,
+        }
+    }
+
+    /// Whether link-preview thumbnails should be hidden right now.
+    pub fn hide_preview_thumbnails(&self) -> bool {
+        self.streamer_hide_thumbnails && crate::streamer_mode::is_active()
+    }
+
+    /// Whether `msg` matches the global ignore list in this snapshot.
+    pub fn global_ignored(&self, msg: &bks_core::Message) -> bool {
+        self.global_ignore
+            .as_deref()
+            .is_some_and(|ignore| ignore.matches_message(msg))
+    }
 }
 
-static RUNTIME: OnceLock<RwLock<RuntimeSettings>> = OnceLock::new();
+static RUNTIME: OnceLock<RwLock<Arc<RuntimeSnapshot>>> = OnceLock::new();
 
-fn runtime() -> &'static RwLock<RuntimeSettings> {
-    RUNTIME.get_or_init(|| RwLock::new(RuntimeSettings::default()))
+fn runtime() -> &'static RwLock<Arc<RuntimeSnapshot>> {
+    RUNTIME.get_or_init(|| RwLock::new(Arc::new(RuntimeSnapshot::default())))
 }
 
-/// The active mod-button visibility mode (process-wide, like the theme flag).
-pub fn mod_button_mode() -> ModButtonMode {
-    runtime().read().unwrap().mod_button_mode
+fn update_runtime(edit: impl FnOnce(&mut RuntimeSnapshot)) {
+    let mut guard = runtime().write().unwrap_or_else(|e| e.into_inner());
+    let mut next = (**guard).clone();
+    edit(&mut next);
+    *guard = Arc::new(next);
+}
+
+/// Clones the current atomic [`RuntimeSnapshot`] `Arc` (one cheap refcount bump).
+pub fn snapshot() -> Arc<RuntimeSnapshot> {
+    Arc::clone(&runtime().read().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The mod buttons in strip order (a cheap `Arc` clone per row render).
 pub fn mod_buttons() -> Arc<Vec<ModButton>> {
-    Arc::clone(&runtime().read().unwrap().mod_buttons)
+    Arc::clone(&snapshot().mod_buttons)
 }
 
 /// Whether the mention ping is enabled at all (the master toggle).
 pub fn mention_sound_enabled() -> bool {
-    runtime().read().unwrap().mention_sound
+    snapshot().mention_sound
 }
 
 pub fn whisper_sound_enabled() -> bool {
-    runtime().read().unwrap().whisper_sound
+    snapshot().whisper_sound
 }
 
 pub fn automod_sound_enabled() -> bool {
-    runtime().read().unwrap().automod_sound
+    snapshot().automod_sound
 }
 
 pub fn sound_config(kind: SoundKind) -> SoundAlertConfig {
-    runtime().read().unwrap().custom_sounds.get(kind).clone()
+    snapshot().custom_sounds.get(kind).clone()
 }
 
 pub fn toast_enabled_for(kind: ToastKind) -> bool {
-    runtime().read().unwrap().desktop_toasts.allows(kind)
+    snapshot().desktop_toasts.allows(kind)
 }
 
 /// Whether active streamer mode should silence mention pings.
 pub fn streamer_mute_sounds() -> bool {
-    runtime().read().unwrap().streamer_mute_sounds
+    snapshot().streamer_mute_sounds
 }
 
 /// The opacity a suppressed message renders at (process-wide, like the theme
 /// flag). Read per row by `render::render_message`.
 pub fn chat_font_size() -> f32 {
-    runtime().read().unwrap().font_size
+    snapshot().font_size
 }
 
 pub fn suppressed_opacity() -> f32 {
-    runtime().read().unwrap().suppressed_opacity
+    snapshot().suppressed_opacity
 }
 
 /// How link previews show (off / tooltip / inline; persisted, process-wide).
 pub fn link_preview_mode() -> LinkPreviewMode {
-    runtime().read().unwrap().link_preview_mode
+    snapshot().link_preview_mode
 }
 
 /// Whether link-preview thumbnails should be hidden right now: the persisted
 /// "hide thumbnails" preference AND streamer mode being active. Read at render
 /// time by the tooltip + inline card so they drop the image while live.
 pub fn hide_preview_thumbnails() -> bool {
-    runtime().read().unwrap().streamer_hide_thumbnails && crate::streamer_mode::is_active()
+    snapshot().hide_preview_thumbnails()
 }
 
 /// Whether hovering the chat log pauses it (persisted, process-wide).
 pub fn pause_chat_on_hover() -> bool {
-    runtime().read().unwrap().pause_chat_on_hover
+    snapshot().pause_chat_on_hover
 }
 
 /// Whether chat renders compactly (less vertical gap between messages;
 /// persisted, process-wide). Read per row by `render::render_message`.
 pub fn compact_chat() -> bool {
-    runtime().read().unwrap().compact_chat
+    snapshot().compact_chat
 }
 
 /// Whether new Hype Train / Poll / Prediction activity cards expand
 /// automatically when they start (persisted, process-wide).
 pub fn auto_expand_activity_cards() -> bool {
-    runtime().read().unwrap().auto_expand_activity_cards
+    snapshot().auto_expand_activity_cards
 }
 
 /// Whether the live status bar (viewer counts) is enabled (a persisted,
 /// process-wide preference — see [`Settings::apply_visibility_flags`]).
 pub fn show_status_bar() -> bool {
-    runtime().read().unwrap().show_status_bar
+    snapshot().show_status_bar
 }
 
 /// Where the chat-mode bar sits: off, at the top of the chat panel, or above
 /// the input box (persisted, process-wide).
 pub fn chat_modes_placement() -> ChatModesPlacement {
-    runtime().read().unwrap().chat_modes_placement
+    snapshot().chat_modes_placement
 }
 
 /// Whether message timestamps show in the chat log (persisted, process-wide).
 pub fn show_timestamps_chat() -> bool {
-    runtime().read().unwrap().show_timestamps_chat
+    snapshot().show_timestamps_chat
 }
 
 /// Whether timestamps show on the events panel's rows (persisted, process-wide).
 pub fn show_timestamps_events() -> bool {
-    runtime().read().unwrap().show_timestamps_events
+    snapshot().show_timestamps_events
 }
 
 /// Whether timestamps show on the mentions panel's rows (persisted, process-wide).
 pub fn show_timestamps_mentions() -> bool {
-    runtime().read().unwrap().show_timestamps_mentions
+    snapshot().show_timestamps_mentions
 }
 
 /// Sets the process-wide global ignore list (called on load + after a settings
 /// edit). An empty list means "ignore nothing globally".
 pub fn set_global_ignore(ignore: bks_core::IgnoreList) {
-    runtime().write().unwrap().global_ignore = Some(ignore);
+    let ignore = Arc::new(ignore);
+    update_runtime(|snap| snap.global_ignore = Some(ignore));
 }
 
 /// Whether the message matches the global ignore list (by text or author).
 /// Cheap when nothing is ignored.
 pub fn global_ignored(msg: &bks_core::Message) -> bool {
-    runtime()
-        .read()
-        .unwrap()
-        .global_ignore
-        .as_ref()
-        .is_some_and(|i| i.matches_message(msg))
+    snapshot().global_ignored(msg)
 }
 
 /// Whether the pinned-message banner is enabled for `platform` (a persisted,
 /// process-wide preference — see [`Settings::apply_visibility_flags`]).
 /// Platforms without pins default to hidden.
 pub fn show_pinned(platform: bks_core::Platform) -> bool {
-    let r = runtime().read().unwrap();
-    match platform {
-        bks_core::Platform::Twitch => r.show_pinned_twitch,
-        bks_core::Platform::Kick => r.show_pinned_kick,
-        _ => false,
-    }
+    snapshot().show_pinned(platform)
 }
 
 /// Whether live 7TV emote add/remove/rename/set-switch chat notices are shown.
 pub fn show_7tv_emote_notices() -> bool {
-    runtime().read().unwrap().show_7tv_emote_notices
+    snapshot().show_7tv_emote_notices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_msg(text: &str) -> bks_core::Message {
+        bks_core::Message {
+            id: "1".into(),
+            platform: bks_core::Platform::Twitch,
+            channel: "chan".into(),
+            timestamp: chrono::Utc::now(),
+            author: bks_core::Author::default(),
+            raw_text: text.into(),
+            elements: vec![],
+            reply: None,
+            first_message: false,
+            highlighted: false,
+            historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
+            reward_id: None,
+            source: None,
+        }
+    }
+
+    #[test]
+    fn runtime_snapshot_publishes_atomically_and_syncs_global_ignore() {
+        let mut s = Settings {
+            compact_chat: true,
+            font_size: 22.0,
+            ignored_terms: vec!["spamword".into()],
+            ..Default::default()
+        };
+        s.apply_runtime();
+
+        let snap1 = snapshot();
+        assert!(snap1.compact_chat);
+        assert_eq!(snap1.font_size, 22.0);
+        assert!(snap1.global_ignored(&test_msg("hello spamword")));
+        assert!(!snap1.global_ignored(&test_msg("hello world")));
+        assert!(global_ignored(&test_msg("hello spamword")));
+
+        // Subsequent updates publish a new Arc without mutating the previously
+        // cloned snapshot.
+        s.compact_chat = false;
+        s.ignored_terms.clear();
+        s.apply_runtime();
+
+        let snap2 = snapshot();
+        assert!(!Arc::ptr_eq(&snap1, &snap2));
+        assert!(snap1.compact_chat);
+        assert!(snap1.global_ignored(&test_msg("hello spamword")));
+        assert!(!snap2.compact_chat);
+        assert!(!snap2.global_ignored(&test_msg("hello spamword")));
+    }
 }

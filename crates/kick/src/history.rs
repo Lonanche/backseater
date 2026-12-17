@@ -101,7 +101,7 @@ async fn fetch_data(channel: &str, channel_id: u64) -> anyhow::Result<HistoryDat
 /// shared resubs via [`sub_celebration_event`]. `after` = a gap-fill (only newer
 /// entries, parsed as live); `None` = the join backlog, flagged `historical`.
 ///
-/// [`sub_celebration_event`]: crate::connector::sub_celebration_event
+/// [`sub_celebration_event`]: crate::events::sub_celebration_event
 fn parse_events(
     data: Vec<HistoryMessage>,
     channel: &str,
@@ -117,7 +117,7 @@ fn parse_events(
             after.is_none_or(|after| ts.is_none_or(|ts| ts > after))
         })
         .map(|m| match m.renewal_months() {
-            Some(months) => crate::connector::sub_celebration_event(
+            Some(months) => crate::events::sub_celebration_event(
                 channel,
                 sub_badges,
                 m.into_chat(),
@@ -153,7 +153,7 @@ pub async fn fetch_recent(
     // pin GET endpoint), so seed the banner from it. Not `live`, so it stays until
     // an explicit `finish_at`/unpin — its original duration start is unknown.
     if let Some(pin) = data.pinned_message {
-        events.push(crate::connector::pin_event(channel, sub_badges, pin, false));
+        events.push(crate::events::pin_event(channel, sub_badges, pin, false));
     }
     Ok(events)
 }
@@ -174,7 +174,7 @@ pub async fn fetch_gap(
     let data = fetch_data(channel, channel_id).await?;
     let mut events = parse_events(data.messages, channel, sub_badges, Some(after));
     if let Some(pin) = data.pinned_message {
-        events.push(crate::connector::pin_event(channel, sub_badges, pin, false));
+        events.push(crate::events::pin_event(channel, sub_badges, pin, false));
     }
     Ok(events)
 }
@@ -278,7 +278,7 @@ mod tests {
             message,
             ends_at,
             ..
-        } = crate::connector::pin_event("chan", &[], pin, false)
+        } = crate::events::pin_event("chan", &[], pin, false)
         else {
             panic!("expected PinMessage");
         };

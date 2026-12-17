@@ -14,10 +14,9 @@ pub(super) fn packed_to_hsla(color: u32) -> gpui::Hsla {
     gpui::rgb(color).into()
 }
 
-/// A bold section heading inside the settings dialog.
 /// A settings section's mini-header: small uppercase muted label (the category
 /// name itself is the content pane's page title).
-pub(super) fn section_title(text: &str) -> impl IntoElement {
+pub(crate) fn section_title(text: &str) -> impl IntoElement {
     div()
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(11.))
@@ -27,7 +26,7 @@ pub(super) fn section_title(text: &str) -> impl IntoElement {
 
 /// A settings card: a bordered, slightly lifted surface whose rows are divided
 /// by [`card_divider`]s. The macOS-style grouped-settings look.
-pub(super) fn setting_card() -> gpui::Div {
+pub(crate) fn setting_card() -> gpui::Div {
     v_flex()
         .w_full()
         .rounded_lg()
@@ -45,9 +44,10 @@ pub(crate) fn card_divider() -> impl IntoElement {
         .bg(gpui::rgb(render::panel_border()))
 }
 
-/// One entry of a settings window's category rail (icon + label, selected or
-/// muted). The caller attaches the click handler.
-pub(super) fn rail_item(
+/// One entry of a sidebar-rail window (icon + label, selected or muted).
+/// The caller attaches the click/mouse handler.
+pub(crate) fn rail_item(
+    id: impl Into<ElementId>,
     icon: IconName,
     label: &'static str,
     is_sel: bool,
@@ -55,7 +55,7 @@ pub(super) fn rail_item(
 ) -> gpui::Stateful<gpui::Div> {
     use gpui_component::Icon;
     h_flex()
-        .id(SharedString::from(format!("settings-cat-{label}")))
+        .id(id)
         .w_full()
         .items_center()
         .gap_2()
@@ -77,17 +77,19 @@ pub(super) fn rail_item(
         .child(SharedString::from(label))
 }
 
-/// The settings windows' shared chrome: a fixed category rail on the left, an
-/// independently scrolling content pane headed by the selected category's name
-/// on the right. Both the app and tab settings render through this.
-pub(super) fn settings_shell(
+/// Shared sidebar-rail window chrome: a fixed navigation rail on the left (with
+/// optional footer) and an independently scrolling content pane headed by the
+/// active section's title on the right. Used by Settings, Tab Settings, and
+/// Stream Tools windows.
+pub(crate) fn sidebar_shell(
     rail: Vec<gpui::AnyElement>,
+    rail_footer: Option<gpui::AnyElement>,
     title: &'static str,
     body: gpui::AnyElement,
     scroll_id: &'static str,
     scroll: &ScrollHandle,
     cx: &App,
-) -> gpui::AnyElement {
+) -> gpui::Div {
     use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
     h_flex()
         .size_full()
@@ -102,11 +104,12 @@ pub(super) fn settings_shell(
                 .bg(cx.theme().sidebar)
                 .border_r_1()
                 .border_color(cx.theme().sidebar_border)
-                .children(rail),
+                .children(rail)
+                .children(rail_footer),
         )
         // The content pane holds the scrolling body plus an always-visible
         // scrollbar overlay (`ScrollbarMode::Always` overrides the theme's
-        // fade-when-idle default) so people can see there's more settings below
+        // fade-when-idle default) so people can see there's more content below
         // the fold. The Scrollbar only paints a thumb when the body overflows.
         .child(
             div()
@@ -154,7 +157,18 @@ pub(super) fn settings_shell(
                         ),
                 ),
         )
-        .into_any_element()
+}
+
+/// Convenience wrapper for the Settings and Tab Settings windows (no rail footer).
+pub(super) fn settings_shell(
+    rail: Vec<gpui::AnyElement>,
+    title: &'static str,
+    body: gpui::AnyElement,
+    scroll_id: &'static str,
+    scroll: &ScrollHandle,
+    cx: &App,
+) -> gpui::AnyElement {
+    sidebar_shell(rail, None, title, body, scroll_id, scroll, cx).into_any_element()
 }
 
 /// One settings row: label (+ optional muted description under it) on the left,
@@ -271,7 +285,9 @@ pub(super) fn segmented(
         .into_any_element()
 }
 
-pub(super) fn setting_row(
+/// One card row: label (+ optional muted description under it) on the left,
+/// the control pinned right.
+pub(crate) fn setting_row(
     label: &str,
     desc: Option<&str>,
     control: gpui::AnyElement,
@@ -301,6 +317,26 @@ pub(super) fn setting_row(
         )
         .child(div().flex_none().child(control))
         .into_any_element()
+}
+
+/// Convenience [`setting_row`] whose right-hand control is a small [`Switch`].
+pub(crate) fn switch_row(
+    id: impl Into<ElementId>,
+    label: &str,
+    desc: Option<&str>,
+    checked: bool,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> gpui::AnyElement {
+    use gpui_component::switch::Switch;
+    setting_row(
+        label,
+        desc,
+        Switch::new(id)
+            .small()
+            .checked(checked)
+            .on_click(on_click)
+            .into_any_element(),
+    )
 }
 
 /// One row of the mod-button editor card: a fixed-width label and its control

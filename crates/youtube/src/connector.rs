@@ -14,10 +14,10 @@
 //! sends an offline `Live` event and returns to step 1 to wait for the next.
 
 use async_trait::async_trait;
-use std::collections::HashSet;
 use std::time::Duration;
 
-use bks_core::Platform;
+use bks_core::{BoundedSet, Platform};
+use bks_platform::transport::{OutageTracker, ReconnectPolicy, sleep_or_closed, until_closed};
 use bks_platform::{ChannelMeta, ChatEvent, ChatSink, ChatSource, ChatStream};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -52,11 +52,7 @@ impl ChatSource for YouTubeSource {
         let (tx, rx) = bks_platform::chat_channel();
 
         tokio::spawn(async move {
-            let result = tokio::select! {
-                _ = tx.closed() => return,
-                result = run(channel.clone(), tx.clone()) => result,
-            };
-            if let Err(err) = result {
+            if let Some(Err(err)) = until_closed(&tx, run(channel, tx.clone())).await {
                 let _ = tx
                     .send(ChatEvent::Error(format!("youtube failed: {err:#}")))
                     .await;
@@ -89,7 +85,7 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
     let mut fixed_ended_once = false;
     let mut offline_sent = false;
     let mut offline_attempt: u32 = 0;
-    let mut error_attempt: u32 = 0;
+    let mut outage = OutageTracker::new(ReconnectPolicy::new(Duration::from_secs(30)));
     loop {
         let video_id = match crate::resolve::resolve_live_video_id(&source).await {
             Some(id) => id,
@@ -103,7 +99,7 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                 }
                 let wait = offline_backoff(offline_attempt);
                 offline_attempt = offline_attempt.saturating_add(1);
-                if sleep_or_stop(&tx, wait).await {
+                if sleep_or_closed(&tx, wait).await {
                     return Ok(());
                 }
                 continue;
@@ -121,14 +117,14 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
         }
         match outcome {
             Ok(Outcome::StreamEnded) => {
-                error_attempt = 0;
+                outage.reset();
                 // On a fixed video, a transient continuation expiry or
                 // scheduled → live transition can yield null liveChatContinuation
                 // once while the broadcast is live; re-probe `next` before
                 // declaring the video permanently offline.
                 if fixed_video && !fixed_ended_once {
                     fixed_ended_once = true;
-                    if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                    if sleep_or_closed(&tx, OFFLINE_RETRY).await {
                         return Ok(());
                     }
                     continue;
@@ -142,12 +138,12 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                     tx.closed().await;
                     return Ok(());
                 }
-                if sleep_or_stop(&tx, OFFLINE_RETRY).await {
+                if sleep_or_closed(&tx, OFFLINE_RETRY).await {
                     return Ok(());
                 }
             }
             Ok(Outcome::NotLive) => {
-                error_attempt = 0;
+                outage.reset();
                 // No live chat continuation yet: could be an ended VOD or an
                 // upcoming scheduled broadcast. Emit offline once and poll
                 // slowly for fixed videos so scheduled streams still connect.
@@ -167,7 +163,7 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
                     offline_attempt = offline_attempt.saturating_add(1);
                     w
                 };
-                if sleep_or_stop(&tx, wait).await {
+                if sleep_or_closed(&tx, wait).await {
                     return Ok(());
                 }
             }
@@ -175,12 +171,13 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
             Err(err) => {
                 tracing::warn!("youtube live chat error for {source}: {err:#}");
                 InnertubeContext::invalidate().await;
-                if went_live && started.elapsed() >= Duration::from_secs(30) {
-                    error_attempt = 0;
-                }
-                let wait = bks_core::reconnect_delay(error_attempt);
-                error_attempt = error_attempt.saturating_add(1);
-                if sleep_or_stop(&tx, wait).await {
+                let held = if went_live {
+                    started.elapsed()
+                } else {
+                    Duration::ZERO
+                };
+                let decision = outage.on_disconnect(held, true);
+                if sleep_or_closed(&tx, decision.delay).await {
                     return Ok(());
                 }
             }
@@ -196,13 +193,6 @@ enum Outcome {
     NotLive,
     /// The UI dropped the stream; stop entirely.
     Stopped,
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// Connects to one live session and polls its chat until it ends or the UI drops.
@@ -276,16 +266,22 @@ async fn watch_live_chat(
     let _live_guard = LiveVideoGuard(source);
 
     // Run viewer-count polling concurrently so a slow `updated_metadata` call
-    // never stalls live chat message delivery.
-    let _viewer_guard = {
+    // never stalls live chat message delivery. `JoinSet` aborts the poller on
+    // drop if `watch_live_chat` is cancelled.
+    let mut viewer_tasks = tokio::task::JoinSet::new();
+    {
         let ctx = ctx.clone();
         let source = source.to_string();
         let video_id = video_id.to_string();
         let tx = tx.clone();
-        AbortOnDrop(tokio::spawn(async move {
+        viewer_tasks.spawn(async move {
             let mut viewers: Option<u64> = None;
             loop {
-                if let Some(fetched) = fetch_viewer_count(&ctx, &video_id).await {
+                let Some(result) = until_closed(&tx, fetch_viewer_count(&ctx, &video_id)).await
+                else {
+                    break;
+                };
+                if let Some(fetched) = result {
                     tracing::debug!("youtube viewer count for {source}: {fetched:?}");
                     if viewers != fetched {
                         viewers = fetched;
@@ -301,14 +297,16 @@ async fn watch_live_chat(
                         }
                     }
                 }
-                if sleep_or_stop(&tx, VIEWER_POLL).await {
+                if sleep_or_closed(&tx, VIEWER_POLL).await {
                     break;
                 }
             }
-        }))
-    };
+        });
+    }
 
-    poll_live_chat(source, video_id, &ctx, continuation, tx).await
+    let outcome = poll_live_chat(source, video_id, &ctx, continuation, tx).await;
+    viewer_tasks.shutdown().await;
+    outcome
 }
 
 /// The chat poll loop of one live session (see [`watch_live_chat`]).
@@ -320,20 +318,7 @@ async fn poll_live_chat(
     tx: &ChatSink,
 ) -> anyhow::Result<Outcome> {
     const MAX_SEEN_IDS: usize = 10_000;
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut seen_order: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let mut remember = |id: String| -> bool {
-        if !seen.insert(id.clone()) {
-            return false;
-        }
-        seen_order.push_back(id);
-        while seen_order.len() > MAX_SEEN_IDS {
-            if let Some(old) = seen_order.pop_front() {
-                seen.remove(&old);
-            }
-        }
-        true
-    };
+    let mut seen = BoundedSet::new(MAX_SEEN_IDS);
     // Skip the first page's backlog so we don't dump a wall of old messages on
     // join. History interleaving is handled elsewhere.
     let mut skip_backlog = true;
@@ -377,7 +362,7 @@ async fn poll_live_chat(
             for action in live_chat["actions"].as_array().into_iter().flatten() {
                 if suppressed {
                     if let Some(id) = item_id(&action["addChatItemAction"]["item"]) {
-                        remember(id);
+                        seen.insert(id);
                     }
                     continue;
                 }
@@ -392,7 +377,7 @@ async fn poll_live_chat(
                     continue;
                 }
                 let Some(id) = item_id(item) else { continue };
-                if !remember(id) {
+                if !seen.insert(id) {
                     continue;
                 }
                 if let Some(event) = item_to_event(source, item) {
@@ -409,7 +394,7 @@ async fn poll_live_chat(
             // Still record the backlog ids so we don't re-deliver them next page.
             for action in live_chat["actions"].as_array().into_iter().flatten() {
                 if let Some(id) = item_id(&action["addChatItemAction"]["item"]) {
-                    remember(id);
+                    seen.insert(id);
                 }
             }
             skip_backlog = false;
@@ -422,7 +407,7 @@ async fn poll_live_chat(
         };
         continuation = next_continuation;
 
-        if sleep_or_stop(tx, delay).await {
+        if sleep_or_closed(tx, delay).await {
             return Ok(Outcome::Stopped);
         }
     }
@@ -679,16 +664,6 @@ fn offline_live(last_stream: Option<bks_platform::LastStream>) -> ChatEvent {
         last_stream,
         link: None,
     }))
-}
-
-/// Sleeps `delay`, returning `true` when the UI has dropped the stream (checked
-/// before and after the sleep) so the caller stops instead of polling into a void.
-async fn sleep_or_stop(tx: &ChatSink, delay: Duration) -> bool {
-    if tx.is_closed() {
-        return true;
-    }
-    tokio::time::sleep(delay).await;
-    tx.is_closed()
 }
 
 #[cfg(test)]

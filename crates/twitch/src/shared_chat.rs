@@ -8,12 +8,11 @@
 //! handful of channels. Messages are never held for it: the bridge loads it in
 //! the background and the UI re-renders the relayed rows when it lands.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use bks_core::{Badge, MessageSource};
+use bks_core::{Badge, BoundedMap, MessageSource};
 use serde::Deserialize;
 use tokio::sync::OnceCell;
 
@@ -57,11 +56,13 @@ impl SharedSource {
     }
 }
 
+const MAX_SHARED_SOURCES: usize = 512;
+
 type Lookup = (Option<Arc<SharedSource>>, Instant);
 
-fn cache() -> &'static Mutex<HashMap<String, Arc<OnceCell<Lookup>>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<OnceCell<Lookup>>>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+fn cache() -> &'static Mutex<BoundedMap<String, Arc<OnceCell<Lookup>>>> {
+    static CACHE: OnceLock<Mutex<BoundedMap<String, Arc<OnceCell<Lookup>>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedMap::new(MAX_SHARED_SOURCES)))
 }
 
 /// The [`MessageSource`] for a PRIVMSG, or `None` when it was sent in the
@@ -143,14 +144,23 @@ pub fn shared_source(id: &str) -> Option<Arc<SharedSource>> {
 pub async fn load_shared_source(id: &str) -> bool {
     let cell = {
         let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(id.to_string()).or_default();
-        if let Some((info, at)) = entry.get() {
-            let incomplete = info.as_ref().is_none_or(|i| i.badges.is_empty());
-            if incomplete && at.elapsed() >= RETRY_AFTER {
-                *entry = Arc::default();
-            }
+        let needs_fresh = match map.get(id) {
+            Some(existing) => match existing.get() {
+                Some((info, at)) => {
+                    let incomplete = info.as_ref().is_none_or(|i| i.badges.is_empty());
+                    incomplete && at.elapsed() >= RETRY_AFTER
+                }
+                None => false,
+            },
+            None => true,
+        };
+        if needs_fresh {
+            let fresh = Arc::new(OnceCell::new());
+            map.insert(id.to_string(), Arc::clone(&fresh));
+            fresh
+        } else {
+            map.get(id).expect("checked present").clone()
         }
-        entry.clone()
     };
     let (info, _) = cell
         .get_or_init(|| async {

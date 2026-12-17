@@ -23,19 +23,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::builder::emote_url;
 use anyhow::Context;
-use bks_core::{Author, Color, Message, MessageElement, Platform, plural};
-use bks_platform::{
-    ActivitySlot, ActivityUpdate, ChatEvent, ChatSink, EventKind, HypeContributor,
-    HypeTrainActivity, PollActivity, PollChoice, PollStatus, PredictionActivity, PredictionOutcome,
-    PredictionStatus, StreamActivity,
-};
+use bks_core::{Author, Color, Message, Platform, plural};
+use bks_platform::transport::{KeepaliveAction, OutageTracker, ReconnectPolicy, WsKeepalive};
+use bks_platform::{ActivitySlot, ChatEvent, ChatSink, EventKind, StreamActivity};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use crate::activities::{
+    activity_event, hype_train_from_json, poll_from_json, prediction_from_json,
+};
+use crate::fragments::{MessageFragment, fragments_to_elements};
 
 /// Hermes endpoint + the public web client id (not a secret; the same id our
 /// badge lookup uses). Works anonymously.
@@ -87,16 +88,16 @@ struct SubscriptionRef {
     id: String,
 }
 
-/// The decoded PubSub payload — shared envelope for all three topics; `data`'s
-/// shape depends on `type` (`reward-redeemed` vs `pin-message`/`unpin-message`),
-/// so it's kept raw and parsed per kind. The video-playback topic's payloads are
+/// The decoded PubSub payload — shared envelope for all topics; `data`'s shape
+/// depends on `type` (`reward-redeemed` vs `pin-message`/`unpin-message`), so
+/// it's kept raw and parsed per kind. The video-playback topic's payloads are
 /// flat (no `data`): a `viewcount` carries `viewers` at the top level.
 #[derive(Deserialize)]
 struct PubSubPayload {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
-    data: serde_json::Value,
+    data: Value,
     #[serde(default)]
     viewers: Option<u64>,
 }
@@ -180,34 +181,7 @@ struct PinContent {
     #[serde(default)]
     text: String,
     #[serde(default)]
-    fragments: Vec<PinFragment>,
-}
-
-/// One content fragment: plain text, or an emote (the fragment `text` is then
-/// the emote code). The emote id key differs across Twitch payload generations,
-/// hence the aliases.
-#[derive(Default, Deserialize)]
-struct PinFragment {
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
-    emote: Option<PinEmote>,
-    #[serde(default)]
-    gif: Option<PinGif>,
-}
-
-#[derive(Default, Deserialize)]
-struct PinGif {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    url: String,
-}
-
-#[derive(Default, Deserialize)]
-struct PinEmote {
-    #[serde(default, alias = "emoticonID", alias = "emote_id")]
-    id: String,
+    fragments: Vec<MessageFragment>,
 }
 
 enum Command {
@@ -223,6 +197,7 @@ enum Command {
 }
 
 static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SHARD_ID: AtomicU64 = AtomicU64::new(1);
 
 struct Shard {
     tx: mpsc::UnboundedSender<Command>,
@@ -230,14 +205,14 @@ struct Shard {
 }
 
 struct ManagerInner {
-    shards: Mutex<Vec<Shard>>,
+    shards: Mutex<HashMap<u64, Shard>>,
 }
 
 /// Keeps `channel_id` subscribed on the shared Hermes WebSocket until dropped.
 pub struct PubsubRegistration {
     channel_id: String,
     id: u64,
-    shard_idx: usize,
+    shard_id: u64,
     manager: Arc<ManagerInner>,
 }
 
@@ -248,7 +223,7 @@ impl Drop for PubsubRegistration {
             .shards
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(shard) = shards.get_mut(self.shard_idx) {
+        let remove_shard = if let Some(shard) = shards.get_mut(&self.shard_id) {
             if let Some(count) = shard.channels.get_mut(&self.channel_id) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
@@ -259,6 +234,14 @@ impl Drop for PubsubRegistration {
                 channel_id: std::mem::take(&mut self.channel_id),
                 id: self.id,
             });
+            shard.channels.is_empty()
+        } else {
+            false
+        };
+        // Drop empty shards so their background `socket_task` shuts down and
+        // dead/idle shards are never retained indefinitely.
+        if remove_shard {
+            shards.remove(&self.shard_id);
         }
     }
 }
@@ -267,7 +250,7 @@ fn manager() -> &'static Arc<ManagerInner> {
     static M: OnceLock<Arc<ManagerInner>> = OnceLock::new();
     M.get_or_init(|| {
         Arc::new(ManagerInner {
-            shards: Mutex::new(Vec::new()),
+            shards: Mutex::new(HashMap::new()),
         })
     })
 }
@@ -278,39 +261,46 @@ fn manager() -> &'static Arc<ManagerInner> {
 pub fn register(channel_id: String, sink: ChatSink) -> PubsubRegistration {
     let mgr = manager();
     let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
-    let shard_idx = {
+    let shard_id = {
         let mut shards = mgr.shards.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = shards
+        // Prune any shard whose socket task has exited.
+        shards.retain(|_, s| !s.tx.is_closed());
+        let target_id = shards
             .iter()
-            .position(|s| s.channels.contains_key(&channel_id))
+            .find(|(_, s)| s.channels.contains_key(&channel_id))
             .or_else(|| {
                 shards
                     .iter()
-                    .position(|s| s.channels.len() < MAX_CHANNELS_PER_SOCKET)
+                    .find(|(_, s)| s.channels.len() < MAX_CHANNELS_PER_SOCKET)
             })
+            .map(|(&sid, _)| sid)
             .unwrap_or_else(|| {
+                let sid = NEXT_SHARD_ID.fetch_add(1, Ordering::Relaxed);
                 let (tx, rx) = mpsc::unbounded_channel();
                 tokio::spawn(async move { socket_task(rx).await });
-                shards.push(Shard {
-                    tx,
-                    channels: HashMap::new(),
-                });
-                shards.len() - 1
+                shards.insert(
+                    sid,
+                    Shard {
+                        tx,
+                        channels: HashMap::new(),
+                    },
+                );
+                sid
             });
-        let shard = &mut shards[idx];
+        let shard = shards.get_mut(&target_id).expect("shard present");
         *shard.channels.entry(channel_id.clone()).or_insert(0) += 1;
         let _ = shard.tx.send(Command::Register {
             channel_id: channel_id.clone(),
             id,
             sink,
         });
-        idx
+        target_id
     };
 
     PubsubRegistration {
         channel_id,
         id,
-        shard_idx,
+        shard_id,
         manager: mgr.clone(),
     }
 }
@@ -361,11 +351,19 @@ enum SessionOutcome {
     Disconnected(anyhow::Error),
 }
 
+fn prune_closed_sinks(channels: &mut HashMap<String, HashMap<u64, ChatSink>>) {
+    channels.retain(|_, sinks| {
+        sinks.retain(|_, tx| !tx.is_closed());
+        !sinks.is_empty()
+    });
+}
+
 async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
     let mut channels: HashMap<String, HashMap<u64, ChatSink>> = HashMap::new();
-    let mut attempt: u32 = 0;
+    let mut outage = OutageTracker::new(ReconnectPolicy::default());
 
     loop {
+        prune_closed_sinks(&mut channels);
         if channels.is_empty() && wait_for_channel(&mut channels, &mut commands).await {
             break;
         }
@@ -373,16 +371,12 @@ async fn socket_task(mut commands: mpsc::UnboundedReceiver<Command>) {
         match run_session(&mut channels, &mut commands).await {
             SessionOutcome::Shutdown => break,
             SessionOutcome::Idle => {
-                attempt = 0;
+                outage.reset();
             }
             SessionOutcome::Disconnected(err) => {
                 tracing::debug!("twitch hermes disconnected: {err:#}");
-                if started.elapsed() > Duration::from_secs(60) {
-                    attempt = 0;
-                }
-                let delay = bks_core::reconnect_delay(attempt);
-                attempt = attempt.saturating_add(1);
-                if sleep_or_shutdown(delay, &mut channels, &mut commands).await {
+                let decision = outage.on_disconnect(started.elapsed(), true);
+                if sleep_or_shutdown(decision.delay, &mut channels, &mut commands).await {
                     break;
                 }
             }
@@ -398,6 +392,7 @@ async fn wait_for_channel(
         match commands.recv().await {
             Some(cmd) => {
                 apply_offline_command(cmd, channels);
+                prune_closed_sinks(channels);
                 if !channels.is_empty() {
                     return false;
                 }
@@ -432,7 +427,9 @@ fn apply_offline_command(cmd: Command, channels: &mut HashMap<String, HashMap<u6
             id,
             sink,
         } => {
-            channels.entry(channel_id).or_default().insert(id, sink);
+            if !sink.is_closed() {
+                channels.entry(channel_id).or_default().insert(id, sink);
+            }
         }
         Command::Unregister { channel_id, id } => {
             if let Some(sinks) = channels.get_mut(&channel_id) {
@@ -487,6 +484,10 @@ async fn run_session_inner(
     channels: &mut HashMap<String, HashMap<u64, ChatSink>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> anyhow::Result<SessionOutcome> {
+    prune_closed_sinks(channels);
+    if channels.is_empty() {
+        return Ok(SessionOutcome::Idle);
+    }
     let (ws, _) = tokio::time::timeout(
         Duration::from_secs(15),
         tokio_tungstenite::connect_async(HERMES_URL),
@@ -502,11 +503,10 @@ async fn run_session_inner(
 
     // Hermes sends periodic keepalive frames; if silent for 90s (half-open TCP
     // after sleep/wake), probe with a WebSocket Ping and bail 30s later.
-    // Track deadline explicitly so Register/Unregister commands do not reset it.
+    // Track deadline via `WsKeepalive` so Register/Unregister commands do not reset it.
     const IDLE_PING: Duration = Duration::from_secs(90);
     const PONG_GRACE: Duration = Duration::from_secs(30);
-    let mut ping_sent = false;
-    let mut deadline = tokio::time::Instant::now() + IDLE_PING;
+    let mut keepalive = WsKeepalive::new(IDLE_PING, PONG_GRACE);
 
     loop {
         if channels.is_empty() {
@@ -515,6 +515,9 @@ async fn run_session_inner(
         tokio::select! {
             cmd = commands.recv() => match cmd {
                 Some(Command::Register { channel_id, id, sink }) => {
+                    if sink.is_closed() {
+                        continue;
+                    }
                     let is_new = !channels.contains_key(&channel_id);
                     channels.entry(channel_id.clone()).or_default().insert(id, sink);
                     if is_new {
@@ -532,21 +535,21 @@ async fn run_session_inner(
                 }
                 None => return Ok(SessionOutcome::Shutdown),
             },
-            _ = tokio::time::sleep_until(deadline) => {
-                if !ping_sent {
-                    write
-                        .send(WsMessage::Ping(Default::default()))
-                        .await
-                        .context("sending Hermes keepalive ping")?;
-                    ping_sent = true;
-                    deadline = tokio::time::Instant::now() + PONG_GRACE;
-                } else {
-                    anyhow::bail!("Twitch Hermes connection timed out");
+            _ = keepalive.wait() => {
+                match keepalive.on_timeout() {
+                    KeepaliveAction::SendPing => {
+                        write
+                            .send(WsMessage::Ping(Default::default()))
+                            .await
+                            .context("sending Hermes keepalive ping")?;
+                    }
+                    KeepaliveAction::TimedOut => {
+                        anyhow::bail!("Twitch Hermes connection timed out");
+                    }
                 }
             }
             frame = read.next() => {
-                ping_sent = false;
-                deadline = tokio::time::Instant::now() + IDLE_PING;
+                keepalive.on_activity();
                 let frame = match frame {
                     Some(frame) => frame,
                     None => anyhow::bail!("Twitch Hermes websocket closed"),
@@ -684,264 +687,30 @@ fn parse_pubsub_event(channel_id: &str, raw_pubsub: &str) -> Option<ChatEvent> {
         | "hype-train-begin"
         | "hype-train-progression"
         | "hype-train-progress"
-        | "hype-train-level-up" => parse_hermes_hype_train(channel_id, &payload.data, false),
-        "hype-train-end" => parse_hermes_hype_train(channel_id, &payload.data, true),
-        "POLL_CREATE" | "POLL_UPDATE" | "POLL_COMPLETE" | "POLL_TERMINATE" | "POLL_ARCHIVE" => {
-            parse_hermes_poll(channel_id, &payload.data)
-        }
-        "event-created" | "event-updated" => parse_hermes_prediction(channel_id, &payload.data),
-        _ => None,
-    }
-}
-
-fn parse_hermes_hype_train(channel_id: &str, data: &Value, ended: bool) -> Option<ChatEvent> {
-    let id = data["id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("ht-{channel_id}"));
-    let prog = &data["progress"];
-    let level_val = if prog.is_object() {
-        &prog["level"]
-    } else {
-        &data["level"]
-    };
-    let level = level_val["value"]
-        .as_u64()
-        .or_else(|| level_val.as_u64())
-        .or_else(|| data["level"].as_u64())
-        .unwrap_or(1) as u32;
-    let total = prog["total"]
-        .as_u64()
-        .or_else(|| data["total"].as_u64())
-        .unwrap_or(0);
-    let progress = prog["value"]
-        .as_u64()
-        .or_else(|| data["progress"].as_u64())
-        .unwrap_or(0);
-    let goal = prog["goal"]
-        .as_u64()
-        .or_else(|| level_val["goal"].as_u64())
-        .or_else(|| data["goal"].as_u64())
-        .unwrap_or(100);
-    let expires_at = data["expires_at"]
-        .as_str()
-        .and_then(bks_core::parse_rfc3339)
-        .or_else(|| {
-            data["remaining_seconds"]
-                .as_i64()
-                .map(|s| chrono::Utc::now() + chrono::Duration::seconds(s.max(0)))
-        });
-    let cooldown_ends_at = if ended {
-        data["cooldown_ends_at"]
-            .as_str()
-            .and_then(bks_core::parse_rfc3339)
-            .or_else(|| {
-                data["cooldown_duration_seconds"]
-                    .as_i64()
-                    .map(|s| chrono::Utc::now() + chrono::Duration::seconds(s.max(0)))
+        | "hype-train-level-up" => {
+            hype_train_from_json(Some(format!("ht-{channel_id}")), &payload.data, false).map(|ht| {
+                activity_event(ActivitySlot::HypeTrain, Some(StreamActivity::HypeTrain(ht)))
             })
-    } else {
-        None
-    };
-    let mut top_contributions = Vec::new();
-    for key in ["top_contributions", "all_time_high"] {
-        if let Some(arr) = data[key].as_array() {
-            for item in arr {
-                let total_pts = item["total"].as_u64().unwrap_or(0);
-                let user_name = item["user_display_name"]
-                    .as_str()
-                    .or_else(|| item["user_login"].as_str())
-                    .or_else(|| item["user_name"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let kind = item["type"].as_str().unwrap_or_default().to_string();
-                if !user_name.is_empty() && total_pts > 0 {
-                    top_contributions.push(HypeContributor {
-                        user_name,
-                        total: total_pts,
-                        kind,
-                    });
-                }
-            }
-            if !top_contributions.is_empty() {
-                break;
-            }
         }
-    }
-    let kind_str = data["hype_train_type"].as_str().unwrap_or_default();
-    let is_golden_kappa = data["is_golden_kappa_train"]
-        .as_bool()
-        .unwrap_or_else(|| kind_str == "golden_kappa");
-    let is_treasure = kind_str == "treasure";
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::HypeTrain,
-        activity: Some(StreamActivity::HypeTrain(HypeTrainActivity {
-            id,
-            level: level.max(1),
-            total,
-            progress,
-            goal: goal.max(1),
-            expires_at,
-            cooldown_ends_at,
-            top_contributions,
-            is_golden_kappa,
-            is_treasure,
-            ended,
-        })),
-    })))
-}
-
-fn parse_hermes_poll(channel_id: &str, data: &Value) -> Option<ChatEvent> {
-    let poll = if data["poll"].is_object() {
-        &data["poll"]
-    } else {
-        data
-    };
-    let id = poll["poll_id"]
-        .as_str()
-        .or_else(|| poll["id"].as_str())?
-        .to_string();
-    let broadcaster_id = poll["owned_by"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(channel_id)
-        .to_string();
-    let title = poll["title"].as_str().unwrap_or_default().to_string();
-    let status = match poll["status"]
-        .as_str()
-        .unwrap_or("ACTIVE")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "COMPLETED" => PollStatus::Completed,
-        "TERMINATED" => PollStatus::Terminated,
-        "ARCHIVED" => PollStatus::Archived,
-        "MODERATED" => PollStatus::Moderated,
-        "INVALID" => PollStatus::Invalid,
-        _ => PollStatus::Active,
-    };
-    let choices = poll["choices"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .map(|c| {
-                    let v = &c["votes"];
-                    let cp = v["channel_points"].as_u64().unwrap_or(0);
-                    let bits = v["bits"].as_u64().unwrap_or(0);
-                    let total = v["total"].as_u64().unwrap_or(cp + bits);
-                    PollChoice {
-                        id: c["choice_id"]
-                            .as_str()
-                            .or_else(|| c["id"].as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        title: c["title"].as_str().unwrap_or_default().to_string(),
-                        votes: total,
-                        channel_points_votes: cp,
-                        bits_votes: bits,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let cp_settings = &poll["settings"]["channel_points_votes"];
-    let channel_points_voting_enabled = cp_settings["is_enabled"].as_bool().unwrap_or(false);
-    let channel_points_per_vote = cp_settings["cost"].as_u64().unwrap_or(0);
-    let started_at = poll["started_at"]
-        .as_str()
-        .and_then(bks_core::parse_rfc3339);
-    let ends_at = if let Some(ms) = poll["remaining_duration_milliseconds"].as_i64() {
-        Some(chrono::Utc::now() + chrono::Duration::milliseconds(ms.max(0)))
-    } else if let (Some(start), Some(dur)) = (started_at, poll["duration_seconds"].as_i64()) {
-        Some(start + chrono::Duration::seconds(dur.max(0)))
-    } else {
-        None
-    };
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::Poll,
-        activity: Some(StreamActivity::Poll(PollActivity {
-            id,
-            broadcaster_id,
-            title,
-            choices,
-            status,
-            channel_points_voting_enabled,
-            channel_points_per_vote,
-            started_at,
-            ends_at,
-        })),
-    })))
-}
-
-fn parse_hermes_prediction(channel_id: &str, data: &Value) -> Option<ChatEvent> {
-    let ev = if data["event"].is_object() {
-        &data["event"]
-    } else {
-        data
-    };
-    let id = ev["id"].as_str()?.to_string();
-    let broadcaster_id = ev["channel_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(channel_id)
-        .to_string();
-    let title = ev["title"].as_str().unwrap_or_default().to_string();
-    let status = match ev["status"]
-        .as_str()
-        .unwrap_or("ACTIVE")
-        .to_ascii_uppercase()
-        .as_str()
-    {
-        "LOCKED" => PredictionStatus::Locked,
-        "RESOLVED" | "RESOLVE_PENDING" => PredictionStatus::Resolved,
-        "CANCELED" | "CANCEL_PENDING" => PredictionStatus::Canceled,
-        _ => PredictionStatus::Active,
-    };
-    let winning_outcome_id = ev["winning_outcome_id"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let outcomes = ev["outcomes"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .enumerate()
-                .map(|(ix, o)| PredictionOutcome {
-                    id: o["id"].as_str().unwrap_or_default().to_string(),
-                    title: o["title"].as_str().unwrap_or_default().to_string(),
-                    color: o["color"]
-                        .as_str()
-                        .unwrap_or(if ix % 2 == 0 { "BLUE" } else { "PINK" })
-                        .to_string(),
-                    users: o["total_users"].as_u64().unwrap_or(0),
-                    channel_points: o["total_points"].as_u64().unwrap_or(0),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let created_at = ev["created_at"].as_str().and_then(bks_core::parse_rfc3339);
-    let locks_at = match (created_at, ev["prediction_window_seconds"].as_i64()) {
-        (Some(start), Some(secs)) => Some(start + chrono::Duration::seconds(secs.max(0))),
+        "hype-train-end" => {
+            hype_train_from_json(Some(format!("ht-{channel_id}")), &payload.data, true).map(|ht| {
+                activity_event(ActivitySlot::HypeTrain, Some(StreamActivity::HypeTrain(ht)))
+            })
+        }
+        "POLL_CREATE" | "POLL_UPDATE" | "POLL_COMPLETE" | "POLL_TERMINATE" | "POLL_ARCHIVE" => {
+            poll_from_json(channel_id, "ACTIVE", &payload.data)
+                .map(|p| activity_event(ActivitySlot::Poll, Some(StreamActivity::Poll(p))))
+        }
+        "event-created" | "event-updated" => {
+            prediction_from_json(channel_id, "ACTIVE", &payload.data).map(|pr| {
+                activity_event(
+                    ActivitySlot::Prediction,
+                    Some(StreamActivity::Prediction(pr)),
+                )
+            })
+        }
         _ => None,
-    };
-    let ended_at = ev["ended_at"].as_str().and_then(bks_core::parse_rfc3339);
-    Some(ChatEvent::Activity(Box::new(ActivityUpdate {
-        platform: Platform::Twitch,
-        slot: ActivitySlot::Prediction,
-        activity: Some(StreamActivity::Prediction(PredictionActivity {
-            id,
-            broadcaster_id,
-            title,
-            outcomes,
-            winning_outcome_id,
-            status,
-            locks_at,
-            ended_at,
-        })),
-    })))
+    }
 }
 
 /// A pin payload's unix timestamp as UTC; `None` for 0/absent. Values that look
@@ -959,49 +728,11 @@ fn pin_time(secs: i64) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// Builds the [`ChatEvent::PinMessage`] for a `pin-message`/`update-message`
-/// payload, turning the content fragments into text/emote tokens. `None` when
-/// the payload carries no message (nothing to show).
+/// payload, turning the content fragments into text/emote/GIF tokens. `None`
+/// when the payload carries no message (nothing to show).
 fn pin_event(data: PinData) -> Option<ChatEvent> {
     let msg = data.message?;
-    let mut elements: Vec<MessageElement> = Vec::new();
-    for fragment in &msg.content.fragments {
-        if let Some(gif) = fragment
-            .gif
-            .as_ref()
-            .and_then(|gif| crate::builder::gif_element(&gif.id, &gif.url, &fragment.text))
-        {
-            elements.push(gif);
-            continue;
-        }
-        match &fragment.emote {
-            Some(emote) if !emote.id.is_empty() => {
-                elements.push(MessageElement::Emote(std::sync::Arc::new(
-                    bks_core::Emote {
-                        url: emote_url(&emote.id),
-                        id: emote.id.clone(),
-                        name: fragment.text.clone(),
-                        animated: false,
-                        tooltip: bks_core::EmoteTooltip::provider("Twitch"),
-                    },
-                )));
-            }
-            _ if !fragment.text.is_empty() => {
-                elements.push(MessageElement::Text {
-                    text: fragment.text.clone(),
-                    color: None,
-                });
-            }
-            _ => {}
-        }
-    }
-    // A payload with no fragments still has the plain text.
-    if elements.is_empty() && !msg.content.text.is_empty() {
-        elements.push(MessageElement::Text {
-            text: msg.content.text.clone(),
-            color: None,
-        });
-    }
-    let elements = bks_core::mentionize(bks_core::linkify(elements));
+    let elements = fragments_to_elements(&msg.content.fragments, &msg.content.text);
     let ends_at = pin_time(msg.ends_at);
     let message = Message {
         id: msg.id,
@@ -1030,7 +761,7 @@ fn pin_event(data: PinData) -> Option<ChatEvent> {
     Some(ChatEvent::PinMessage {
         platform: Platform::Twitch,
         pinned_by: data.pinned_by.display_name,
-        message: std::sync::Arc::new(message),
+        message: Arc::new(message),
         ends_at,
     })
 }
@@ -1061,6 +792,8 @@ fn redeem_details(r: &Redemption) -> bks_platform::EventDetails {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bks_core::MessageElement;
+    use bks_platform::PredictionStatus;
 
     fn redemption(name: &str, title: &str, cost: u64) -> Redemption {
         Redemption {
@@ -1202,7 +935,8 @@ mod tests {
             "message": {"id": "gif-1", "content": {"text": "[Hi]", "fragments": [
                 {"text": "[Hi]", "gif": {"id": "hi", "url": "https://media.giphy.com/hi.gif?cid=keep"}}
             ]}}
-        })).unwrap();
+        }))
+        .unwrap();
         let ChatEvent::PinMessage { message, .. } = pin_event(data).unwrap() else {
             panic!("expected pin message");
         };

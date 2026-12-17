@@ -7,13 +7,15 @@
 //! (`112`) lets ~16 Kick tabs share a single WebSocket and a single JWT refresh
 //! loop cleanly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
+use bks_platform::transport::{OutageTracker, ReconnectPolicy};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
 
@@ -26,7 +28,9 @@ const MAX_SUBS_PER_SOCKET: usize = 112;
 const REFRESH_LEAD: Duration = Duration::from_secs(120);
 const REFRESH_RETRY: Duration = Duration::from_secs(30);
 
+#[derive(Debug)]
 pub(crate) enum FeedEvent {
+    Connected,
     Frame(PusherFrame),
     Reconnected,
     PrimaryUnsubscribed,
@@ -235,7 +239,7 @@ enum SessionOutcome {
 
 async fn socket_task(broker_url: String, mut commands: mpsc::UnboundedReceiver<Command>) {
     let mut state = State::default();
-    let mut attempt: u32 = 0;
+    let mut outage = OutageTracker::new(ReconnectPolicy::default());
 
     loop {
         if state.regs.is_empty() && wait_for_reg(&mut state, &mut commands).await {
@@ -245,16 +249,12 @@ async fn socket_task(broker_url: String, mut commands: mpsc::UnboundedReceiver<C
         match run_session(&broker_url, &mut state, &mut commands).await {
             SessionOutcome::Shutdown => break,
             SessionOutcome::Idle => {
-                attempt = 0;
+                outage.reset();
             }
             SessionOutcome::Disconnected(err) => {
                 tracing::debug!("kick centrifugo manager ({broker_url}) disconnected: {err:#}");
-                if started.elapsed() > Duration::from_secs(60) {
-                    attempt = 0;
-                }
-                let delay = bks_core::reconnect_delay(attempt);
-                attempt = attempt.saturating_add(1);
-                if sleep_or_shutdown(delay, &mut state, &mut commands).await {
+                let decision = outage.on_disconnect(started.elapsed(), true);
+                if sleep_or_shutdown(decision.delay, &mut state, &mut commands).await {
                     break;
                 }
             }
@@ -321,6 +321,13 @@ async fn run_session(
     }
 }
 
+/// Per-session subscription confirmations. Resets automatically on reconnect.
+#[derive(Default)]
+struct SessionSubs {
+    confirmed_channels: HashSet<String>,
+    confirmed_regs: HashSet<u64>,
+}
+
 async fn run_session_inner(
     broker_url: &str,
     state: &mut State,
@@ -347,117 +354,83 @@ async fn run_session_inner(
     let channel_refs: Vec<&str> = initial_channels.iter().map(String::as_str).collect();
     session.subscribe_many(&channel_refs).await?;
 
-    let mut dead = Vec::new();
-    for (&id, reg) in &mut state.regs {
-        if reg.ever_connected {
-            match reg.tx.try_send(FeedEvent::Reconnected) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::debug!("skipping Kick Reconnected notice for stalled sink {id}");
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    dead.push(id);
-                }
-            }
-        } else {
-            reg.ever_connected = true;
-        }
-    }
-    for id in dead {
-        for ch in state.remove_reg(id) {
-            let _ = session.unsubscribe(&ch).await;
-        }
-    }
-
+    let mut subs = SessionSubs::default();
     let mut ttl = connected.ttl.map(Duration::from_secs);
     let mut refresh_at = ttl.map(refresh_deadline);
-    let mut refresh_task: Option<tokio::task::JoinHandle<anyhow::Result<String>>> = None;
+    // Scoped to this session: dropping `refresh_tasks` on `Idle`, `Shutdown`,
+    // `Closed`, or any `?` early return automatically aborts any in-flight
+    // token fetch.
+    let mut refresh_tasks: JoinSet<anyhow::Result<String>> = JoinSet::new();
 
     loop {
         if state.regs.is_empty() {
-            if let Some(handle) = refresh_task.take() {
-                handle.abort();
-            }
             return Ok(SessionOutcome::Idle);
         }
         if let Some(new_ttl) = session.take_refreshed_ttl() {
             ttl = Some(new_ttl);
             refresh_at = Some(refresh_deadline(new_ttl));
         }
-        let due = if refresh_task.is_none() {
+        let due = if refresh_tasks.is_empty() {
             refresh_at
         } else {
             None
         };
 
-        let next_event = if let Some(task) = refresh_task.as_mut() {
-            tokio::select! {
-                res = task => {
-                    refresh_task = None;
-                    refresh_at = Some(match res {
-                        Ok(Ok(token)) => {
-                            session.refresh(&token).await?;
-                            ttl.map_or(Instant::now() + REFRESH_RETRY, refresh_deadline)
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!("kick chat token renewal failed: {err:#}");
-                            Instant::now() + REFRESH_RETRY
-                        }
-                        Err(err) => {
-                            tracing::warn!("kick chat token renewal task failed: {err}");
-                            Instant::now() + REFRESH_RETRY
-                        }
-                    });
-                    continue;
-                }
-                cmd = commands.recv() => {
-                    if !handle_command(cmd, state, &mut session).await? {
-                        return Ok(SessionOutcome::Shutdown);
+        let next_event = tokio::select! {
+            Some(res) = refresh_tasks.join_next(), if !refresh_tasks.is_empty() => {
+                refresh_at = Some(match res {
+                    Ok(Ok(token)) => {
+                        session.refresh(&token).await?;
+                        ttl.map_or(Instant::now() + REFRESH_RETRY, refresh_deadline)
                     }
-                    continue;
-                }
-                ev = session.next_multi_event_until(due) => ev?,
-            }
-        } else {
-            tokio::select! {
-                cmd = commands.recv() => {
-                    if !handle_command(cmd, state, &mut session).await? {
-                        return Ok(SessionOutcome::Shutdown);
+                    Ok(Err(err)) => {
+                        tracing::warn!("kick chat token renewal failed: {err:#}");
+                        Instant::now() + REFRESH_RETRY
                     }
-                    continue;
-                }
-                ev = session.next_multi_event_until(due) => ev?,
+                    Err(err) => {
+                        tracing::warn!("kick chat token renewal task failed: {err}");
+                        Instant::now() + REFRESH_RETRY
+                    }
+                });
+                continue;
             }
+            cmd = commands.recv() => {
+                if !handle_command(cmd, state, &mut subs, &mut session).await? {
+                    return Ok(SessionOutcome::Shutdown);
+                }
+                continue;
+            }
+            ev = session.next_multi_event_until(due) => ev?,
         };
 
         match next_event {
             MultiEvent::Timeout => {
                 if due.is_some_and(|d| Instant::now() >= d) {
                     let cid = client_id.clone();
-                    refresh_task = Some(tokio::spawn(async move {
-                        api::fetch_realtime_token(&cid).await
-                    }));
+                    refresh_tasks.spawn(async move { api::fetch_realtime_token(&cid).await });
                 }
             }
             MultiEvent::ServerPing => session.send_server_pong().await?,
             MultiEvent::WsPing(data) => session.send_ws_pong(data).await?,
             MultiEvent::Closed => {
-                if let Some(handle) = refresh_task.take() {
-                    handle.abort();
-                }
                 anyhow::bail!("Kick realtime socket closed");
             }
             MultiEvent::Frame(frame) => {
-                route_frame(frame, state, &mut session).await;
+                route_frame(frame, state, &mut subs, &mut session).await;
+            }
+            MultiEvent::Subscribed(ch) => {
+                on_channel_subscribed(&ch, state, &mut subs, &mut session).await;
             }
             MultiEvent::Unsubscribed(ch) => {
-                notify_primary_issue(&ch, state, &mut session).await;
+                subs.confirmed_channels.remove(&ch);
+                notify_primary_issue(&ch, state, &mut subs, &mut session).await;
             }
             MultiEvent::SubscribeFailed { channel, error } => {
+                subs.confirmed_channels.remove(&channel);
                 let is_primary = state.regs.values().any(|r| r.primary == channel);
                 if is_primary {
                     tracing::warn!("kick realtime refused primary {channel}: {error}");
-                    notify_primary_issue(&channel, state, &mut session).await;
+                    notify_primary_issue(&channel, state, &mut subs, &mut session).await;
                 } else {
                     tracing::debug!("kick realtime refused alias {channel}: {error}");
                 }
@@ -466,9 +439,57 @@ async fn run_session_inner(
     }
 }
 
+async fn remove_and_unsubscribe<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    id: u64,
+    state: &mut State,
+    subs: &mut SessionSubs,
+    session: &mut Session<S>,
+) {
+    subs.confirmed_regs.remove(&id);
+    for ch in state.remove_reg(id) {
+        subs.confirmed_channels.remove(&ch);
+        let _ = session.unsubscribe(&ch).await;
+    }
+}
+
+async fn on_channel_subscribed<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    channel: &str,
+    state: &mut State,
+    subs: &mut SessionSubs,
+    session: &mut Session<S>,
+) {
+    subs.confirmed_channels.insert(channel.to_owned());
+    let mut dead = Vec::new();
+    for (&id, reg) in &mut state.regs {
+        if reg.primary != channel || subs.confirmed_regs.contains(&id) {
+            continue;
+        }
+        subs.confirmed_regs.insert(id);
+        let event = if reg.ever_connected {
+            FeedEvent::Reconnected
+        } else {
+            reg.ever_connected = true;
+            FeedEvent::Connected
+        };
+        match reg.tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!("skipping Kick connect/reconnect notice for stalled sink {id}");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                dead.push(id);
+            }
+        }
+    }
+    for id in dead {
+        remove_and_unsubscribe(id, state, subs, session).await;
+    }
+}
+
 async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     cmd: Option<Command>,
     state: &mut State,
+    subs: &mut SessionSubs,
     session: &mut Session<S>,
 ) -> anyhow::Result<bool> {
     match cmd {
@@ -478,18 +499,17 @@ async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
             aliases,
             tx,
         }) => {
-            let new_chs = state.insert_reg(id, primary, aliases, tx);
+            let already_confirmed = subs.confirmed_channels.contains(&primary);
+            let new_chs = state.insert_reg(id, primary.clone(), aliases, tx);
             let refs: Vec<&str> = new_chs.iter().map(String::as_str).collect();
             session.subscribe_many(&refs).await?;
-            if let Some(reg) = state.regs.get_mut(&id) {
-                reg.ever_connected = true;
+            if already_confirmed {
+                on_channel_subscribed(&primary, state, subs, session).await;
             }
             Ok(true)
         }
         Some(Command::Unregister { id }) => {
-            for ch in state.remove_reg(id) {
-                let _ = session.unsubscribe(&ch).await;
-            }
+            remove_and_unsubscribe(id, state, subs, session).await;
             Ok(true)
         }
         None => Ok(false),
@@ -499,6 +519,7 @@ async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
 async fn route_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     frame: PusherFrame,
     state: &mut State,
+    subs: &mut SessionSubs,
     session: &mut Session<S>,
 ) {
     let Some(channel) = frame.channel.as_deref() else {
@@ -530,15 +551,14 @@ async fn route_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         }
     }
     for id in dead {
-        for ch in state.remove_reg(id) {
-            let _ = session.unsubscribe(&ch).await;
-        }
+        remove_and_unsubscribe(id, state, subs, session).await;
     }
 }
 
 async fn notify_primary_issue<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     channel: &str,
     state: &mut State,
+    subs: &mut SessionSubs,
     session: &mut Session<S>,
 ) {
     let affected: Vec<u64> = state
@@ -549,11 +569,17 @@ async fn notify_primary_issue<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         .collect();
     for id in affected {
         if let Some(reg) = state.regs.get(&id) {
-            let _ = reg.tx.send(FeedEvent::PrimaryUnsubscribed).await;
+            match reg.tx.try_send(FeedEvent::PrimaryUnsubscribed) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::debug!(
+                        "dropping Kick PrimaryUnsubscribed notice for stalled sink {id}"
+                    );
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
         }
-        for ch in state.remove_reg(id) {
-            let _ = session.unsubscribe(&ch).await;
-        }
+        remove_and_unsubscribe(id, state, subs, session).await;
     }
 }
 
@@ -594,6 +620,97 @@ mod tests {
 
         let emptied2 = state.remove_reg(2);
         assert_eq!(emptied2, vec!["chatrooms.20.v2", "channel.10"]);
+        assert!(state.channel_to_regs.is_empty());
+    }
+
+    async fn mock_session() -> (
+        Session<tokio::io::DuplexStream>,
+        tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::{Message as WsMessage, protocol::Role},
+        };
+        let (client, server) = tokio::io::duplex(16384);
+        let (client_ws, mut server_ws) = tokio::join!(
+            WebSocketStream::from_raw_socket(client, Role::Client, None),
+            WebSocketStream::from_raw_socket(server, Role::Server, None)
+        );
+        let server_handshake = async {
+            let _ = server_ws.next().await.unwrap().unwrap();
+            server_ws
+                .send(WsMessage::Text(r#"{"id":1,"connect":{}}"#.into()))
+                .await
+                .unwrap();
+        };
+        let (res, ()) = tokio::join!(Session::connect(client_ws, "tok"), server_handshake);
+        (res.unwrap().0, server_ws)
+    }
+
+    #[tokio::test]
+    async fn primary_subscription_emits_connected_then_reconnected_on_next_session() {
+        let (mut session, _server) = mock_session().await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let mut state = State::default();
+        state.insert_reg(1, "chatrooms.10.v2".into(), vec!["channel.10".into()], tx);
+
+        let mut subs = SessionSubs::default();
+        // Alias confirmation must not trigger Connected.
+        on_channel_subscribed("channel.10", &mut state, &mut subs, &mut session).await;
+        assert!(rx.try_recv().is_err());
+
+        // Primary confirmation triggers Connected once.
+        on_channel_subscribed("chatrooms.10.v2", &mut state, &mut subs, &mut session).await;
+        assert!(matches!(rx.try_recv(), Ok(FeedEvent::Connected)));
+
+        // Registering a second tab on an already-confirmed primary emits Connected immediately.
+        let (tx2, mut rx2) = mpsc::channel(4);
+        handle_command(
+            Some(Command::Register {
+                id: 2,
+                primary: "chatrooms.10.v2".into(),
+                aliases: vec![],
+                tx: tx2,
+            }),
+            &mut state,
+            &mut subs,
+            &mut session,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rx2.try_recv(), Ok(FeedEvent::Connected)));
+        assert!(rx.try_recv().is_err());
+
+        // On a fresh session (reconnect), primary confirmation emits Reconnected.
+        let mut next_subs = SessionSubs::default();
+        on_channel_subscribed("chatrooms.10.v2", &mut state, &mut next_subs, &mut session).await;
+        assert!(matches!(rx.try_recv(), Ok(FeedEvent::Reconnected)));
+        assert!(matches!(rx2.try_recv(), Ok(FeedEvent::Reconnected)));
+    }
+
+    #[tokio::test]
+    async fn notify_primary_issue_is_non_blocking_on_full_sink_and_prunes_closed() {
+        let (mut session, _server) = mock_session().await;
+        let (tx_full, _rx_full) = mpsc::channel(1);
+        tx_full.try_send(FeedEvent::Connected).unwrap();
+        let (tx_closed, rx_closed) = mpsc::channel(1);
+        drop(rx_closed);
+
+        let mut state = State::default();
+        state.insert_reg(1, "chatrooms.10.v2".into(), vec![], tx_full);
+        state.insert_reg(2, "chatrooms.10.v2".into(), vec![], tx_closed);
+        let mut subs = SessionSubs::default();
+
+        // Must return immediately without blocking on the full sink.
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            notify_primary_issue("chatrooms.10.v2", &mut state, &mut subs, &mut session),
+        )
+        .await
+        .expect("notify_primary_issue must not block on stalled sinks");
+
+        assert!(state.regs.is_empty());
         assert!(state.channel_to_regs.is_empty());
     }
 }

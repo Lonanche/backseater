@@ -19,9 +19,11 @@ struct Tier {
     images: HashMap<String, HashMap<String, HashMap<String, String>>>,
 }
 
-fn cache() -> &'static RwLock<HashMap<String, Vec<Cheermote>>> {
-    static CACHE: OnceLock<RwLock<HashMap<String, Vec<Cheermote>>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+const MAX_CHEERMOTE_CHANNELS: usize = 512;
+
+fn cache() -> &'static RwLock<bks_core::BoundedMap<String, Vec<Cheermote>>> {
+    static CACHE: OnceLock<RwLock<bks_core::BoundedMap<String, Vec<Cheermote>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(bks_core::BoundedMap::new(MAX_CHEERMOTE_CHANNELS)))
 }
 
 /// Load global and channel-specific artwork once on channel join/reconnect.
@@ -46,7 +48,7 @@ pub async fn load_cheermotes(
         .await?;
     cache()
         .write()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(channel.to_lowercase(), response.data);
     Ok(())
 }
@@ -76,7 +78,7 @@ pub(crate) fn privmsg_event(message: Message, bits: Option<&str>) -> ChatEvent {
 
 /// Called only for confirmed cheer events, before third-party emote resolution.
 pub fn resolve_cheermotes(message: &mut Message) {
-    let cache = cache().read().unwrap();
+    let cache = cache().read().unwrap_or_else(|e| e.into_inner());
     let definitions = cache
         .get(&message.channel.to_lowercase())
         .map(Vec::as_slice)

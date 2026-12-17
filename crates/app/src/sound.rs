@@ -5,6 +5,9 @@ use crate::settings::SoundKind;
 
 static DEFAULT_PING: &[u8] = include_bytes!("../assets/sounds/ping.wav");
 
+#[cfg(windows)]
+const SOUND_QUEUE_CAPACITY: usize = 4;
+
 /// Plays the configured alert sound for `kind` unless streamer mode is muting sounds.
 pub(crate) fn play(kind: SoundKind) {
     if crate::streamer_mode::is_active() && crate::settings::streamer_mute_sounds() {
@@ -17,6 +20,13 @@ pub(crate) fn play(kind: SoundKind) {
 /// Previews a custom or default sound from Settings (bypasses streamer-mode mute).
 pub(crate) fn preview(path: Option<&str>, volume: f32) {
     play_source(path, volume);
+}
+
+/// Signals the background sound worker thread to stop playback and exit cleanly.
+#[allow(dead_code)] // Wired up on app quit in Wave 2.
+pub fn shutdown() {
+    #[cfg(windows)]
+    shutdown_worker();
 }
 
 /// Scales uncompressed PCM (8-bit unsigned or 16-bit signed) WAV data by
@@ -85,52 +95,153 @@ pub(crate) fn scale_wav_pcm(bytes: &[u8], volume: f32) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
+struct SoundRequest {
+    path: Option<std::path::PathBuf>,
+    volume: f32,
+}
+
+#[cfg(windows)]
+enum WorkerState {
+    Uninit,
+    Running {
+        tx: std::sync::mpsc::SyncSender<SoundRequest>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    },
+    Stopped,
+}
+
+#[cfg(windows)]
+static WORKER: std::sync::Mutex<WorkerState> = std::sync::Mutex::new(WorkerState::Uninit);
+
+#[cfg(windows)]
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 fn play_source(path: Option<&str>, volume: f32) {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+
     let volume = volume.clamp(0.0, 1.0);
-    if volume <= 0.001 {
+    if volume <= 0.001 || SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
-    let Some(path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
-        play_wav_bytes(DEFAULT_PING, volume);
+    let path = path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from);
+
+    let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    let tx = match &mut *guard {
+        WorkerState::Uninit => {
+            let (tx, rx) = mpsc::sync_channel::<SoundRequest>(SOUND_QUEUE_CAPACITY);
+            let handle = std::thread::Builder::new()
+                .name("bks-sound".into())
+                .spawn(move || sound_worker_thread(rx))
+                .ok();
+            *guard = WorkerState::Running { tx, handle };
+            match &*guard {
+                WorkerState::Running { tx, .. } => tx,
+                _ => unreachable!(),
+            }
+        }
+        WorkerState::Running { tx, .. } => tx,
+        WorkerState::Stopped => return,
+    };
+    let _ = tx.try_send(SoundRequest { path, volume });
+}
+
+#[cfg(windows)]
+fn shutdown_worker() {
+    use std::sync::atomic::Ordering;
+
+    SHUTDOWN.store(true, Ordering::Release);
+    let running = {
+        let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, WorkerState::Stopped)
+    };
+    if let WorkerState::Running { tx, handle } = running {
+        // Dropping `tx` closes the channel immediately so an idle worker wakes up.
+        drop(tx);
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sound_worker_thread(rx: std::sync::mpsc::Receiver<SoundRequest>) {
+    use std::sync::atomic::Ordering;
+    use windows::Media::Playback::MediaPlayer;
+    use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC};
+    use windows::core::PCWSTR;
+
+    let mut active_wav = Vec::new();
+    let mut winrt_initialized = false;
+    let mut player: Option<MediaPlayer> = None;
+
+    while let Ok(req) = rx.recv() {
+        if SHUTDOWN.load(Ordering::Acquire) {
+            break;
+        }
+        play_on_worker(
+            req.path.as_deref(),
+            req.volume,
+            &mut active_wav,
+            &mut winrt_initialized,
+            &mut player,
+        );
+    }
+
+    // Stop any async memory-backed WAV before `active_wav` is dropped.
+    unsafe {
+        let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+    }
+}
+
+#[cfg(windows)]
+fn play_on_worker(
+    path: Option<&std::path::Path>,
+    volume: f32,
+    active_wav: &mut Vec<u8>,
+    winrt_initialized: &mut bool,
+    player: &mut Option<windows::Media::Playback::MediaPlayer>,
+) {
+    let Some(path_ref) = path else {
+        play_wav_bytes(DEFAULT_PING, volume, active_wav);
         return;
     };
-    let path_ref = std::path::Path::new(path);
     let is_wav = path_ref
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
     if is_wav
         && let Ok(bytes) = std::fs::read(path_ref)
-        && play_wav_bytes(&bytes, volume)
+        && play_wav_bytes(&bytes, volume, active_wav)
     {
         return;
     }
-    if path_ref.exists() && play_media_file(path_ref, volume) {
+    if path_ref.exists() && play_media_file(path_ref, volume, winrt_initialized, player) {
         return;
     }
-    play_wav_bytes(DEFAULT_PING, volume);
+    play_wav_bytes(DEFAULT_PING, volume, active_wav);
 }
 
 #[cfg(windows)]
-fn play_wav_bytes(bytes: &[u8], volume: f32) -> bool {
-    use std::sync::{Mutex, OnceLock};
+fn play_wav_bytes(bytes: &[u8], volume: f32, active_wav: &mut Vec<u8>) -> bool {
     use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows::core::PCWSTR;
 
-    static ACTIVE_WAV: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
     let Some(scaled) = scale_wav_pcm(bytes, volume) else {
         return false;
     };
-    let lock = ACTIVE_WAV.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     // Stop any currently playing async memory buffer before replacing its bytes.
     unsafe {
         let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
     }
-    *guard = scaled;
+    *active_wav = scaled;
     let ok = unsafe {
         PlaySoundW(
-            PCWSTR(guard.as_ptr().cast()),
+            PCWSTR(active_wav.as_ptr().cast()),
             None,
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
         )
@@ -143,56 +254,49 @@ fn play_wav_bytes(bytes: &[u8], volume: f32) -> bool {
 }
 
 #[cfg(windows)]
-fn play_media_file(path: &std::path::Path, volume: f32) -> bool {
-    use std::sync::OnceLock;
-    use std::sync::mpsc;
-
-    static TX: OnceLock<mpsc::Sender<(std::path::PathBuf, f32)>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(std::path::PathBuf, f32)>();
-        std::thread::Builder::new()
-            .name("bks-sound".into())
-            .spawn(move || media_player_thread(rx))
-            .ok();
-        tx
-    });
-    tx.send((path.to_path_buf(), volume)).is_ok()
-}
-
-#[cfg(windows)]
-fn media_player_thread(rx: std::sync::mpsc::Receiver<(std::path::PathBuf, f32)>) {
+fn play_media_file(
+    path: &std::path::Path,
+    volume: f32,
+    winrt_initialized: &mut bool,
+    player: &mut Option<windows::Media::Playback::MediaPlayer>,
+) -> bool {
     use windows::Foundation::Uri;
     use windows::Media::Core::MediaSource;
     use windows::Media::Playback::MediaPlayer;
     use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
     use windows::core::HSTRING;
 
-    unsafe {
-        let _ = RoInitialize(RO_INIT_MULTITHREADED);
-    }
-    let Ok(player) = MediaPlayer::new() else {
-        tracing::debug!("failed to initialize WinRT MediaPlayer for custom audio");
-        return;
-    };
-    while let Ok((path, volume)) = rx.recv() {
-        let Some(uri_str) = file_uri_for_path(&path) else {
-            play_wav_bytes(DEFAULT_PING, volume);
-            continue;
-        };
-        let Ok(uri) = Uri::CreateUri(&HSTRING::from(uri_str)) else {
-            play_wav_bytes(DEFAULT_PING, volume);
-            continue;
-        };
-        let Ok(source) = MediaSource::CreateFromUri(&uri) else {
-            play_wav_bytes(DEFAULT_PING, volume);
-            continue;
-        };
-        let _ = player.SetVolume(f64::from(volume.clamp(0.0, 1.0)));
-        if player.SetSource(&source).is_ok() {
-            let _ = player.Play();
-        } else {
-            play_wav_bytes(DEFAULT_PING, volume);
+    if !*winrt_initialized {
+        *winrt_initialized = true;
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
+        match MediaPlayer::new() {
+            Ok(p) => *player = Some(p),
+            Err(_) => {
+                tracing::debug!("failed to initialize WinRT MediaPlayer for custom audio");
+                return false;
+            }
+        }
+    }
+    let Some(player) = player.as_ref() else {
+        return false;
+    };
+    let Some(uri_str) = file_uri_for_path(path) else {
+        return false;
+    };
+    let Ok(uri) = Uri::CreateUri(&HSTRING::from(uri_str)) else {
+        return false;
+    };
+    let Ok(source) = MediaSource::CreateFromUri(&uri) else {
+        return false;
+    };
+    let _ = player.SetVolume(f64::from(volume.clamp(0.0, 1.0)));
+    if player.SetSource(&source).is_ok() {
+        let _ = player.Play();
+        true
+    } else {
+        false
     }
 }
 

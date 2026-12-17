@@ -49,6 +49,15 @@ static CHANNEL_ID_HTML_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+/// Matches the start of an embedded `ytInitialPlayerResponse` JSON object
+/// assignment in YouTube watch/live HTML.
+static INITIAL_PLAYER_RESPONSE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?:\bvar\s+ytInitialPlayerResponse|\bwindow\s*\[\s*["']ytInitialPlayerResponse["']\s*\]|\bytInitialPlayerResponse)\s*=\s*\{"#,
+    )
+    .unwrap()
+});
+
 /// Whether `s` looks like a bare video id.
 pub fn is_video_id(s: &str) -> bool {
     VIDEO_ID_RE.is_match(s)
@@ -67,27 +76,72 @@ pub fn extract_video_id(source: &str) -> Option<String> {
         return Some(s.to_string());
     }
 
-    // Normalize to something url::Url-free parsing can slice. We avoid a URL crate
-    // dep and just look for the well-known markers.
-    let lower = s.to_ascii_lowercase();
+    let url = parse_url_candidate(s)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
 
-    // watch?v=<id> (query parameter boundary: `?v=` or `&v=`, not `*v=` like `rev=`).
-    if let Some(id) = capture_query_param(s, "v") {
-        return Some(id);
-    }
     // youtu.be/<id>
-    if let Some(rest) = split_after(&lower, s, "youtu.be/") {
-        return first_id_segment(rest);
+    if is_youtu_be_host(&host) {
+        let seg = url.path_segments()?.next()?;
+        return is_video_id(seg).then(|| seg.to_string());
     }
+
+    if !is_youtube_video_host(&host) {
+        return None;
+    }
+
+    let mut segments = url.path_segments()?;
+    let first = segments.next()?;
+
+    // /watch?v=<id>
+    if first.eq_ignore_ascii_case("watch") {
+        return url
+            .query_pairs()
+            .find(|(k, _)| k == "v")
+            .map(|(_, v)| v.into_owned())
+            .filter(|id| is_video_id(id));
+    }
+
     // /live/<id>, /shorts/<id>, /embed/<id>
-    for marker in ["/live/", "/shorts/", "/embed/"] {
-        if let Some(rest) = split_after(&lower, s, marker)
-            && let Some(id) = first_id_segment(rest)
-        {
-            return Some(id);
+    if first.eq_ignore_ascii_case("live")
+        || first.eq_ignore_ascii_case("shorts")
+        || first.eq_ignore_ascii_case("embed")
+    {
+        let seg = segments.next()?;
+        if first.eq_ignore_ascii_case("embed") && seg == "live_stream" {
+            return None;
         }
+        return is_video_id(seg).then(|| seg.to_string());
     }
+
     None
+}
+
+fn parse_url_candidate(s: &str) -> Option<reqwest::Url> {
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        reqwest::Url::parse(s).ok()
+    } else if s.contains('/') || s.contains('?') {
+        reqwest::Url::parse(&format!("https://{s}")).ok()
+    } else {
+        None
+    }
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    host == "youtube.com" || host.ends_with(".youtube.com")
+}
+
+fn is_youtube_video_host(host: &str) -> bool {
+    is_youtube_host(host)
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+fn is_youtu_be_host(host: &str) -> bool {
+    host == "youtu.be" || host == "www.youtu.be"
 }
 
 /// The base channel-page URL a non-video source denotes (e.g.
@@ -131,8 +185,7 @@ pub(crate) fn channel_page_url(source: &str) -> Option<String> {
     if !candidate.is_empty() {
         let mut parsed = reqwest::Url::parse(&candidate).ok()?;
         let host = parsed.host_str()?.to_ascii_lowercase();
-        let is_youtube_host = host == "youtube.com" || host.ends_with(".youtube.com");
-        if !is_youtube_host || !matches!(parsed.scheme(), "http" | "https") {
+        if !is_youtube_host(&host) || !matches!(parsed.scheme(), "http" | "https") {
             return None;
         }
         parsed.set_query(None);
@@ -169,15 +222,20 @@ pub async fn resolve_live_video_id(source: &str) -> Option<String> {
     if let Some(html) = get_text(&live_url).await {
         // The `/live` page redirects to the channel's most recent live-type video
         // even when nothing is live *now* — an ended broadcast or a scheduled
-        // upcoming one. Its `liveBroadcastDetails.isLiveNow`/`isLiveNow` flag is
-        // `false` in those cases (and the page carries `LIVE_STREAM_OFFLINE`), so
-        // only accept the scraped id when the page says it's live right now.
-        // Otherwise the tab would report a channel online off its last VOD.
-        if is_live_now(&html) {
+        // upcoming one. Its `liveBroadcastDetails.isLiveNow` flag is `false` in
+        // those cases (and `playabilityStatus.status` is `LIVE_STREAM_OFFLINE`),
+        // so only accept the scraped id when `ytInitialPlayerResponse` says it's
+        // live right now. Otherwise the tab would report a channel online off its
+        // last VOD.
+        let player_response = extract_initial_player_response(&html);
+        if player_response.as_ref().is_some_and(is_live_now_response) {
             if let Some(id) = first_match(&html, &EMBED_LIVE_RES).filter(|id| is_video_id(id)) {
                 return Some(id);
             }
-        } else if is_explicitly_offline(&html) {
+        } else if player_response
+            .as_ref()
+            .is_some_and(is_explicitly_offline_response)
+        {
             return None;
         }
         // Fallback within the same fetch: scrape the `UC…` id and probe the embed
@@ -192,25 +250,62 @@ pub async fn resolve_live_video_id(source: &str) -> Option<String> {
     None
 }
 
-/// Whether a `/live` (or embed) page explicitly marks the broadcast as offline
-/// or not currently live (ended VOD or upcoming/scheduled stream).
-fn is_explicitly_offline(html: &str) -> bool {
-    html.contains("LIVE_STREAM_OFFLINE") || html.contains(r#""isLiveNow":false"#)
+/// Extracts the embedded `ytInitialPlayerResponse` JSON object from a YouTube
+/// HTML page, ignoring unrelated script blocks.
+fn extract_initial_player_response(html: &str) -> Option<serde_json::Value> {
+    for m in INITIAL_PLAYER_RESPONSE_RE.find_iter(html) {
+        let json_start = m.end() - 1;
+        let mut stream = serde_json::Deserializer::from_str(&html[json_start..])
+            .into_iter::<serde_json::Value>();
+        if let Some(Ok(val)) = stream.next()
+            && val.is_object()
+        {
+            return Some(val);
+        }
+    }
+    None
 }
 
-/// Whether a `/live` (or embed) page describes a broadcast that is live *right
-/// now*. YouTube serves the same page for a live, ended, or upcoming broadcast,
-/// distinguished by `isLiveNow` (the `isLive`/`isLiveContent` flags are `true`
-/// for *any* live-type video, so they can't be used). We require an affirmative
-/// `isLiveNow`; its absence or a `LIVE_STREAM_OFFLINE` status means not live.
-fn is_live_now(html: &str) -> bool {
-    if html.contains(r#""isLiveNow":true"#) {
-        return true;
+fn is_explicitly_offline_response(player: &serde_json::Value) -> bool {
+    player["playabilityStatus"]["status"].as_str() == Some("LIVE_STREAM_OFFLINE")
+        || player["microformat"]["playerMicroformatRenderer"]["liveBroadcastDetails"]["isLiveNow"]
+            .as_bool()
+            == Some(false)
+        || player["videoDetails"]["isUpcoming"].as_bool() == Some(true)
+}
+
+fn is_live_now_response(player: &serde_json::Value) -> bool {
+    if player["playabilityStatus"]["status"].as_str() == Some("LIVE_STREAM_OFFLINE")
+        || player["videoDetails"]["isUpcoming"].as_bool() == Some(true)
+    {
+        return false;
     }
-    // No affirmative live-now flag → treat an explicit offline/false as not live.
-    // (An embed-probe page may omit the flag entirely; `probe_live_video_id`'s
-    // canonical scrape covers that, but the primary `/live` page always carries it.)
-    false
+    player["microformat"]["playerMicroformatRenderer"]["liveBroadcastDetails"]["isLiveNow"]
+        .as_bool()
+        == Some(true)
+}
+
+/// Whether a `/live` (or embed) page's `ytInitialPlayerResponse` explicitly
+/// marks the broadcast as offline or not currently live (ended VOD or
+/// upcoming/scheduled stream).
+fn is_explicitly_offline(html: &str) -> bool {
+    extract_initial_player_response(html)
+        .as_ref()
+        .is_some_and(is_explicitly_offline_response)
+}
+
+/// Whether a `/live` (or embed) page's `ytInitialPlayerResponse` describes a
+/// broadcast that is live *right now*. YouTube serves the same page for a live,
+/// ended, or upcoming broadcast, distinguished by `isLiveNow` (the
+/// `isLive`/`isLiveContent` flags are `true` for *any* live-type video, so they
+/// can't be used). We require an affirmative `isLiveNow` inside
+/// `ytInitialPlayerResponse`; its absence or a `LIVE_STREAM_OFFLINE` status
+/// means not live.
+#[cfg(test)]
+fn is_live_now(html: &str) -> bool {
+    extract_initial_player_response(html)
+        .as_ref()
+        .is_some_and(is_live_now_response)
 }
 
 /// Probes the channel's current live video via the embed live-stream endpoint.
@@ -253,36 +348,6 @@ fn first_match(text: &str, res: &[Regex]) -> Option<String> {
             .and_then(|c| c.get(1))
             .map(|m| m.as_str().to_string())
     })
-}
-
-/// The value of query parameter `key` (`?key=` or `&key=`) up to `&`/`#`/`/`, if
-/// it is a valid video id. Requires a real query delimiter so `rev=` doesn't match `v=`.
-fn capture_query_param(s: &str, key: &str) -> Option<String> {
-    let (_, query) = s.split_once('?')?;
-    let query = query.split('#').next().unwrap_or(query);
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            let seg = v.split('/').next().unwrap_or("");
-            if is_video_id(seg) {
-                return Some(seg.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Locates `marker` (matched case-insensitively via `lower`) in the original `s`
-/// and returns the original-cased remainder after it.
-fn split_after<'a>(lower: &str, s: &'a str, marker: &str) -> Option<&'a str> {
-    lower.find(marker).map(|i| &s[i + marker.len()..])
-}
-
-/// The first path segment of `rest` (up to `/` or `?`), if it's a valid video id.
-fn first_id_segment(rest: &str) -> Option<String> {
-    let seg = rest.split(['/', '?', '&']).next()?;
-    is_video_id(seg).then(|| seg.to_string())
 }
 
 #[cfg(test)]
@@ -399,22 +464,101 @@ mod tests {
     }
 
     #[test]
+    fn extract_video_id_edge_cases() {
+        // Shorts, nocookie embeds, fragments, scheme-less watch/youtu.be, uppercase path/host.
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/shorts/dQw4w9WgXcQ?feature=share").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("youtu.be/dQw4w9WgXcQ#t=10").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("HTTPS://M.YOUTUBE.COM/WATCH?v=dQw4w9WgXcQ#t=5").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_video_id("youtube.com/LIVE/dQw4w9WgXcQ/").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        // Non-YouTube hosts, embed/live_stream endpoint, channel paths, non-http schemes must not match.
+        assert_eq!(
+            extract_video_id("https://evil.example/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_video_id("https://evil.example/youtu.be/dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_video_id("https://notyoutube.com/live/dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(
+            extract_video_id(
+                "https://www.youtube.com/embed/live_stream?channel=UCuAXFkgsw1L7xaCfnd5JJOw"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_video_id("https://www.youtube.com/@chan?v=dQw4w9WgXcQ"),
+            None
+        );
+        assert_eq!(extract_video_id("https://www.youtube.com/@chan/live"), None);
+        assert_eq!(
+            extract_video_id("ftp://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
+    }
+
+    #[test]
     fn is_live_now_gate() {
-        // A live page: affirmative isLiveNow.
-        assert!(is_live_now(
-            r#"…"liveBroadcastDetails":{"isLiveNow":true}…"#
-        ));
+        // A live page: affirmative isLiveNow inside ytInitialPlayerResponse.
+        let live_html = r#"<html><script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":true}}},"videoDetails":{"title":"Hello } \"world\""}};</script></html>"#;
+        assert!(is_live_now(live_html));
+        assert!(!is_explicitly_offline(live_html));
+
+        // window["ytInitialPlayerResponse"] form also works.
+        let win_html = r#"<script>window["ytInitialPlayerResponse"] = {"playabilityStatus":{"status":"OK"},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":true}}}};</script>"#;
+        assert!(is_live_now(win_html));
+        assert!(!is_explicitly_offline(win_html));
+
         // An ended broadcast the /live page redirects to.
+        let ended_html = r#"<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LIVE_STREAM_OFFLINE"},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":false}}}};</script>"#;
+        assert!(!is_live_now(ended_html));
+        assert!(is_explicitly_offline(ended_html));
+
+        // An upcoming/scheduled stream — isLive/isLiveContent are true but
+        // isLiveNow is false and isUpcoming is true, so it must not count as live.
+        let upcoming_html = r#"<script>var ytInitialPlayerResponse = {"playabilityStatus":{"status":"LIVE_STREAM_OFFLINE"},"videoDetails":{"isLive":true,"isLiveContent":true,"isUpcoming":true},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":false}}}};</script>"#;
+        assert!(!is_live_now(upcoming_html));
+        assert!(is_explicitly_offline(upcoming_html));
+
+        // Unrelated embedded JSON blocks outside ytInitialPlayerResponse (e.g.
+        // recommended live videos in ytInitialData) must NOT cause false positives.
+        let unrelated_live = r#"<script>var ytInitialData = {"liveBroadcastDetails":{"isLiveNow":true}}; var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":false}}}};</script>"#;
+        assert!(!is_live_now(unrelated_live));
+        assert!(is_explicitly_offline(unrelated_live));
+
+        // Unrelated LIVE_STREAM_OFFLINE outside ytInitialPlayerResponse must NOT
+        // mark an actually live player response offline.
+        let unrelated_offline = r#"<script>var ytInitialData = {"status":"LIVE_STREAM_OFFLINE","isLiveNow":false}; var ytInitialPlayerResponse = {"playabilityStatus":{"status":"OK"},"microformat":{"playerMicroformatRenderer":{"liveBroadcastDetails":{"isLiveNow":true}}}};</script>"#;
+        assert!(is_live_now(unrelated_offline));
+        assert!(!is_explicitly_offline(unrelated_offline));
+
+        // No ytInitialPlayerResponse at all → neither live nor explicitly offline.
         assert!(!is_live_now(
-            r#"…"liveBroadcastDetails":{"isLiveNow":false}…"status":"LIVE_STREAM_OFFLINE"…"#
+            r#"<script>var other = {"isLiveNow":true};</script>"#
         ));
-        // An upcoming/scheduled stream (Posty's actual case) — isLive/isLiveContent
-        // are true but isLiveNow is false, so it must not count as live.
-        assert!(!is_live_now(
-            r#"…"isLive":true…"isLiveNow":false…"isLiveContent":true…"isUpcoming":true…"#
+        assert!(!is_explicitly_offline(
+            r#"<script>var other = {"status":"LIVE_STREAM_OFFLINE"};</script>"#
         ));
-        // No live-now flag at all → not live.
-        assert!(!is_live_now(r#"…some unrelated page…"#));
     }
 
     #[test]

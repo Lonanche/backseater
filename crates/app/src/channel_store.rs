@@ -303,9 +303,9 @@ pub struct ChannelModel {
     /// virtualized events panels store sequence numbers, not indices).
     pub events_base: u64,
     /// Mass-gift batches still expecting per-recipient events, keyed by
-    /// `(platform, gifter login)` → (the announcement's seq, gifts remaining).
-    /// See [`gift_group`].
-    pending_gifts: HashMap<(Platform, String), (u64, u32)>,
+    /// `(platform, gifter login)` → batch seq, gifts remaining, and last update
+    /// instant (pruned via TTL + cap in [`prune_side_tables`]). See [`gift_group`].
+    pending_gifts: HashMap<(Platform, String), PendingGift>,
     /// Keys of rows present, so a reconnect's refetched history can't duplicate a
     /// row already shown (deduped once here, not per view).
     row_keys: HashSet<u64>,
@@ -520,6 +520,15 @@ impl ChannelModel {
     }
 
     fn prune_side_tables(&mut self) {
+        let now = std::time::Instant::now();
+        if !self.pending_gifts.is_empty() {
+            prune_pending_gifts(
+                &mut self.pending_gifts,
+                now,
+                PENDING_GIFT_TTL,
+                MAX_PENDING_GIFTS,
+            );
+        }
         if self.struck_ids.is_empty()
             && self.struck_authors.is_empty()
             && self.suspicious_ids.is_empty()
@@ -551,7 +560,6 @@ impl ChannelModel {
             .iter()
             .map(|(p, name)| (*p, name.as_str()))
             .collect();
-        let now = std::time::Instant::now();
         prune_records(
             &mut self.struck_ids,
             now,
@@ -833,6 +841,7 @@ impl ChannelModel {
             &details,
             platform,
             self.events_base + self.events.len() as u64,
+            std::time::Instant::now(),
         );
         // The first grouped child marks its announcement, so the panel knows the
         // summary row is expandable without rescanning the buffer at render.
@@ -1338,24 +1347,7 @@ impl ChannelModel {
                 } = *ev;
                 let key = (platform, slot);
                 let changed = match activity {
-                    Some(mut act) => {
-                        if let bks_platform::StreamActivity::SharedChat(ref mut sc) = act
-                            && let Some(bks_platform::StreamActivity::SharedChat(prev)) =
-                                self.activities.get(&key)
-                        {
-                            for p in &mut sc.participants {
-                                if p.avatar_url.is_none()
-                                    && let Some(old) = prev
-                                        .participants
-                                        .iter()
-                                        .find(|o| o.broadcaster_id == p.broadcaster_id)
-                                {
-                                    p.avatar_url = old.avatar_url.clone();
-                                }
-                            }
-                        }
-                        self.activities.insert(key, act.clone()).as_ref() != Some(&act)
-                    }
+                    Some(act) => self.activities.insert(key, act.clone()).as_ref() != Some(&act),
                     None => self.activities.remove(&key).is_some(),
                 };
                 if changed {
@@ -1384,6 +1376,33 @@ impl ChannelModel {
 // Keep a short, bounded grace window for records arriving before their message.
 const RECORD_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 const MAX_PENDING_RECORDS: usize = 1024;
+const PENDING_GIFT_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+const MAX_PENDING_GIFTS: usize = 256;
+
+struct PendingGift {
+    seq: u64,
+    remaining: u32,
+    updated_at: std::time::Instant,
+}
+
+fn prune_pending_gifts(
+    pending: &mut HashMap<(Platform, String), PendingGift>,
+    now: std::time::Instant,
+    ttl: std::time::Duration,
+    cap: usize,
+) {
+    pending.retain(|_, entry| now.saturating_duration_since(entry.updated_at) < ttl);
+    if pending.len() > cap {
+        let mut by_age: Vec<_> = pending
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.updated_at))
+            .collect();
+        by_age.sort_unstable_by_key(|(_, at)| *at);
+        for (key, _) in by_age.into_iter().take(pending.len() - cap) {
+            pending.remove(&key);
+        }
+    }
+}
 
 fn prune_records<T>(
     maps: &mut HashMap<Platform, HashMap<String, (T, std::time::Instant)>>,
@@ -1643,10 +1662,11 @@ pub(crate) fn register_for_test(
 /// ungrouped; a batch that never completes (missed frames) leaves a stale
 /// pending entry that the gifter's next announcement replaces — harmless.
 fn gift_group(
-    pending: &mut HashMap<(Platform, String), (u64, u32)>,
+    pending: &mut HashMap<(Platform, String), PendingGift>,
     details: &bks_platform::EventDetails,
     platform: Platform,
     next_seq: u64,
+    now: std::time::Instant,
 ) -> Option<u64> {
     let gifter = details.gifter.clone()?;
     let key = (platform, gifter);
@@ -1654,16 +1674,24 @@ fn gift_group(
         // Even a count-1 batch registers: its one per-recipient event must
         // group under the announcement or both would show.
         if count > 0 {
-            pending.insert(key, (next_seq, count));
+            pending.insert(
+                key,
+                PendingGift {
+                    seq: next_seq,
+                    remaining: count,
+                    updated_at: now,
+                },
+            );
         }
         return None;
     }
     if details.recipient.is_some()
-        && let Some((seq, remaining)) = pending.get_mut(&key)
+        && let Some(entry) = pending.get_mut(&key)
     {
-        let group = Some(*seq);
-        *remaining -= 1;
-        if *remaining == 0 {
+        let group = Some(entry.seq);
+        entry.remaining -= 1;
+        entry.updated_at = now;
+        if entry.remaining == 0 {
             pending.remove(&key);
         }
         return group;
@@ -1863,39 +1891,53 @@ mod tests {
     fn gift_children_group_under_their_announcement() {
         let mut pending = HashMap::new();
         let p = Platform::Twitch;
-        assert_eq!(gift_group(&mut pending, &summary("rich", 2), p, 10), None);
+        let now = std::time::Instant::now();
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "a"), p, 11),
+            gift_group(&mut pending, &summary("rich", 2), p, 10, now),
+            None
+        );
+        assert_eq!(
+            gift_group(&mut pending, &child("rich", "a"), p, 11, now),
             Some(10)
         );
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "b"), p, 12),
+            gift_group(&mut pending, &child("rich", "b"), p, 12, now),
             Some(10)
         );
         // Batch exhausted: a later single gift from the same gifter is its own row.
-        assert_eq!(gift_group(&mut pending, &child("rich", "c"), p, 13), None);
+        assert_eq!(
+            gift_group(&mut pending, &child("rich", "c"), p, 13, now),
+            None
+        );
     }
 
     #[test]
     fn unrelated_gifters_and_platforms_do_not_group() {
         let mut pending = HashMap::new();
+        let now = std::time::Instant::now();
         assert_eq!(
-            gift_group(&mut pending, &summary("rich", 5), Platform::Twitch, 1),
+            gift_group(&mut pending, &summary("rich", 5), Platform::Twitch, 1, now),
             None
         );
         // Different gifter: no group.
         assert_eq!(
-            gift_group(&mut pending, &child("other", "a"), Platform::Twitch, 2),
+            gift_group(&mut pending, &child("other", "a"), Platform::Twitch, 2, now),
             None
         );
         // Same gifter, different platform: no group.
         assert_eq!(
-            gift_group(&mut pending, &child("rich", "a"), Platform::Kick, 3),
+            gift_group(&mut pending, &child("rich", "a"), Platform::Kick, 3, now),
             None
         );
         // Events without gift data never touch the map.
         assert_eq!(
-            gift_group(&mut pending, &EventDetails::default(), Platform::Twitch, 4),
+            gift_group(
+                &mut pending,
+                &EventDetails::default(),
+                Platform::Twitch,
+                4,
+                now,
+            ),
             None
         );
     }
@@ -1904,10 +1946,56 @@ mod tests {
     fn count_one_batch_still_groups_its_single_child() {
         let mut pending = HashMap::new();
         let p = Platform::Twitch;
+        let now = std::time::Instant::now();
         // Twitch sends "is gifting 1 sub" + one per-recipient event; the child
         // must fold under the announcement or both rows would show.
-        assert_eq!(gift_group(&mut pending, &summary("rich", 1), p, 1), None);
-        assert_eq!(gift_group(&mut pending, &child("rich", "a"), p, 2), Some(1));
+        assert_eq!(
+            gift_group(&mut pending, &summary("rich", 1), p, 1, now),
+            None
+        );
+        assert_eq!(
+            gift_group(&mut pending, &child("rich", "a"), p, 2, now),
+            Some(1)
+        );
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_gifts_prunes_stale_and_over_capacity_batches() {
+        let mut pending = HashMap::new();
+        let t0 = std::time::Instant::now();
+        gift_group(&mut pending, &summary("stale", 5), Platform::Twitch, 1, t0);
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        gift_group(&mut pending, &summary("fresh", 5), Platform::Twitch, 2, t1);
+        prune_pending_gifts(
+            &mut pending,
+            t0 + PENDING_GIFT_TTL,
+            PENDING_GIFT_TTL,
+            MAX_PENDING_GIFTS,
+        );
+        assert!(!pending.contains_key(&(Platform::Twitch, "stale".into())));
+        assert!(pending.contains_key(&(Platform::Twitch, "fresh".into())));
+
+        // Over-capacity eviction keeps the newest entries.
+        pending.clear();
+        for ix in 0..10u32 {
+            let at = t0 + std::time::Duration::from_secs(u64::from(ix));
+            gift_group(
+                &mut pending,
+                &summary(&format!("g{ix}"), 5),
+                Platform::Twitch,
+                u64::from(ix),
+                at,
+            );
+        }
+        prune_pending_gifts(
+            &mut pending,
+            t0 + std::time::Duration::from_secs(15),
+            PENDING_GIFT_TTL,
+            4,
+        );
+        assert_eq!(pending.len(), 4);
+        assert!(!pending.contains_key(&(Platform::Twitch, "g0".into())));
+        assert!(pending.contains_key(&(Platform::Twitch, "g9".into())));
     }
 }

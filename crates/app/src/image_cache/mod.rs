@@ -16,95 +16,55 @@
 //!    cache miss (no disk cache) and re-decodes — so a short eviction lifetime makes
 //!    emotes that scroll off and back churn the network and load slowly, and nothing
 //!    survives a restart. So we keep a persistent on-disk byte cache keyed by
-//!    URL hash and read disk-first: [`load_cached`] writes each
+//!    URL hash and read disk-first: [`fetch::load_cached`] writes each
 //!    fetched image to `<cache>/backseater-cache/images/<hash>` and, on a later miss,
 //!    decodes straight from those bytes — no network. So a first load this session
 //!    of a previously-seen emote, and any reload after eviction, is a fast local
 //!    read; only a truly first-ever sighting hits the network.
 //!
-//! Remote images are decoded by [`decode_frames`] (GIF/WebP-aware, mirroring gpui's
-//! own loader) with source byte, canvas, and animation work limits. Frames larger
-//! than the largest size we render are downscaled at decode time
-//! ([`max_decode_height`]). Decoded BGRA
-//! frames cost `w×h×4×frames` in heap *and* GPU atlas for as long as the image is
-//! resident — a 500×500 46-frame Kick GIF is 44 MB decoded for a ≤64px render;
-//! capped it's under 1 MB. (Freeing decoded frames after GPU upload
-//! isn't expressible in gpui's public API — the atlas is keyed by
-//! `RenderImage.id`, whose frames live behind the same `Arc` you must keep to
-//! paint — so the decode-time cap is the memory lever.)
+//! Remote images are decoded by [`decode::decode_frames`] (GIF/WebP-aware, mirroring
+//! gpui's own loader) with source byte, canvas, and animation work limits. Frames
+//! larger than the largest size we render are downscaled at decode time
+//! ([`decode::max_decode_height`]). Decoded BGRA frames cost `w×h×4×frames` in
+//! heap *and* GPU atlas for as long as the image is resident — a 500×500 46-frame
+//! Kick GIF is 44 MB decoded for a ≤64px render; capped it's under 1 MB.
 //!
-//! The cache is **app-wide** (one instance shared by every tab via [`shared`]), so an
-//! emote loaded in one tab is reused everywhere without re-fetching or re-decoding.
+//! The cache is **app-wide** (one instance shared by every tab via [`LruImageCache::shared`]),
+//! so an emote loaded in one tab is reused everywhere without re-fetching or re-decoding.
+
+mod decode;
+mod disk;
+mod fetch;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
 use futures::FutureExt;
 use gpui::{
     App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImgResourceLoader, RenderImage,
     Resource, Window, hash,
 };
 
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION: u32 = 4096;
-const MAX_FRAME_PIXELS: u64 = 4 * 1024 * 1024;
-const MAX_ANIMATION_PIXELS: u64 = 64 * 1024 * 1024;
-const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ANIMATION_FRAMES: usize = 512;
 /// Soft limit: images still used by a window are retained even above this budget.
 /// GPU atlas storage is additional to these decoded frame bytes.
 const DECODED_CACHE_BUDGET: usize = 256 * 1024 * 1024;
 const MEMORY_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
-fn load_semaphore() -> &'static async_lock::Semaphore {
-    static SEM: std::sync::OnceLock<async_lock::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| async_lock::Semaphore::new(32))
-}
-
-/// Max concurrent image downloads. Opening the picker renders hundreds of emotes
-/// at once; without a cap every uncached one fires an HTTP GET simultaneously and
-/// the CDN throttles them to a crawl (observed: a 44 KB emote taking 10 s because
-/// it was queued behind a flood). Browsers cap ~6 connections per host; we cap
-/// total in-flight downloads so a burst drains a few-at-a-time at full speed
-/// instead of all-at-once at a trickle. Acquired in [`fetch_bytes`].
-const MAX_CONCURRENT_FETCHES: usize = 32;
-
-/// The global download-concurrency limiter (see [`MAX_CONCURRENT_FETCHES`]).
-fn fetch_semaphore() -> &'static async_lock::Semaphore {
-    static SEM: std::sync::OnceLock<async_lock::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| async_lock::Semaphore::new(MAX_CONCURRENT_FETCHES))
-}
-
-/// Max concurrent image *decodes*. Decoding an animated emote unpacks every frame
-/// to BGRA (sync work on a background-pool thread); opening the picker makes
-/// dozens of emotes visible at once, and uncapped that queues them all
-/// simultaneously — saturating every core for seconds (the "open the picker" CPU
-/// spike). A small cap does the same total work while leaving cores free for the
-/// UI; emotes fill in progressively instead of all-at-once-after-a-freeze.
-/// Pinned to 1: fast-scrolling the picker with always-animated cells decodes
-/// every scrolled-past emote's full animation, and this bounds that churn to a
-/// single core (~9% on a 12-thread CPU vs ~18% at 2, ~30% at 4). Posters have a
-/// separate single-decode allowance so thumbnails can progress during animations.
-const MAX_CONCURRENT_DECODES: usize = 1;
-
-/// The global decode-concurrency limiter (see [`MAX_CONCURRENT_DECODES`]).
-fn decode_semaphore() -> &'static async_lock::Semaphore {
-    static SEM: std::sync::OnceLock<async_lock::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| async_lock::Semaphore::new(MAX_CONCURRENT_DECODES))
-}
-
-fn poster_decode_semaphore() -> &'static async_lock::Semaphore {
-    static SEM: std::sync::OnceLock<async_lock::Semaphore> = std::sync::OnceLock::new();
-    SEM.get_or_init(|| async_lock::Semaphore::new(1))
-}
-
 /// How long to wait before retrying an image whose load failed, so a permanently
 /// broken image (undecodable format, dead CDN) doesn't re-fetch every single frame
 /// while still on screen, but a transient failure recovers on its own shortly.
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
+
+/// Pseudo-scheme marking a **poster** load: fetch/disk-cache the real URL's bytes
+/// exactly like a normal load (same disk file — the compressed bytes are shared),
+/// but decode **only the first frame**. Decoding an animated emote's full frame
+/// set is what dominated CPU while fast-scrolling the picker (the thumbnails are
+/// static, yet every scrolled-past emote paid the whole-animation decode); a
+/// poster can display before the full animation finishes decoding. Both entries
+/// share their in-flight compressed bytes through `fetch::image_bytes`.
+pub(crate) const POSTER_PREFIX: &str = "poster://";
 
 /// Loading or loaded image stored inside a [`Slot`].
 enum CachedImage {
@@ -300,7 +260,7 @@ impl LruImageCache {
             let cache = Self::new(lifetime, cx);
             cx.set_global(GlobalImageCache(cache.clone()));
             // One startup prune of the on-disk byte cache (age-based GC).
-            crate::bridge::runtime().spawn_blocking(prune_disk_cache);
+            crate::bridge::runtime().spawn_blocking(disk::prune_disk_cache);
             let weak = cache.downgrade();
             cx.spawn(async move |cx| {
                 loop {
@@ -412,574 +372,31 @@ fn drop_slot(slot: Slot, window: Option<&mut Window>, cx: &mut App) {
     }
 }
 
-/// Deterministic 128-bit FNV-1a hash of a URL so disk-cache filenames remain
-/// stable across compiler and GPUI upgrades.
-fn stable_url_hash(url: &str) -> u128 {
-    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
-    const PRIME: u128 = 0x0000000001000000000000000000013b;
-    let mut h = OFFSET_BASIS;
-    for &b in url.as_bytes() {
-        h ^= u128::from(b);
-        h = h.wrapping_mul(PRIME);
-    }
-    h
-}
-
-/// The on-disk cache file for `url` (`<cache>/backseater-cache/images/<hex hash>`), or
-/// `None` if the cache dir can't be created.
-fn cache_file(url: &str) -> Option<PathBuf> {
-    let dir = bks_auth::store::image_cache_dir().ok()?;
-    Some(dir.join(format!("{:032x}", stable_url_hash(url))))
-}
-
-/// Pseudo-scheme marking a **poster** load: fetch/disk-cache the real URL's bytes
-/// exactly like a normal load (same disk file — the compressed bytes are shared),
-/// but decode **only the first frame**. Decoding an animated emote's full frame
-/// set is what dominated CPU while fast-scrolling the picker (the thumbnails are
-/// static, yet every scrolled-past emote paid the whole-animation decode); a
-/// poster can display before the full animation finishes decoding. Both entries
-/// share their in-flight compressed bytes through `image_bytes`.
-pub(crate) const POSTER_PREFIX: &str = "poster://";
-
-/// Frames taller than this (device px) are downscaled at decode time, preserving
-/// aspect ratio. The cap is the largest size we ever render an image from this
-/// cache — the emote popup / tooltip preview (≤72 logical px) — times the display
-/// scale. 7TV/BTTV/FFZ emotes are already fetched at 1x/2x (≤64px tall) and pass
-/// through untouched; this exists for sources with no small variant (Kick's
-/// `fullsize`-only emote CDN, legacy 4x files in the disk cache), whose decoded
-/// BGRA frames (`w×h×4×frames`, held in heap + GPU atlas while resident) would
-/// otherwise be tens of MB *each*.
-fn max_decode_height() -> u32 {
-    80 * bks_core::preferred_scale() as u32
-}
-
-/// Caps height at [`max_decode_height`] and width at eight times that, preserving
-/// ordinary wide emotes while bounding extreme aspect ratios. Keeps aspect, then
-/// swizzles RGBA→BGRA like gpui's own loader. Every decoded frame passes through
-/// here exactly once.
-fn finish_frame(frame: image::Frame) -> image::Frame {
-    let cap = max_decode_height();
-    let width_cap = cap * 8;
-    let delay = frame.delay();
-    let mut buf = frame.into_buffer();
-    let (w, h) = buf.dimensions();
-    if w > width_cap || h > cap {
-        let scale = (width_cap as f64 / w as f64).min(cap as f64 / h as f64);
-        let new_w = ((w as f64 * scale) as u32).max(1);
-        let new_h = ((h as f64 * scale) as u32).max(1);
-        buf = image::imageops::resize(&buf, new_w, new_h, image::imageops::FilterType::Triangle);
-    }
-    for px in buf.as_chunks_mut::<4>().0 {
-        px.swap(0, 2); // RGBA -> BGRA
-    }
-    image::Frame::from_parts(buf, 0, 0, delay)
-}
-
-/// Shorthand for wrapping an [`image::ImageError`] the way gpui's loader does.
-fn image_err(err: image::ImageError) -> ImageCacheError {
-    ImageCacheError::Image(Arc::new(err))
-}
-
-fn image_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    limits
-}
-
-fn check_decoder(decoder: &mut impl image::ImageDecoder) -> anyhow::Result<()> {
-    let (w, h) = decoder.dimensions();
-    anyhow::ensure!(
-        u64::from(w) * u64::from(h) <= MAX_FRAME_PIXELS,
-        "image has too many pixels"
-    );
-    decoder.set_limits(image_limits())?;
-    Ok(())
-}
-
-fn decode_static(bytes: &[u8]) -> Result<image::RgbaImage, ImageCacheError> {
-    check_image_size(bytes.len())?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(anyhow::Error::from)?;
-    reader.limits(image_limits());
-    let mut decoder = reader.into_decoder().map_err(image_err)?;
-    check_decoder(&mut decoder)?;
-    Ok(image::DynamicImage::from_decoder(decoder)
-        .map_err(image_err)?
-        .into_rgba8())
-}
-
-/// Decodes `bytes` into a [`RenderImage`] — animated GIF/WebP yield all frames,
-/// everything else one. Mirrors gpui's `ImageAssetLoader` (skip individually
-/// corrupt animation frames, error only when *all* fail), plus the
-/// [`finish_frame`] downscale. `label` is only for log context.
-fn decode_frames(bytes: &[u8], label: &str) -> Result<Arc<RenderImage>, ImageCacheError> {
-    use image::codecs::gif::GifDecoder;
-    use image::codecs::webp::WebPDecoder;
-    use image::{AnimationDecoder, ImageFormat};
-    use std::io::Cursor;
-
-    check_image_size(bytes.len())?;
-    let format = image::guess_format(bytes).map_err(image_err)?;
-    let frames: Vec<image::Frame> = match format {
-        ImageFormat::Gif => {
-            let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
-            check_decoder(&mut decoder)?;
-            collect_animation_frames(decoder.into_frames(), label)?
-        }
-        ImageFormat::WebP => {
-            let mut decoder = WebPDecoder::new(Cursor::new(bytes)).map_err(image_err)?;
-            check_decoder(&mut decoder)?;
-            if decoder.has_animation() {
-                let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-                collect_animation_frames(decoder.into_frames(), label)?
-            } else {
-                let rgba = image::DynamicImage::from_decoder(decoder)
-                    .map_err(image_err)?
-                    .into_rgba8();
-                vec![finish_frame(image::Frame::new(rgba))]
-            }
-        }
-        _ => {
-            let rgba = decode_static(bytes)?;
-            vec![finish_frame(image::Frame::new(rgba))]
-        }
-    };
-    Ok(Arc::new(RenderImage::new(frames)))
-}
-
-/// Collects an animation's frames, skipping individually corrupt ones (some CDN
-/// GIFs have a bad trailing frame). Over-budget animations become static posters;
-/// errors only if none decode.
-fn collect_animation_frames(
-    frames: image::Frames<'_>,
-    label: &str,
-) -> Result<Vec<image::Frame>, ImageCacheError> {
-    let mut out = Vec::new();
-    let mut decoded_bytes = 0usize;
-    let mut decoded_pixels = 0u64;
-    for (index, frame) in frames.enumerate() {
-        if index >= MAX_ANIMATION_FRAMES {
-            out.truncate(1);
-            break;
-        }
-        match frame {
-            Ok(frame) => {
-                let (w, h) = frame.buffer().dimensions();
-                decoded_pixels += u64::from(w) * u64::from(h);
-                if decoded_pixels > MAX_ANIMATION_PIXELS {
-                    out.truncate(1);
-                    break;
-                }
-                let frame = finish_frame(frame);
-                decoded_bytes += frame.buffer().as_raw().len();
-                if decoded_bytes > MAX_DECODED_BYTES {
-                    out.truncate(1);
-                    break;
-                }
-                out.push(frame);
-            }
-            Err(err) => {
-                tracing::debug!("image: skipping corrupt animation frame in {label}: {err}")
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(anyhow::anyhow!("animation could not be decoded: all frames failed").into());
-    }
-    Ok(out)
-}
-
-/// Decodes only the first frame of `bytes` into a single-frame [`RenderImage`]
-/// (downscaled + swizzled like every frame), with the same source limits.
-fn decode_poster(bytes: &[u8]) -> Result<Arc<RenderImage>, ImageCacheError> {
-    let rgba = decode_static(bytes)?;
-    let frame = finish_frame(image::Frame::new(rgba));
-    Ok(Arc::new(RenderImage::new(vec![frame])))
-}
-
-/// Resolves a `poster://` load: bytes from the shared disk cache (or the network,
-/// written through for the full-decode path to reuse), then a first-frame-only
-/// decode, under the same resource limits as animation loads.
-async fn load_poster(
-    url: String,
-    cache: Option<PathBuf>,
-) -> Result<Arc<RenderImage>, ImageCacheError> {
-    let _load = load_semaphore().acquire().await;
-    let bytes = image_bytes(&url, cache.clone()).await?;
-    let _permit = poster_decode_semaphore().acquire().await;
-    let result = decode_poster(&bytes);
-    if result.is_err()
-        && let Some(path) = cache
-    {
-        crate::bridge::runtime().spawn_blocking(move || {
-            let _ = std::fs::remove_file(path);
-        });
-    }
-    result
-}
-
-/// How long an unused file survives in the on-disk cache. Without a prune the
-/// directory grows forever (every emote ever seen, across all sessions); mtime
-/// is refreshed at most once per day on disk hits ([`touch`]), so this is time
-/// since last *use*.
-const DISK_CACHE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
-/// Maximum total size of the on-disk image cache (oldest-used files are evicted
-/// first on startup when exceeded).
-const DISK_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
-/// Minimum elapsed age before bumping a disk-cache entry's mtime, avoiding a
-/// metadata write on every hot cache hit.
-const TOUCH_MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Leftover `.tmp` files older than this are swept at startup.
-const TMP_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-
-/// Best-effort mtime bump so the prune sees this file as recently used.
-fn touch(path: &std::path::Path) {
-    let now = std::time::SystemTime::now();
-    if let Ok(meta) = std::fs::metadata(path)
-        && let Ok(mtime) = meta.modified()
-        && now
-            .duration_since(mtime)
-            .is_ok_and(|age| age < TOUCH_MIN_AGE)
-    {
-        return;
-    }
-    if let Ok(f) = std::fs::OpenOptions::new().append(true).open(path) {
-        let _ = f.set_modified(now);
-    }
-}
-
-/// Deletes cache files not used (mtime) within `max_age`, orphaned `.tmp` files
-/// older than `TMP_MAX_AGE`, and oldest-mtime files when total bytes exceed
-/// `max_bytes`.
-fn prune_disk_cache_dir(
-    dir: &std::path::Path,
-    now: std::time::SystemTime,
-    max_age: Duration,
-    max_bytes: u64,
-) -> u32 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut removed = 0u32;
-    let mut survivors: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        let age = now.duration_since(mtime).unwrap_or_default();
-        let is_tmp = path.extension().is_some_and(|ext| ext == "tmp");
-        let stale = if is_tmp {
-            age > TMP_MAX_AGE
-        } else {
-            age > max_age
-        };
-        if stale {
-            if std::fs::remove_file(&path).is_ok() {
-                removed += 1;
-            }
-            continue;
-        }
-        let len = meta.len();
-        total_bytes = total_bytes.saturating_add(len);
-        survivors.push((path, len, mtime));
-    }
-
-    if total_bytes > max_bytes {
-        survivors.sort_unstable_by_key(|(_, _, mtime)| *mtime);
-        for (path, len, _) in survivors {
-            if total_bytes <= max_bytes {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total_bytes = total_bytes.saturating_sub(len);
-                removed += 1;
-            }
-        }
-    }
-
-    removed
-}
-
-/// Deletes stale or over-quota files in the on-disk cache. Run once at startup
-/// on the tokio blocking pool — it's pure filesystem work.
-fn prune_disk_cache() {
-    let Ok(dir) = bks_auth::store::image_cache_dir() else {
-        return;
-    };
-    let removed = prune_disk_cache_dir(
-        &dir,
-        std::time::SystemTime::now(),
-        DISK_CACHE_MAX_AGE,
-        DISK_CACHE_MAX_BYTES,
-    );
-    if removed > 0 {
-        tracing::info!("image cache: pruned {removed} disk files");
-    }
-}
-
-/// Resolves a URL into a [`RenderImage`], reading from the on-disk byte cache when
-/// present and only hitting the network on a disk miss (writing the bytes through
-/// for next time). Decoding is ours ([`decode_frames`]: gpui's logic + the
-/// downscale cap), runs on the background executor this future is spawned on, and
-/// holds a decode-semaphore permit so a picker burst can't saturate every core.
-async fn load_cached(
-    url: String,
-    cache: Option<PathBuf>,
-) -> Result<Arc<RenderImage>, ImageCacheError> {
-    let _load = load_semaphore().acquire().await;
-    let bytes = image_bytes(&url, cache.clone()).await?;
-    let _permit = decode_semaphore().acquire().await;
-    let result = decode_frames(&bytes, &url);
-    if result.is_err()
-        && let Some(path) = cache
-    {
-        crate::bridge::runtime().spawn_blocking(move || {
-            let _ = std::fs::remove_file(path);
-        });
-    }
-    result.inspect_err(|err| tracing::warn!("image: decode failed for {url} ({err:#})"))
-}
-
-type ByteFuture = futures::future::BoxFuture<'static, Result<Arc<Vec<u8>>, Arc<str>>>;
-
-/// Poster and animation entries share one disk read/download for the real URL.
-/// Weak futures neither retain compressed bytes nor keep abandoned downloads alive.
-async fn image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Arc<Vec<u8>>> {
-    static PENDING: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<String, futures::future::WeakShared<ByteFuture>>>,
-    > = std::sync::OnceLock::new();
-    let pending = PENDING.get_or_init(Default::default);
-    let future = {
-        let mut pending = pending.lock().unwrap();
-        pending.retain(|_, task| task.upgrade().is_some());
-        if let Some(task) = pending.get(url).and_then(|task| task.upgrade()) {
-            task
-        } else {
-            let key = url.to_string();
-            let url = key.clone();
-            let task: ByteFuture = async move {
-                read_image_bytes(&url, cache)
-                    .await
-                    .map(Arc::new)
-                    .map_err(|err| Arc::<str>::from(format!("{err:#}")))
-            }
-            .boxed();
-            let task = task.shared();
-            pending.insert(key, task.downgrade().expect("unpolled future"));
-            task
-        }
-    };
-    future.await.map_err(|err| anyhow::anyhow!("{err}"))
-}
-
-async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Vec<u8>> {
-    if let Some(path) = cache.clone() {
-        let url_owned = url.to_string();
-        let disk_hit = crate::bridge::runtime()
-            .spawn_blocking(move || -> Option<Vec<u8>> {
-                if !path.exists() {
-                    return None;
-                }
-                match read_cached_bytes(&path) {
-                    Ok(bytes) => {
-                        touch(&path);
-                        Some(bytes)
-                    }
-                    Err(err) => {
-                        tracing::warn!("image: disk read failed for {url_owned}: {err:#}");
-                        let _ = std::fs::remove_file(&path);
-                        None
-                    }
-                }
-            })
-            .await
-            .ok()
-            .flatten();
-        if let Some(bytes) = disk_hit {
-            return Ok(bytes);
-        }
-    }
-    let bytes = fetch_bytes(url).await?;
-    if let Some(path) = cache {
-        let bytes_for_disk = bytes.clone();
-        let url_owned = url.to_string();
-        if let Ok(Err(err)) = crate::bridge::runtime()
-            .spawn_blocking(move || write_cache_file_atomic(&path, &bytes_for_disk))
-            .await
-        {
-            tracing::warn!("image: disk write failed for {url_owned}: {err:#}");
-        }
-    }
-    Ok(bytes)
-}
-
-/// Writes a disk-cache entry via a sibling temp file + rename so concurrent
-/// readers never observe a half-written/truncated file.
-fn write_cache_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(format!(".{}.{}.tmp", std::process::id(), seq));
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, bytes)?;
-    match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            // On Windows, `rename` may fail if another reader/writer holds the
-            // target; clean up our temp file so it never lingers.
-            let _ = std::fs::remove_file(&tmp);
-            Ok(())
-        }
-    }
-}
-
-/// One shared `reqwest::Client` for image downloads, with connection pooling +
-/// HTTP/2. Driven on [`crate::bridge::runtime`] (multi-threaded), NOT gpui's
-/// `reqwest_client` — that one pins all requests to a single tokio worker thread,
-/// which throttled emote downloads to ~10–50 KB/s under a picker burst.
-fn image_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .use_rustls_tls()
-            .user_agent("backseater/0.1")
-            // Validate every redirect hop so a public CDN URL cannot 302 to
-            // loopback, link-local, or private network addresses.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    return attempt.error("too many image redirects");
-                }
-                if let Err(err) = validate_remote_image_url(attempt.url().as_str()) {
-                    return attempt.error(err);
-                }
-                attempt.follow()
-            }))
-            // Timeouts, since reqwest's default has none: a hung download would
-            // otherwise hold one of the MAX_CONCURRENT_FETCHES permits forever —
-            // 32 hung fetches and all image loading stops for the session.
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .expect("building image http client")
-    })
-}
-
-fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    !ip.is_loopback()
-        && !ip.is_private()
-        && !ip.is_link_local()
-        && !ip.is_unspecified()
-        && !ip.is_broadcast()
-}
-
-fn validate_image_host(parsed: &reqwest::Url) -> anyhow::Result<()> {
-    match parsed.host() {
-        Some(gpui::http_client::Host::Domain(host)) => {
-            let h = host.to_ascii_lowercase();
-            anyhow::ensure!(
-                h != "localhost" && !h.ends_with(".localhost"),
-                "refusing loopback image host"
-            );
-        }
-        Some(gpui::http_client::Host::Ipv4(ip)) => {
-            anyhow::ensure!(is_public_ipv4(ip), "refusing non-public IPv4 image host");
-        }
-        Some(gpui::http_client::Host::Ipv6(ip)) => {
-            anyhow::ensure!(
-                !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_unique_local()
-                    && !ip.is_unicast_link_local()
-                    && ip.to_ipv4_mapped().is_none_or(is_public_ipv4),
-                "refusing non-public IPv6 image host"
-            );
-        }
-        None => anyhow::bail!("image url missing host"),
-    }
-    Ok(())
-}
-
-/// Defense-in-depth URL validation for remote image fetches: allows only
-/// HTTP(S) without embedded credentials and blocks loopback / private /
-/// link-local targets in production.
-fn validate_remote_image_url(url: &str) -> anyhow::Result<()> {
-    let parsed = reqwest::Url::parse(url).context("invalid image url")?;
-    anyhow::ensure!(
-        matches!(parsed.scheme(), "http" | "https"),
-        "unsupported image scheme: {}",
-        parsed.scheme()
-    );
-    anyhow::ensure!(
-        parsed.username().is_empty() && parsed.password().is_none(),
-        "image url must not contain credentials"
-    );
-    #[cfg(not(test))]
-    validate_image_host(&parsed)?;
-    Ok(())
-}
-
-/// Fetches the raw bytes of `url` on our own multi-threaded runtime + pooled
-/// client, holding a concurrency permit (see [`MAX_CONCURRENT_FETCHES`]). The work
-/// runs on `bridge::runtime()`; the result is handed back to the gpui-executor
-/// caller over a oneshot channel.
-async fn fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
-    validate_remote_image_url(url)?;
-    let url = url.to_string();
+/// Runs a remote image load (disk lookup → HTTP fetch → disk write → blocking
+/// decode) entirely on [`crate::bridge::runtime`] and hands the finished
+/// [`RenderImage`] back to GPUI once over a single `oneshot`. Dropping the
+/// returned GPUI `Task` cancels the Tokio work via `tx.closed()`.
+fn spawn_remote_load<F>(
+    fut: F,
+    cx: &App,
+) -> futures::future::Shared<gpui::Task<Result<Arc<RenderImage>, ImageCacheError>>>
+where
+    F: Future<Output = Result<Arc<RenderImage>, ImageCacheError>> + Send + 'static,
+{
     let (mut tx, rx) = tokio::sync::oneshot::channel();
     crate::bridge::runtime().spawn(async move {
-        let download = async {
-            let _permit = fetch_semaphore().acquire().await;
-            let resp = image_client().get(&url).send().await?;
-            read_response_bytes(resp).await
-        };
         let result = tokio::select! {
             _ = tx.closed() => return,
-            result = download => result,
+            result = fut => result,
         };
         let _ = tx.send(result);
     });
-    rx.await.context("image download task dropped")?
-}
-
-fn check_image_size(size: usize) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        size <= MAX_IMAGE_BYTES,
-        "image file exceeds {MAX_IMAGE_BYTES} bytes"
-    );
-    Ok(())
-}
-
-fn read_cached_bytes(path: &std::path::Path) -> anyhow::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(MAX_IMAGE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    check_image_size(bytes.len())?;
-    Ok(bytes)
-}
-
-async fn read_response_bytes(mut response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(response.status().is_success(), "http {}", response.status());
-    if let Some(length) = response.content_length() {
-        anyhow::ensure!(length <= MAX_IMAGE_BYTES as u64, "image response too large");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        check_image_size(bytes.len().saturating_add(chunk.len()))?;
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    cx.background_executor()
+        .spawn(async move {
+            rx.await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("image load task dropped").into()))
+        })
+        .shared()
 }
 
 pub(crate) type LoadedImage = (Arc<RenderImage>, Option<Arc<FrameTimeline>>);
@@ -999,7 +416,6 @@ impl LruImageCache {
         let now = Instant::now();
 
         if let Some(entry) = self.entries.get_mut(&hash) {
-            entry.mark_used(hash, now, window, cx);
             match &mut entry.slot {
                 Slot::Image(item) => match item.get() {
                     // A failed load must NOT stay cached: a transient network blip or
@@ -1015,6 +431,7 @@ impl LruImageCache {
                     }
                     Some(Ok(image)) => {
                         entry.waiters.clear();
+                        entry.mark_used(hash, now, window, cx);
                         let added = entry.account_image(&image);
                         let timeline = entry.timeline.clone();
                         self.decoded_bytes += added;
@@ -1024,15 +441,19 @@ impl LruImageCache {
                         return Some(Ok((image, timeline)));
                     }
                     None => {
+                        let loading_task = match item {
+                            CachedImage::Loading(task) => Some(task.clone()),
+                            CachedImage::Loaded(_) => None,
+                        };
+                        entry.mark_used(hash, now, window, cx);
                         // A second view/window hit an in-flight load: register
                         // its view for notification on completion so cached
                         // views (LogView, EmoteCell, popouts) don't stay blank.
-                        if let CachedImage::Loading(task) = item {
+                        if let Some(task) = loading_task {
                             let entity = window.current_view();
                             let waiter = (window.window_handle().window_id(), entity);
                             if !entry.waiters.contains(&waiter) {
                                 entry.waiters.push(waiter);
-                                let task = task.clone();
                                 window
                                     .spawn(cx, async move |cx| {
                                         _ = task.await;
@@ -1048,6 +469,7 @@ impl LruImageCache {
                 // (without re-spawning a fetch every frame).
                 Slot::Failed(at) => {
                     if now.duration_since(*at) < FAILED_RETRY_COOLDOWN {
+                        entry.mark_used(hash, now, window, cx);
                         return None;
                     }
                     self.entries.remove(&hash); // cooldown over → fall through to retry
@@ -1066,15 +488,13 @@ impl LruImageCache {
             // prefix), so the cell's full animation is a separate entry.
             Resource::Uri(uri) if uri.starts_with(POSTER_PREFIX) => {
                 let url = uri[POSTER_PREFIX.len()..].to_string();
-                let file = cache_file(&url);
-                let fut = load_poster(url, file);
-                cx.background_executor().spawn(fut).shared()
+                let file = disk::cache_file(&url);
+                spawn_remote_load(fetch::load_poster(url, file), cx)
             }
             Resource::Uri(uri) => {
                 let url = uri.to_string();
-                let file = cache_file(&url);
-                let fut = load_cached(url, file);
-                cx.background_executor().spawn(fut).shared()
+                let file = disk::cache_file(&url);
+                spawn_remote_load(fetch::load_cached(url, file), cx)
             }
             other => {
                 let fut = <ImgResourceLoader as Asset>::load(other.clone(), cx);
@@ -1131,6 +551,14 @@ pub(crate) fn load_animated_image(
 
 #[cfg(test)]
 mod tests {
+    use super::decode::{
+        MAX_ANIMATION_FRAMES, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, decode_frames, decode_poster,
+        finish_frame, max_decode_height,
+    };
+    use super::disk::{prune_disk_cache_dir, read_cached_bytes, stable_url_hash};
+    use super::fetch::{
+        load_cached, load_poster, read_response_bytes, test_decode_semaphore, validate_image_host,
+    };
     use super::*;
     use gpui::{IntoElement, ParentElement, Render, Styled, TestAppContext};
 
@@ -1543,6 +971,63 @@ mod tests {
         assert_eq!(poster.unwrap().frame_count(), 1);
         assert_eq!(animation.unwrap().frame_count(), 2);
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn downloads_pipeline_while_decode_semaphore_is_saturated() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bytes = gif(4, 4, 2);
+        let served = Arc::new(tokio::sync::Notify::new());
+        let served_tx = served.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 2048];
+                let mut read = 0;
+                while !req[..read].ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut req[read..]).await.unwrap();
+                    assert!(n > 0);
+                    read += n;
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&bytes).await.unwrap();
+                served_tx.notify_one();
+            }
+        });
+
+        // Saturate the single-permit animation decoder.
+        let decode_permit = test_decode_semaphore().acquire().await;
+
+        // A queued `load_cached` must still complete its HTTP download while the
+        // decoder is busy, and a poster load must finish end-to-end immediately.
+        let url_anim = format!("http://{addr}/anim.gif");
+        let url_poster = format!("http://{addr}/poster.gif");
+        let anim_task = tokio::spawn(load_cached(url_anim, None));
+        tokio::time::timeout(Duration::from_secs(5), served.notified())
+            .await
+            .expect("HTTP download should not wait on decode_semaphore");
+
+        let poster = tokio::time::timeout(Duration::from_secs(5), load_poster(url_poster, None))
+            .await
+            .expect("poster load should complete while animation decode is busy")
+            .unwrap();
+        assert_eq!(poster.frame_count(), 1);
+
+        // Releasing the decode permit lets the already-downloaded animation finish.
+        drop(decode_permit);
+        let anim = tokio::time::timeout(Duration::from_secs(5), anim_task)
+            .await
+            .expect("animation decode finishes once permit is released")
+            .unwrap()
+            .unwrap();
+        assert_eq!(anim.frame_count(), 2);
         server.abort();
     }
 

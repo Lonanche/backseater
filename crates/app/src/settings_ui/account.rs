@@ -204,8 +204,7 @@ impl SettingsView {
         let choice = self.twitch_perm_choice;
         self.twitch_perm_open = false;
         self.with_app(cx, |app, cx| {
-            app.settings.twitch_login_scopes = Some(choice);
-            app.save_settings(cx);
+            app.set_twitch_login_scopes(choice, cx);
             if let Some(controller) = app.active_controller(cx) {
                 controller.twitch_login(choice);
             }

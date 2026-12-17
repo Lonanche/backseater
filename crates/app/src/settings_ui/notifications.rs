@@ -1,5 +1,4 @@
 use super::*;
-use gpui_component::switch::Switch;
 
 use crate::settings::{SoundKind, ToastSettings};
 
@@ -146,19 +145,17 @@ impl SettingsView {
     /// Highlights setting for toggling the global session-only Whispers tab.
     pub(super) fn whispers_tab_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         setting_card()
-            .child(setting_row(
+            .child(switch_row(
+                "show-whispers-tab",
                 "Whispers tab",
                 Some(
                     "Show a global session-only Whispers tab when logged in with \
                      Whispers permission (Twitch exposes no whisper history API).",
                 ),
-                Switch::new("show-whispers-tab")
-                    .small()
-                    .checked(self.settings.whispers_tab)
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        this.with_app(cx, |app, cx| app.set_whispers_tab(*checked, cx));
-                    }))
-                    .into_any_element(),
+                self.settings.whispers_tab,
+                cx.listener(|this, checked: &bool, _, cx| {
+                    this.with_app(cx, |app, cx| app.set_whispers_tab(*checked, cx));
+                }),
             ))
             .into_any_element()
     }
@@ -181,70 +178,60 @@ impl SettingsView {
             )
             .child(
                 setting_card()
-                    .child(setting_row(
+                    .child(switch_row(
+                        "toast-master",
                         "Enable desktop notifications",
                         None,
-                        Switch::new("toast-master")
-                            .small()
-                            .checked(toasts.enabled)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                let v = *checked;
-                                this.update_toast_settings(cx, |t| t.enabled = v);
-                            }))
-                            .into_any_element(),
+                        toasts.enabled,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.update_toast_settings(cx, |t| t.enabled = v);
+                        }),
                     ))
                     .when(toasts.enabled, |card| {
                         card.child(card_divider())
-                            .child(setting_row(
+                            .child(switch_row(
+                                "toast-mentions",
                                 "Mentions",
                                 None,
-                                Switch::new("toast-mentions")
-                                    .small()
-                                    .checked(toasts.mentions)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        let v = *checked;
-                                        this.update_toast_settings(cx, |t| t.mentions = v);
-                                    }))
-                                    .into_any_element(),
+                                toasts.mentions,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.update_toast_settings(cx, |t| t.mentions = v);
+                                }),
                             ))
                             .child(card_divider())
-                            .child(setting_row(
+                            .child(switch_row(
+                                "toast-golive",
                                 "Channel went live",
                                 None,
-                                Switch::new("toast-golive")
-                                    .small()
-                                    .checked(toasts.go_live)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        let v = *checked;
-                                        this.update_toast_settings(cx, |t| t.go_live = v);
-                                    }))
-                                    .into_any_element(),
+                                toasts.go_live,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.update_toast_settings(cx, |t| t.go_live = v);
+                                }),
                             ))
                             .child(card_divider())
-                            .child(setting_row(
+                            .child(switch_row(
+                                "toast-whispers",
                                 "Whispers",
                                 None,
-                                Switch::new("toast-whispers")
-                                    .small()
-                                    .checked(toasts.whispers)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        let v = *checked;
-                                        this.update_toast_settings(cx, |t| t.whispers = v);
-                                    }))
-                                    .into_any_element(),
+                                toasts.whispers,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.update_toast_settings(cx, |t| t.whispers = v);
+                                }),
                             ))
                             .child(card_divider())
-                            .child(setting_row(
+                            .child(switch_row(
+                                "toast-automod",
                                 "AutoMod holds",
                                 None,
-                                Switch::new("toast-automod")
-                                    .small()
-                                    .checked(toasts.automod)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        let v = *checked;
-                                        this.update_toast_settings(cx, |t| t.automod = v);
-                                    }))
-                                    .into_any_element(),
+                                toasts.automod,
+                                cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.update_toast_settings(cx, |t| t.automod = v);
+                                }),
                             ))
                     }),
             )
@@ -259,28 +246,24 @@ impl SettingsView {
             .child(section_title("Alert Sounds"))
             .child(
                 setting_card()
-                    .child(setting_row(
+                    .child(switch_row(
+                        "whisper-sound",
                         "Play a sound on whisper",
                         None,
-                        Switch::new("whisper-sound")
-                            .small()
-                            .checked(self.settings.whisper_sound)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_whisper_sound(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.whisper_sound,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_whisper_sound(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
-                    .child(setting_row(
+                    .child(switch_row(
+                        "automod-sound",
                         "Play a sound on AutoMod hold",
                         None,
-                        Switch::new("automod-sound")
-                            .small()
-                            .checked(self.settings.automod_sound)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.with_app(cx, |app, cx| app.set_automod_sound(*checked, cx));
-                            }))
-                            .into_any_element(),
+                        self.settings.automod_sound,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.with_app(cx, |app, cx| app.set_automod_sound(*checked, cx));
+                        }),
                     ))
                     .child(card_divider())
                     .child(self.sound_row("mention", "Mentions", SoundKind::Mention, cx))

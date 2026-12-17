@@ -9,6 +9,6 @@ rust-version.workspace = true
 bks-core.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 serde.workspace = true
 chrono.workspace = true

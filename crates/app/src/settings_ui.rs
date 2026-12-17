@@ -16,7 +16,7 @@ mod notifications;
 mod tab_settings;
 mod terms;
 mod themes;
-mod widgets;
+pub(crate) mod widgets;
 
 #[cfg(test)]
 mod tests;
@@ -266,6 +266,8 @@ pub(super) struct SettingsView {
     app: WeakEntity<BackseaterApp>,
     _app_subscription: Subscription,
     snapshot_dirty: bool,
+    snapshot_rev: u64,
+    synced_selects_rev: u64,
     panel: Panel,
     tab_id: Option<u64>,
     settings: Settings,
@@ -285,16 +287,19 @@ pub(super) struct SettingsView {
     /// The custom theme whose delete button was clicked once and awaits the
     /// confirming second click.
     confirm_delete_theme: Option<String>,
-    settings_font: Entity<FontCombobox>,
-    _settings_font_sub: Subscription,
+    /// Lazily populated on the first Appearance render so opening Settings or
+    /// Tab Settings doesn't enumerate and sort every installed OS font up front.
+    font_combobox: Option<Entity<FontCombobox>>,
+    _settings_font_sub: Option<Subscription>,
     settings_chat_modes: Entity<SettingSelect>,
     settings_streamer: Entity<SettingSelect>,
     settings_mod_mode: Entity<SettingSelect>,
     settings_link_preview: Entity<SettingSelect>,
     _settings_select_subs: Vec<Subscription>,
-    settings_theme_name: Entity<InputState>,
-    settings_theme_pickers: Vec<Entity<gpui_component::color_picker::ColorPickerState>>,
-    _settings_theme_subs: Vec<Subscription>,
+    /// Lazily populated when the Themes category renders a draft or an edit
+    /// starts; reused in place when switching drafts so the 12 editor entities
+    /// aren't allocated up front or churned on every edit.
+    theme_editor: Option<ThemeEditorState>,
     theme_draft: Option<settings::CustomTheme>,
     settings_category: SettingsCategory,
     tab_settings_category: TabSettingsCategory,
@@ -335,15 +340,9 @@ impl SettingsView {
         }
         let name_sub = Self::subscribe_mentions_name(&inputs.mentions_tab_name, cx);
         let submit_subs = Self::subscribe_input_submits(&inputs, window, cx);
-        let (font, font_sub) = Self::font_combobox(settings.font_family.as_deref(), window, cx);
         let (chat_modes, streamer, mod_mode, link_preview, select_subs) =
             Self::build_setting_selects(&settings, window, cx);
         let theme_draft = settings.active_custom_theme().cloned();
-        let (theme_name, theme_pickers, theme_subs) =
-            Self::theme_inputs(theme_draft.as_ref(), window, cx);
-        if let Some(draft) = &theme_draft {
-            theme_name.update(cx, |s, cx| s.set_value(draft.name.clone(), window, cx));
-        }
         let app_subscription = cx.subscribe(&app, |this, _, _: &SettingsChanged, cx| {
             this.snapshot_dirty = true;
             cx.notify();
@@ -361,6 +360,8 @@ impl SettingsView {
             app: app.downgrade(),
             _app_subscription: app_subscription,
             snapshot_dirty: false,
+            snapshot_rev: 0,
+            synced_selects_rev: 0,
             panel,
             tab_id,
             settings,
@@ -373,16 +374,14 @@ impl SettingsView {
             channels_saved: false,
             confirm_reset_mod_buttons: false,
             confirm_delete_theme: None,
-            settings_font: font,
-            _settings_font_sub: font_sub,
+            font_combobox: None,
+            _settings_font_sub: None,
             settings_chat_modes: chat_modes,
             settings_streamer: streamer,
             settings_mod_mode: mod_mode,
             settings_link_preview: link_preview,
             _settings_select_subs: select_subs,
-            settings_theme_name: theme_name,
-            settings_theme_pickers: theme_pickers,
-            _settings_theme_subs: theme_subs,
+            theme_editor: None,
             theme_draft,
             settings_category: SettingsCategory::Account,
             tab_settings_category: TabSettingsCategory::Channels,
@@ -400,10 +399,35 @@ impl SettingsView {
         view
     }
 
+    pub(super) fn panel(&self) -> Panel {
+        self.panel
+    }
+
     pub(super) fn set_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.snapshot_dirty = true;
         self.tab_id = None;
         self.refresh_snapshot(cx);
+        self.apply_panel(panel, window, cx);
+    }
+
+    /// Like [`Self::set_panel`], but refreshes from an already-borrowed
+    /// [`BackseaterApp`] so [`crate::child_window::ChildWindowSlot::open_or_focus`]'s
+    /// synchronous reuse callback doesn't re-enter `app.read(cx)` while `app`
+    /// is leased.
+    pub(super) fn set_panel_from(
+        &mut self,
+        panel: Panel,
+        app: &BackseaterApp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.snapshot_dirty = true;
+        self.tab_id = None;
+        self.refresh_snapshot_from(app);
+        self.apply_panel(panel, window, cx);
+    }
+
+    fn apply_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         self.panel = panel;
         self.tab_id = match panel {
             Panel::Tab(ix) => self.tabs.get(ix).map(|tab| tab.id),
@@ -482,11 +506,14 @@ impl SettingsView {
         if !self.snapshot_dirty {
             return true;
         }
-        self.snapshot_dirty = false;
         let Some(app) = self.app.upgrade() else {
             return false;
         };
-        let app = app.read(cx);
+        self.refresh_snapshot_from(app.read(cx))
+    }
+
+    fn refresh_snapshot_from(&mut self, app: &BackseaterApp) -> bool {
+        self.snapshot_dirty = false;
         self.settings = app.settings.clone();
         self.obs_running = app.obs_running;
         self.tabs = app
@@ -503,6 +530,7 @@ impl SettingsView {
             };
             self.panel = Panel::Tab(ix);
         }
+        self.snapshot_rev = self.snapshot_rev.wrapping_add(1);
         true
     }
 
@@ -614,20 +642,37 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::stale_hover::clear(window, cx);
         if !self.refresh_snapshot(cx) {
             window.remove_window();
             return div().into_any_element();
         }
-        self.sync_selects(window, cx);
+        if matches!(self.panel, Panel::App) && self.synced_selects_rev != self.snapshot_rev {
+            self.sync_selects(window, cx);
+            self.synced_selects_rev = self.snapshot_rev;
+        }
         match self.panel {
-            Panel::App => self.app_settings_body(cx),
+            Panel::App => self.app_settings_body(window, cx),
             Panel::Tab(ix) => self.tab_settings_body(ix, cx),
         }
     }
 }
 
 impl SettingsView {
+    /// Returns the font-family dropdown, creating and populating it from the
+    /// OS font list on first use (the first Appearance render).
+    pub(super) fn ensure_font_combobox(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<FontCombobox> {
+        if let Some(font) = &self.font_combobox {
+            return font.clone();
+        }
+        let (font, sub) = Self::font_combobox(self.settings.font_family.as_deref(), window, cx);
+        self.font_combobox = Some(font.clone());
+        self._settings_font_sub = Some(sub);
+        font
+    }
     /// Creates the font-family dropdown bound to `window`: "Default (system)"
     /// followed by every installed font (sorted), with the current choice
     /// pre-selected. The subscription applies a selection app-wide.
@@ -770,22 +815,22 @@ impl SettingsView {
     /// and one [`ColorPickerState`](gpui_component::color_picker::ColorPickerState)
     /// per curated color, seeded from `draft` (or the dark base if none). Each
     /// picker's Change updates the draft's matching field live and re-applies the
-    /// theme. These widgets are created inside their owning settings window.
-    pub(super) fn theme_inputs(
+    /// theme. These widgets are created lazily inside their owning settings window.
+    fn build_theme_editor(
         draft: Option<&settings::CustomTheme>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Entity<InputState>,
-        Vec<Entity<gpui_component::color_picker::ColorPickerState>>,
-        Vec<Subscription>,
-    ) {
+    ) -> ThemeEditorState {
         use gpui_component::color_picker::{ColorPickerEvent, ColorPickerState};
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Theme name"));
         // Seed values from the draft, else the dark base (matches "New theme").
         let seed = draft
             .cloned()
             .unwrap_or_else(|| default_custom_theme(true, String::new()));
+        if !seed.name.is_empty() {
+            let value = seed.name.clone();
+            name.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
         let mut pickers = Vec::with_capacity(ThemeColorField::ALL.len());
         let mut subs = Vec::with_capacity(ThemeColorField::ALL.len());
         for field in ThemeColorField::ALL {
@@ -801,7 +846,11 @@ impl SettingsView {
             );
             pickers.push(state);
         }
-        (name, pickers, subs)
+        ThemeEditorState {
+            name,
+            pickers,
+            _subs: subs,
+        }
     }
     /// Subscribes the Mentions-tab rename input so edits apply live (created
     /// alongside the input in its owning settings window).
@@ -883,30 +932,42 @@ impl SettingsView {
     /// sections in an independently scrolling content pane, headed by the
     /// category name. Built fresh each render so it tracks live login/size/theme
     /// changes.
-    pub(super) fn app_settings_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn app_settings_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let selected = self.settings_category;
         let rail: Vec<gpui::AnyElement> = SettingsCategory::ALL
             .into_iter()
             .map(|cat| {
-                rail_item(cat.icon(), cat.label(), cat == selected, cx)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            if this.settings_category != cat {
-                                this.settings_category = cat;
-                                this.reset_page_state();
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .into_any_element()
+                rail_item(
+                    SharedString::from(format!("settings-cat-{}", cat.label())),
+                    cat.icon(),
+                    cat.label(),
+                    cat == selected,
+                    cx,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.settings_category != cat {
+                            this.settings_category = cat;
+                            this.reset_page_state();
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
             })
             .collect();
 
         let body = match selected {
             SettingsCategory::Account => v_flex().gap_5().child(self.account_section(cx)),
-            SettingsCategory::Appearance => v_flex().gap_5().child(self.appearance_section(cx)),
-            SettingsCategory::Themes => v_flex().gap_5().child(self.themes_section(cx)),
+            SettingsCategory::Appearance => {
+                v_flex().gap_5().child(self.appearance_section(window, cx))
+            }
+            SettingsCategory::Themes => v_flex().gap_5().child(self.themes_section(window, cx)),
             SettingsCategory::Highlights => v_flex()
                 .gap_5()
                 .child(self.term_list_section(TermList::global(TermKind::Mentions), cx))

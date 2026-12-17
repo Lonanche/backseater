@@ -65,13 +65,19 @@ static CLIENT: LazyLock<Client> = LazyLock::new(|| {
             .parse()
             .unwrap(),
     );
-    Client::builder()
+    bks_core::http::client_builder()
         .default_headers(headers)
-        // No default timeout otherwise — a stalled connection would hang the
-        // poll loop forever. get_live_chat returns promptly (the poll *delay* is
-        // client-side, from the response's timeoutMs), so 20s is generous.
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            if attempt.previous().iter().any(|u| u.scheme() == "https")
+                && attempt.url().scheme() != "https"
+            {
+                return attempt.error("refusing HTTPS to non-HTTPS redirect");
+            }
+            attempt.follow()
+        }))
         .build()
         .expect("building youtube reqwest client")
 });

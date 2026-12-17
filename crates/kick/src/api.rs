@@ -281,18 +281,7 @@ pub struct SubscriberBadge {
     pub src: String,
 }
 
-/// A channel's most recent past broadcast, shown in the offline tooltip ("last
-/// live Xh ago for Ym"). `ended_at` is derived from start + duration.
-#[derive(Debug, Clone)]
-pub struct LastStream {
-    /// When that stream began.
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    /// When it ended (`started_at` + duration). Equals `started_at` if Kick
-    /// reported a zero duration.
-    pub ended_at: chrono::DateTime<chrono::Utc>,
-    pub title: String,
-    pub category: String,
-}
+pub use bks_platform::LastStream;
 
 // ---- Raw Kick v2 channel JSON (only the fields we read) ---------------------
 
@@ -522,9 +511,9 @@ async fn fetch_last_stream(slug: &str) -> Option<LastStream> {
     let ended_at = started_at + chrono::Duration::milliseconds(latest.duration.max(0));
     Some(LastStream {
         started_at,
-        ended_at,
+        ended_at: Some(ended_at),
         title: latest.session_title,
-        category: latest
+        game: latest
             .categories
             .into_iter()
             .next()

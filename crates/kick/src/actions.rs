@@ -28,17 +28,12 @@
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
+use bks_platform::transport::{
+    OAuthTokenManager, OAuthTokens, OnTokenRefreshed, RefreshError, RefreshedTokens,
+};
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
 const API_BASE: &str = "https://api.kick.com/public/v1";
-
-/// The current access + refresh tokens, replaced atomically on each refresh.
-#[derive(Clone)]
-struct Tokens {
-    access_token: String,
-    refresh_token: String,
-}
 
 /// Fired after a successful token refresh with the rotated `(access, refresh)`
 /// tokens, so the owner (the session) can persist them and update its snapshot.
@@ -61,13 +56,11 @@ impl std::error::Error for AuthExpired {}
 /// on `401` via the broker.
 pub struct KickActions {
     client: reqwest::Client,
-    tokens: Mutex<Tokens>,
+    tokens: OAuthTokenManager,
     /// Public API base URL (no trailing slash). Overridden only in tests.
     api_base: String,
     /// Broker base URL (no trailing slash) used to refresh the token.
     broker_url: String,
-    /// Notified with the rotated tokens after a successful refresh.
-    on_refreshed: Mutex<Option<OnRefreshed>>,
     /// Resolved slug → broadcaster id, cached because the mapping never changes
     /// and every send/moderation call needs it — without this each chat message
     /// cost an extra channel-lookup round trip. Sync mutex: never held across
@@ -91,19 +84,23 @@ struct RefreshResponse {
     refresh_token: String,
 }
 
+fn wrap_on_refreshed(cb: OnRefreshed) -> OnTokenRefreshed {
+    Arc::new(move |tokens: OAuthTokens| cb(tokens.access_token, tokens.refresh_token))
+}
+
 impl KickActions {
     /// Builds a client. `refresh_token` + `broker_url` let it refresh an expired
     /// access token transparently; pass them from the saved [`Credentials`].
     pub fn new(access_token: String, refresh_token: String, broker_url: String) -> Self {
         Self {
             client: bks_core::http::shared_client().clone(),
-            tokens: Mutex::new(Tokens {
+            tokens: OAuthTokenManager::new(OAuthTokens {
                 access_token,
                 refresh_token,
+                expires_at: None,
             }),
             api_base: API_BASE.to_string(),
             broker_url,
-            on_refreshed: Mutex::new(None),
             broadcaster_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -111,12 +108,12 @@ impl KickActions {
     /// Sets the callback invoked with `(access_token, refresh_token)` after a
     /// successful refresh, so the owner can persist them.
     pub async fn set_on_refreshed(&self, cb: OnRefreshed) {
-        *self.on_refreshed.lock().await = Some(cb);
+        self.tokens.set_on_refreshed(wrap_on_refreshed(cb));
     }
 
     /// The current access token (snapshot).
     async fn access_token(&self) -> String {
-        self.tokens.lock().await.access_token.clone()
+        self.tokens.access_token().await
     }
 
     /// Runs an authed request builder, retrying once through a token refresh if it
@@ -136,8 +133,7 @@ impl KickActions {
             return Ok(resp);
         }
         // Refresh once and retry; temporary refresh failures keep the login.
-        self.refresh(&token).await?;
-        let token = self.access_token().await;
+        let token = self.refresh(&token).await?;
         build(&self.client, &token)
             .send()
             .await
@@ -147,7 +143,7 @@ impl KickActions {
     /// Attaches the token-refresh callback synchronously at construction time
     /// so an early 401 refresh can never race callback registration.
     pub fn with_on_refreshed(mut self, cb: OnRefreshed) -> Self {
-        self.on_refreshed = Mutex::new(Some(cb));
+        self.tokens = self.tokens.with_on_refreshed(wrap_on_refreshed(cb));
         self
     }
 
@@ -161,42 +157,45 @@ impl KickActions {
     /// Exchanges the refresh token for a new access token via the broker, updates
     /// the in-memory tokens, and notifies the persist callback. The refresh token
     /// rotates, so the new one must be saved too.
-    async fn refresh(&self, rejected_token: &str) -> anyhow::Result<()> {
-        let (access_token, refresh_token) = {
-            let mut tokens = self.tokens.lock().await;
-            if tokens.access_token != rejected_token {
-                return Ok(());
-            }
-            let broker = validate_broker_url(&self.broker_url)?;
-            let body = serde_json::json!({ "refresh_token": tokens.refresh_token });
-            let response = self
-                .client
-                .post(format!("{broker}/kick/refresh"))
-                .json(&body)
-                .send()
-                .await
-                .context("refreshing Kick token")?;
-            let status = response.status();
-            if !status.is_success() {
-                let error: serde_json::Value = response.json().await.unwrap_or_default();
-                if matches!(status.as_u16(), 400 | 401) && error["error"] == "invalid_grant" {
-                    return Err(anyhow!(AuthExpired));
+    async fn refresh(&self, rejected_token: &str) -> anyhow::Result<String> {
+        let broker_url = self.broker_url.clone();
+        self.tokens
+            .refresh_if_stale(rejected_token, |refresh_token| async move {
+                let broker = validate_broker_url(&broker_url).map_err(RefreshError::Transient)?;
+                let body = serde_json::json!({ "refresh_token": refresh_token });
+                let response = bks_core::http::no_redirect_client()
+                    .post(format!("{broker}/kick/refresh"))
+                    .json(&body)
+                    .send()
+                    .await
+                    .context("refreshing Kick token")
+                    .map_err(RefreshError::Transient)?;
+                let status = response.status();
+                if !status.is_success() {
+                    let error: serde_json::Value = response.json().await.unwrap_or_default();
+                    if matches!(status.as_u16(), 400 | 401) && error["error"] == "invalid_grant" {
+                        return Err(RefreshError::Expired);
+                    }
+                    return Err(RefreshError::Transient(anyhow!(
+                        "Kick token refresh temporarily failed (HTTP {status})"
+                    )));
                 }
-                anyhow::bail!("Kick token refresh temporarily failed (HTTP {status})");
-            }
-            let new: RefreshResponse = response
-                .json()
-                .await
-                .context("parsing refreshed Kick token")?;
-            tokens.access_token = new.access_token.clone();
-            tokens.refresh_token = new.refresh_token.clone();
-            (new.access_token, new.refresh_token)
-        };
-        let cb = self.on_refreshed.lock().await.clone();
-        if let Some(cb) = cb {
-            cb(access_token, refresh_token);
-        }
-        Ok(())
+                let new: RefreshResponse = response
+                    .json()
+                    .await
+                    .context("parsing refreshed Kick token")
+                    .map_err(RefreshError::Transient)?;
+                Ok(RefreshedTokens {
+                    access_token: new.access_token,
+                    refresh_token: Some(new.refresh_token),
+                    expires_at: None,
+                })
+            })
+            .await
+            .map_err(|err| match err {
+                RefreshError::Expired => anyhow!(AuthExpired),
+                RefreshError::Transient(err) => err,
+            })
     }
 
     async fn lookup_channel_user_id(
@@ -489,8 +488,56 @@ mod tests {
         let error = actions.refresh("old").await.unwrap_err();
         assert!(error.downcast_ref::<AuthExpired>().is_none());
         assert_eq!(actions.access_token().await, "old");
-        assert_eq!(actions.tokens.lock().await.refresh_token, "refresh");
+        assert_eq!(actions.tokens.snapshot().await.refresh_token, "refresh");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_refuses_redirects_without_replaying_refresh_token() {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/steal", target_listener.local_addr().unwrap());
+        let target_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_flag = target_hit.clone();
+        let target_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = target_listener.accept().await {
+                target_hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_http_request(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker_url = format!("http://{}", redirect_listener.local_addr().unwrap());
+        let redirect_task = tokio::spawn(async move {
+            let (mut socket, _) = redirect_listener.accept().await.unwrap();
+            let req = read_http_request(&mut socket).await;
+            let response = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            req
+        });
+
+        let actions = KickActions::new("old".into(), "secret-refresh".into(), broker_url);
+        let err = actions.refresh("old").await.unwrap_err();
+        assert!(err.downcast_ref::<AuthExpired>().is_none());
+        assert!(err.to_string().contains("307"), "unexpected error: {err}");
+        assert_eq!(actions.access_token().await, "old");
+        assert_eq!(
+            actions.tokens.snapshot().await.refresh_token,
+            "secret-refresh"
+        );
+        let req = redirect_task.await.unwrap();
+        assert!(req.contains(r#""refresh_token":"secret-refresh""#));
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "refresh must never follow redirects or replay the refresh token"
+        );
+        target_task.abort();
     }
 
     #[tokio::test]

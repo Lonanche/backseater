@@ -11,9 +11,7 @@
 //! at runtime (how a local dev build, which has none built in, logs in).
 
 use anyhow::{Context, anyhow};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::server;
 
@@ -36,10 +34,8 @@ const DEFAULT_CLIENT_SECRET: &str = match option_env!("BKS_BUILTIN_YOUTUBE_CLIEN
     None => "",
 };
 
-const REDIRECT_PORT: u16 = 38277;
-const REDIRECT_URI: &str = "http://127.0.0.1:38277";
 const AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
-pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const CHANNELS_URL: &str = "https://www.googleapis.com/youtube/v3/channels";
 /// Send messages + delete messages + ban/unban (`liveChatMessages`/`liveChatBans`).
@@ -121,49 +117,43 @@ struct TokenResponse {
     expires_in: Option<i64>,
 }
 
+fn loopback_redirect_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn authorize_url(client_id: &str, redirect_uri: &str, challenge: &str, state: &str) -> String {
+    // `access_type=offline` + `prompt=consent` → Google always returns a
+    // refresh token, even on a re-login of an already-consented account.
+    format!(
+        "{AUTHORIZE_URL}?response_type=code&client_id={}&redirect_uri={}\
+         &scope={}&code_challenge={challenge}&code_challenge_method=S256\
+         &state={state}&access_type=offline&prompt=consent",
+        bks_core::encode_url_component(client_id),
+        bks_core::encode_url_component(redirect_uri),
+        bks_core::encode_url_component(SCOPE),
+    )
+}
+
 /// Runs the full login: PKCE + browser consent, code exchange, own-channel
 /// lookup. Fails when the Google account has no YouTube channel (it couldn't
 /// chat anyway).
 pub async fn login(client: GoogleClient) -> anyhow::Result<Credentials> {
-    let verifier = server::random_token(64);
-    let challenge = code_challenge(&verifier);
-    let state = server::random_token(24);
+    let pkce = server::PkcePair::generate();
 
-    // `access_type=offline` + `prompt=consent` → Google always returns a
-    // refresh token, even on a re-login of an already-consented account.
-    let auth_url = format!(
-        "{AUTHORIZE_URL}?response_type=code&client_id={}&redirect_uri={}\
-         &scope={}&code_challenge={challenge}&code_challenge_method=S256\
-         &state={state}&access_type=offline&prompt=consent",
-        server::urlencode(&client.id),
-        server::urlencode(REDIRECT_URI),
-        server::urlencode(SCOPE),
-    );
-
-    let listener = server::bind(REDIRECT_PORT).await?;
-    open::that(&auth_url).context("opening browser for YouTube login")?;
-    tracing::info!("opened browser for YouTube login; waiting for approval");
-
-    let params = server::wait_for_redirect(&listener, false).await?;
-    let get = |key: &str| {
-        params
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
-    };
-    if let Some(err) = get("error") {
-        return Err(anyhow!("Google refused the login: {err}"));
-    }
-    if get("state").as_deref() != Some(&state) {
-        return Err(anyhow!("YouTube login state mismatch (possible CSRF)"));
-    }
-    let code = get("code").context("no code in Google redirect")?;
+    // RFC 8252 §7.3: Google desktop OAuth clients allow any ephemeral loopback
+    // port (`127.0.0.1:0`), so port collisions never break login.
+    let redirect = server::run_redirect_flow("YouTube", 0, false, "code", |port, state| {
+        let redirect_uri = loopback_redirect_uri(port);
+        authorize_url(&client.id, &redirect_uri, &pkce.challenge, state)
+    })
+    .await?;
+    let redirect_uri = loopback_redirect_uri(redirect.port);
 
     let tokens: TokenResponse = token_request(&[
         ("grant_type", "authorization_code"),
-        ("code", &code),
-        ("code_verifier", &verifier),
-        ("redirect_uri", REDIRECT_URI),
+        ("code", &redirect.value),
+        ("code_verifier", &pkce.verifier),
+        ("redirect_uri", &redirect_uri),
         ("client_id", &client.id),
         ("client_secret", &client.secret),
     ])
@@ -181,28 +171,6 @@ pub async fn login(client: GoogleClient) -> anyhow::Result<Credentials> {
         channel_id,
         channel_title,
         client,
-    })
-}
-
-/// Renews the access token. Google keeps the refresh token unless it rotates
-/// one in the response. An `invalid_grant` (revoked / expired grant) is an
-/// error the caller should treat as logged out.
-pub async fn refresh(creds: &Credentials) -> anyhow::Result<Credentials> {
-    let tokens: TokenResponse = token_request(&[
-        ("grant_type", "refresh_token"),
-        ("refresh_token", &creds.refresh_token),
-        ("client_id", &creds.client.id),
-        ("client_secret", &creds.client.secret),
-    ])
-    .await
-    .context("refreshing YouTube token")?;
-    Ok(Credentials {
-        access_token: tokens.access_token,
-        refresh_token: tokens
-            .refresh_token
-            .unwrap_or_else(|| creds.refresh_token.clone()),
-        expires_at: expiry(tokens.expires_in),
-        ..creds.clone()
     })
 }
 
@@ -271,20 +239,11 @@ async fn fetch_own_channel(access_token: &str) -> anyhow::Result<(String, String
 }
 
 fn expiry(expires_in: Option<i64>) -> i64 {
-    now_secs() + expires_in.unwrap_or(3600)
-}
-
-pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or_default()
-}
-
-/// The PKCE S256 challenge: base64url(SHA-256(verifier)), no padding.
-fn code_challenge(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+        .unwrap_or_default();
+    now + expires_in.unwrap_or(3600)
 }
 
 pub fn save(creds: &Credentials) -> anyhow::Result<()> {
@@ -317,5 +276,21 @@ mod tests {
             "invalid_grant (Bad Request)"
         );
         assert_eq!(google_error_text("plain"), "plain");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_loopback_port_builds_matching_authorize_url() {
+        let listener = server::bind(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+
+        let redirect = loopback_redirect_uri(port);
+        assert_eq!(redirect, format!("http://127.0.0.1:{port}"));
+
+        let url = authorize_url("cid", &redirect, "chal", "st");
+        assert!(
+            url.contains(&format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}")),
+            "got: {url}"
+        );
     }
 }

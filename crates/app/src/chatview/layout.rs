@@ -8,27 +8,27 @@ use super::ChatView;
 use super::log;
 use super::popups::{mention_click_for, mention_click_for_platform, name_click_for};
 use super::types::*;
-use crate::{render, selectable, tabs};
+use crate::{render, tabs};
 
 impl ChatView {
     /// Replaces this tab's panel layout live (settings checkbox toggles push the
     /// app-side copy here), re-measuring the log since its width may change.
     pub(crate) fn set_layout(&mut self, layout: tabs::Layout, cx: &mut Context<Self>) {
         self.config.layout = layout;
-        self.layout_changed(cx);
+        self.remeasure(cx);
     }
 
     /// This tab's live layout (mutated here by header-arrow moves and divider
-    /// drags), borrowed so the app can compare against the persisted copy each
-    /// render without a per-frame clone (it clones only on an actual change).
+    /// drags), read by the app on [`LayoutChanged`] events to persist changes.
     pub(crate) fn layout(&self) -> &tabs::Layout {
         &self.config.layout
     }
 
-    /// After any layout mutation: the log's size may have changed, so its rows
-    /// re-wrap — re-measure and repaint.
+    /// After any view-side layout mutation: the log's size may have changed, so
+    /// re-measure and emit [`LayoutChanged`] for the app to debounce-persist.
     pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
         self.remeasure(cx);
+        cx.emit(LayoutChanged);
     }
 
     /// Moves `kind` one step in the layout grid (a panel header's arrow button).
@@ -38,8 +38,11 @@ impl ChatView {
         dir: tabs::MoveDir,
         cx: &mut Context<Self>,
     ) {
+        let before = self.config.layout.clone();
         self.config.layout.move_panel(kind, dir);
-        self.layout_changed(cx);
+        if self.config.layout != before {
+            self.layout_changed(cx);
+        }
     }
 
     /// Applies a column-divider drag: distributes `delta` (a fraction of the
@@ -461,13 +464,8 @@ impl ChatView {
                     |_, historical, msg| {
                         !historical
                             && !msg.historical
-                            && self.mentions.matches(&msg.raw_text)
-                            && !self.ignore.matches_message(msg)
-                            && !(msg.platform == bks_core::Platform::Twitch
-                                && crate::session::is_twitch_blocked(
-                                    &msg.author.user_id,
-                                    &msg.author.login,
-                                ))
+                            && self.filters.is_mentioned(msg)
+                            && !self.filters.is_hidden(msg)
                     },
                 );
             }
@@ -487,8 +485,6 @@ impl ChatView {
                         return div().into_any_element();
                     };
                     let model = this.channel.read(cx);
-                    let selection = selectable::Selection::new();
-                    let mut ordinal = 0;
                     div()
                         .debug_selector({
                             let id = msg.id.clone();
@@ -496,7 +492,7 @@ impl ChatView {
                         })
                         .px(px(6.))
                         .pb_1()
-                        .child(render::render_message(
+                        .child(render::render_message_plain(
                             msg,
                             render::RowFlags {
                                 cosmetics: model.cosmetics_for(msg.platform, &msg.author.user_id),
@@ -506,8 +502,6 @@ impl ChatView {
                                 ..Default::default()
                             },
                             font_size,
-                            &selection,
-                            &mut ordinal,
                             render::RowHandlers {
                                 name_click: Some(name_click_for(&entity, msg)),
                                 mention_click: Some(mention_click_for(&entity, msg)),

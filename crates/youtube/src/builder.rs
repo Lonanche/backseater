@@ -74,8 +74,9 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
         return ParsedItem::Ignored;
     }
 
-    let color = author_color(r);
-    let author = build_author(r, author_name.to_string(), color);
+    let badges = author_badges(r);
+    let color = author_color(r, &badges);
+    let author = build_author(r, author_name, color, badges);
 
     let mut elements = parse_message_runs(&r["message"], color);
     elements = bks_core::mentionize(bks_core::linkify(elements));
@@ -104,23 +105,25 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
 
 /// The name color for a renderer's author: YouTube's explicit `authorNameTextColor`,
 /// else the member green when the author carries a membership badge.
-fn author_color(r: &Value) -> Option<Color> {
-    let has_member_badge = author_badges(r).iter().any(|b| b.membership);
-    author_name_color(r).or(if has_member_badge {
-        Some(MEMBER_NAME_COLOR)
-    } else {
-        None
+fn author_color(r: &Value, badges: &[AuthorBadge]) -> Option<Color> {
+    author_name_color(r).or_else(|| {
+        badges
+            .iter()
+            .any(|b| b.membership)
+            .then_some(MEMBER_NAME_COLOR)
     })
 }
 
 /// Builds an [`Author`] from any live-chat renderer that carries the standard
 /// `authorName`/`authorExternalChannelId`/`authorBadges` fields (text messages
 /// and Super Chats share this shape).
-fn build_author(r: &Value, display_name: String, color: Option<Color>) -> Author {
-    let badges = author_badges(r)
-        .into_iter()
-        .filter_map(|b| b.badge)
-        .collect();
+fn build_author(
+    r: &Value,
+    display_name: String,
+    color: Option<Color>,
+    badges: Vec<AuthorBadge>,
+) -> Author {
+    let badges = badges.into_iter().filter_map(|b| b.badge).collect();
     Author {
         login: display_name.to_lowercase(),
         display_name,
@@ -149,36 +152,36 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     // The donor's comment, if any, as a chat line under the header. Super Chats
     // color their name via `authorNameTextColor` (Super Chat tiers have their
     // own name colors) like a normal message; reuse the same author/element path.
-    let color = author_color(r);
-    let mut elements = if with_body {
-        let mut els = parse_message_runs(&r["message"], color);
-        els = bks_core::mentionize(bks_core::linkify(els));
-        els
+    let message = if with_body {
+        let badges = author_badges(r);
+        let color = author_color(r, &badges);
+        let elements =
+            bks_core::mentionize(bks_core::linkify(parse_message_runs(&r["message"], color)));
+        if elements.is_empty() {
+            None
+        } else {
+            let raw_text = elements_to_text(&elements);
+            Some(Arc::new(Message {
+                id: str_field(r, "id"),
+                platform: Platform::YouTube,
+                channel: String::new(),
+                timestamp,
+                author: build_author(r, author_name.clone(), color, badges),
+                elements,
+                raw_text,
+                reply: None,
+                first_message: false,
+                highlighted: false,
+                historical: false,
+                is_action: false,
+                returning_chatter: false,
+                effect: None,
+                reward_id: None,
+                source: None,
+            }))
+        }
     } else {
-        Vec::new()
-    };
-    let message = if elements.is_empty() {
         None
-    } else {
-        let raw_text = elements_to_text(&elements);
-        Some(Arc::new(Message {
-            id: str_field(r, "id"),
-            platform: Platform::YouTube,
-            channel: String::new(),
-            timestamp,
-            author: build_author(r, author_name.clone(), color),
-            elements: std::mem::take(&mut elements),
-            raw_text,
-            reply: None,
-            first_message: false,
-            highlighted: false,
-            historical: false,
-            is_action: false,
-            returning_chatter: false,
-            effect: None,
-            reward_id: None,
-            source: None,
-        }))
     };
 
     ParsedItem::Event {

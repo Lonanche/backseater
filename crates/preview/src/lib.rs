@@ -16,10 +16,11 @@
 //! stays dependency-light and testable.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+pub use url::{self, Url};
 
 /// Parses a preview link before a provider checks its exact host and path.
 pub fn web_url(input: &str) -> Option<url::Url> {
@@ -118,8 +119,9 @@ pub trait LinkPreviewProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
     /// Whether `url` is this provider's kind of link, and if so the target to
-    /// fetch. `None` = not mine.
-    fn match_url(&self, url: &str) -> Option<PreviewTarget>;
+    /// fetch. `None` = not mine. `url` has already been parsed and validated by
+    /// [`web_url`].
+    fn match_url(&self, url: &url::Url) -> Option<PreviewTarget>;
 
     /// Fetches the preview for a target this provider claimed.
     async fn fetch(&self, target: &PreviewTarget) -> anyhow::Result<LinkPreview>;
@@ -184,13 +186,43 @@ struct CacheState {
 /// Bounded cache keyed by the provider's canonical target, not tracking URLs.
 pub struct PreviewCache {
     providers: Vec<Box<dyn LinkPreviewProvider>>,
-    state: Mutex<CacheState>,
+    state: Arc<Mutex<CacheState>>,
 }
 
 /// Identifies one fetch so a late completion cannot overwrite a newer attempt.
+///
+/// Dropping a `PreviewRequest` without passing it to [`PreviewCache::store`]
+/// (e.g. when a fetch task is cancelled or panics) clears its matching
+/// `Pending` slot so future lookups can retry immediately.
 pub struct PreviewRequest {
     key: CacheKey,
     generation: u64,
+    state: Weak<Mutex<CacheState>>,
+    completed: bool,
+}
+
+impl Drop for PreviewRequest {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let mut cache = lock_state(&state);
+        if matches!(
+            cache.entries.get(&self.key).map(|entry| &entry.state),
+            Some(EntryState::Pending(g)) if *g == self.generation
+        ) {
+            cache.entries.remove(&self.key);
+        }
+    }
+}
+
+fn lock_state(state: &Mutex<CacheState>) -> MutexGuard<'_, CacheState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub struct LookupResult {
@@ -202,15 +234,16 @@ impl PreviewCache {
     pub fn new(providers: Vec<Box<dyn LinkPreviewProvider>>) -> Self {
         Self {
             providers,
-            state: Mutex::new(CacheState::default()),
+            state: Arc::new(Mutex::new(CacheState::default())),
         }
     }
 
     fn match_provider(&self, url: &str) -> Option<CacheKey> {
+        let parsed = web_url(url)?;
         self.providers
             .iter()
             .enumerate()
-            .find_map(|(i, p)| p.match_url(url).map(|target| (i, target)))
+            .find_map(|(i, p)| p.match_url(&parsed).map(|target| (i, target)))
     }
 
     pub fn lookup(&self, url: &str) -> LookupResult {
@@ -221,15 +254,20 @@ impl PreviewCache {
             };
         };
         let now = Instant::now();
-        let mut cache = self.state.lock().unwrap();
-        cache.entries.retain(|_, entry| entry.fresh(now));
+        let mut cache = lock_state(&self.state);
+        // Fast O(1) hit path: check per-entry freshness without scanning the map.
         if let Some(entry) = cache.entries.get_mut(&key) {
-            entry.last_used = now;
-            return LookupResult {
-                state: entry.lookup(),
-                to_fetch: None,
-            };
+            if entry.fresh(now) {
+                entry.last_used = now;
+                return LookupResult {
+                    state: entry.lookup(),
+                    to_fetch: None,
+                };
+            }
+            cache.entries.remove(&key);
         }
+        // Lazily purge expired entries on miss/insert before enforcing caps.
+        cache.entries.retain(|_, entry| entry.fresh(now));
         let pending = cache
             .entries
             .values()
@@ -264,7 +302,12 @@ impl PreviewCache {
         );
         LookupResult {
             state: Lookup::Pending,
-            to_fetch: Some(PreviewRequest { key, generation }),
+            to_fetch: Some(PreviewRequest {
+                key,
+                generation,
+                state: Arc::downgrade(&self.state),
+                completed: false,
+            }),
         }
     }
 
@@ -272,7 +315,7 @@ impl PreviewCache {
         let Some(key) = self.match_provider(url) else {
             return Lookup::Unsupported;
         };
-        let cache = self.state.lock().unwrap();
+        let cache = lock_state(&self.state);
         match cache.entries.get(&key) {
             Some(entry) if entry.fresh(Instant::now()) => entry.lookup(),
             _ => Lookup::Failed,
@@ -283,8 +326,10 @@ impl PreviewCache {
         self.providers[request.key.0].fetch(&request.key.1).await
     }
 
-    pub fn store(&self, request: PreviewRequest, result: anyhow::Result<LinkPreview>) {
-        let mut cache = self.state.lock().unwrap();
+    pub fn store(&self, mut request: PreviewRequest, result: anyhow::Result<LinkPreview>) {
+        request.completed = true;
+        let provider = self.providers[request.key.0].name();
+        let mut cache = lock_state(&self.state);
         let Some(entry) = cache.entries.get_mut(&request.key) else {
             return;
         };
@@ -294,7 +339,7 @@ impl PreviewCache {
         entry.state = match result {
             Ok(preview) => EntryState::Ready(Arc::new(preview)),
             Err(err) => {
-                tracing::debug!("link preview fetch failed: {err:#}");
+                tracing::debug!("link preview fetch failed ({provider}): {err:#}");
                 EntryState::Failed
             }
         };
@@ -309,6 +354,8 @@ impl PreviewCache {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     struct FakeProvider;
@@ -318,9 +365,13 @@ mod tests {
         fn name(&self) -> &'static str {
             "fake"
         }
-        fn match_url(&self, url: &str) -> Option<PreviewTarget> {
-            url.strip_prefix("fake://").map(|id| PreviewTarget {
-                id: id.split('?').next().unwrap().to_string(),
+        fn match_url(&self, url: &url::Url) -> Option<PreviewTarget> {
+            if url.host_str()? != "fake.test" {
+                return None;
+            }
+            let id = url.path().trim_matches('/');
+            (!id.is_empty()).then(|| PreviewTarget {
+                id: id.to_string(),
                 kind: PreviewKind::Video,
             })
         }
@@ -348,13 +399,46 @@ mod tests {
             Lookup::Unsupported
         ));
         assert!(!c.is_supported("https://x.com"));
-        assert!(c.is_supported("fake://abc"));
+        assert!(c.is_supported("https://fake.test/abc"));
+        assert!(c.is_supported("fake.test/abc"));
+    }
+
+    #[test]
+    fn rejects_non_web_urls_before_calling_providers() {
+        struct CountingProvider(Arc<AtomicUsize>);
+
+        #[async_trait]
+        impl LinkPreviewProvider for CountingProvider {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn match_url(&self, _url: &url::Url) -> Option<PreviewTarget> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+            async fn fetch(&self, _target: &PreviewTarget) -> anyhow::Result<LinkPreview> {
+                unreachable!()
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = PreviewCache::new(vec![Box::new(CountingProvider(Arc::clone(&calls)))]);
+        for bad in [
+            "ftp://fake.test/abc",
+            "https://user@fake.test/abc",
+            "https://fake.test:8443/abc",
+        ] {
+            assert!(!c.is_supported(bad));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!c.is_supported("https://fake.test/abc"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn first_lookup_starts_fetch_second_is_pending() {
         let c = cache();
-        let first = c.lookup("fake://abc");
+        let first = c.lookup("https://fake.test/abc");
         assert!(matches!(first.state, Lookup::Pending));
         assert!(
             first.to_fetch.is_some(),
@@ -362,7 +446,7 @@ mod tests {
         );
 
         // A second lookup while in flight must NOT start another fetch (dedupe).
-        let second = c.lookup("fake://abc");
+        let second = c.lookup("https://fake.test/abc");
         assert!(matches!(second.state, Lookup::Pending));
         assert!(
             second.to_fetch.is_none(),
@@ -371,9 +455,46 @@ mod tests {
     }
 
     #[test]
+    fn dropping_request_without_store_clears_pending_slot() {
+        let c = cache();
+        {
+            let first = c.lookup("https://fake.test/aborted");
+            assert!(first.to_fetch.is_some());
+            assert!(matches!(
+                c.lookup_peek("https://fake.test/aborted"),
+                Lookup::Pending
+            ));
+        }
+        // Dropped without calling `store`: next lookup starts a fresh fetch.
+        assert!(matches!(
+            c.lookup_peek("https://fake.test/aborted"),
+            Lookup::Failed
+        ));
+        let retry = c.lookup("https://fake.test/aborted");
+        assert!(retry.to_fetch.is_some());
+    }
+
+    #[test]
+    fn dropping_superseded_request_preserves_newer_pending_slot() {
+        let c = cache();
+        let old = c.lookup("https://fake.test/old").to_fetch.unwrap();
+        lock_state(&c.state)
+            .entries
+            .get_mut(&old.key)
+            .unwrap()
+            .created = Instant::now() - PENDING_TTL;
+        let _new = c.lookup("https://fake.test/old").to_fetch.unwrap();
+        drop(old);
+        assert!(matches!(
+            c.lookup_peek("https://fake.test/old"),
+            Lookup::Pending
+        ));
+    }
+
+    #[test]
     fn store_then_lookup_is_ready() {
         let c = cache();
-        let request = c.lookup("fake://abc").to_fetch.unwrap();
+        let request = c.lookup("https://fake.test/abc").to_fetch.unwrap();
         c.store(
             request,
             Ok(LinkPreview {
@@ -385,7 +506,7 @@ mod tests {
                 byline: None,
             }),
         );
-        match c.lookup("fake://abc").state {
+        match c.lookup("https://fake.test/abc").state {
             Lookup::Ready(p) => {
                 assert_eq!(p.title, "hello");
                 assert_eq!(p.stats.as_deref(), Some("5 views"));
@@ -397,90 +518,153 @@ mod tests {
     #[test]
     fn failed_fetch_is_negative_cached() {
         let c = cache();
-        let request = c.lookup("fake://abc").to_fetch.unwrap();
+        let request = c.lookup("https://fake.test/abc").to_fetch.unwrap();
         c.store(request, Err(anyhow::anyhow!("boom")));
-        let after = c.lookup("fake://abc");
+        let after = c.lookup("https://fake.test/abc");
         assert!(matches!(after.state, Lookup::Failed));
         assert!(
             after.to_fetch.is_none(),
             "negative cache must not immediately retry"
         );
     }
+
     #[test]
     fn canonical_targets_share_pending_and_ready_entries() {
         let c = cache();
-        let request = c.lookup("fake://clip?tracking=one").to_fetch.unwrap();
-        assert!(c.lookup("fake://clip?tracking=two").to_fetch.is_none());
+        let request = c
+            .lookup("https://fake.test/clip?tracking=one")
+            .to_fetch
+            .unwrap();
+        assert!(
+            c.lookup("https://fake.test/clip?tracking=two")
+                .to_fetch
+                .is_none()
+        );
         c.store(request, Err(anyhow::anyhow!("missing")));
         assert!(matches!(
-            c.lookup("fake://clip?tracking=three").state,
+            c.lookup("https://fake.test/clip?tracking=three").state,
             Lookup::Failed
         ));
-        assert_eq!(c.state.lock().unwrap().entries.len(), 1);
+        assert_eq!(lock_state(&c.state).entries.len(), 1);
+    }
+
+    #[test]
+    fn cache_hit_does_not_scan_unrelated_expired_entries() {
+        let c = cache();
+        let r1 = c.lookup("https://fake.test/hot").to_fetch.unwrap();
+        c.store(r1, Err(anyhow::anyhow!("missing")));
+        let r2 = c.lookup("https://fake.test/stale").to_fetch.unwrap();
+        let stale_key = r2.key.clone();
+        c.store(r2, Err(anyhow::anyhow!("missing")));
+        lock_state(&c.state)
+            .entries
+            .get_mut(&stale_key)
+            .unwrap()
+            .created = Instant::now() - NEGATIVE_TTL;
+
+        // Cache hit on "hot" takes the O(1) path without scanning/removing "stale".
+        assert!(matches!(
+            c.lookup("https://fake.test/hot").state,
+            Lookup::Failed
+        ));
+        assert_eq!(lock_state(&c.state).entries.len(), 2);
+
+        // A miss/insert lazily purges "stale".
+        let _r3 = c.lookup("https://fake.test/new").to_fetch.unwrap();
+        assert!(!lock_state(&c.state).entries.contains_key(&stale_key));
     }
 
     #[test]
     fn expires_unvisited_entries_and_rejects_late_completions() {
         let c = cache();
-        let old = c.lookup("fake://old").to_fetch.unwrap();
-        c.state
-            .lock()
-            .unwrap()
+        let old = c.lookup("https://fake.test/old").to_fetch.unwrap();
+        lock_state(&c.state)
             .entries
             .get_mut(&old.key)
             .unwrap()
             .created = Instant::now() - PENDING_TTL;
-        let new = c.lookup("fake://old").to_fetch.unwrap();
+        let new = c.lookup("https://fake.test/old").to_fetch.unwrap();
         c.store(old, Err(anyhow::anyhow!("late completion")));
-        assert!(matches!(c.lookup_peek("fake://old"), Lookup::Pending));
+        assert!(matches!(
+            c.lookup_peek("https://fake.test/old"),
+            Lookup::Pending
+        ));
         c.store(new, Err(anyhow::anyhow!("new completion")));
-        c.state
-            .lock()
-            .unwrap()
+        lock_state(&c.state)
             .entries
             .values_mut()
             .next()
             .unwrap()
             .created = Instant::now() - NEGATIVE_TTL;
-        c.lookup("fake://another");
-        assert_eq!(c.state.lock().unwrap().entries.len(), 1);
+        let _another = c.lookup("https://fake.test/another");
+        assert_eq!(lock_state(&c.state).entries.len(), 1);
     }
 
     #[test]
     fn bounds_completed_entries_and_pending_work() {
         let c = cache();
         for i in 0..MAX_ENTRIES + 20 {
-            let request = c.lookup(&format!("fake://{i}")).to_fetch.unwrap();
+            let request = c
+                .lookup(&format!("https://fake.test/{i}"))
+                .to_fetch
+                .unwrap();
             c.store(request, Err(anyhow::anyhow!("missing")));
         }
-        assert_eq!(c.state.lock().unwrap().entries.len(), MAX_ENTRIES);
+        assert_eq!(lock_state(&c.state).entries.len(), MAX_ENTRIES);
+        let mut in_flight = Vec::with_capacity(MAX_PENDING);
         for i in 0..MAX_PENDING {
-            assert!(c.lookup(&format!("fake://pending{i}")).to_fetch.is_some());
+            let req = c
+                .lookup(&format!("https://fake.test/pending{i}"))
+                .to_fetch
+                .expect("should accept up to MAX_PENDING in-flight fetches");
+            in_flight.push(req);
         }
-        assert!(c.lookup("fake://overflow").to_fetch.is_none());
-        assert_eq!(c.state.lock().unwrap().entries.len(), MAX_ENTRIES);
+        assert!(c.lookup("https://fake.test/overflow").to_fetch.is_none());
+        assert_eq!(lock_state(&c.state).entries.len(), MAX_ENTRIES);
+        drop(in_flight);
     }
 
     #[test]
     fn capacity_eviction_keeps_recently_used_entries() {
         let c = cache();
         for i in 0..MAX_ENTRIES {
-            let request = c.lookup(&format!("fake://{i}")).to_fetch.unwrap();
+            let request = c
+                .lookup(&format!("https://fake.test/{i}"))
+                .to_fetch
+                .unwrap();
             c.store(request, Err(anyhow::anyhow!("missing")));
         }
-        c.lookup("fake://0");
-        c.lookup("fake://new");
-        let cache = c.state.lock().unwrap();
+        c.lookup("https://fake.test/0");
+        let _new = c.lookup("https://fake.test/new");
+        let cache = lock_state(&c.state);
         assert!(
             cache
                 .entries
-                .contains_key(&c.match_provider("fake://0").unwrap())
+                .contains_key(&c.match_provider("https://fake.test/0").unwrap())
         );
         assert!(
             !cache
                 .entries
-                .contains_key(&c.match_provider("fake://1").unwrap())
+                .contains_key(&c.match_provider("https://fake.test/1").unwrap())
         );
+    }
+
+    #[test]
+    fn recovers_cleanly_from_poisoned_mutex() {
+        let c = Arc::new(cache());
+        let state = Arc::clone(&c.state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state.lock().unwrap();
+            panic!("poison cache mutex");
+        })
+        .join();
+        assert!(c.state.is_poisoned());
+        let req = c.lookup("https://fake.test/recovered").to_fetch.unwrap();
+        c.store(req, Err(anyhow::anyhow!("ok")));
+        assert!(matches!(
+            c.lookup_peek("https://fake.test/recovered"),
+            Lookup::Failed
+        ));
     }
 
     #[test]
