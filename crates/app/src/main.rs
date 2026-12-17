@@ -928,14 +928,25 @@ impl BackseaterApp {
         cx.emit(settings_ui::SettingsChanged);
     }
 
-    /// Pulls each tab's live view-owned layout (divider drags, header-arrow
-    /// moves) back into the persisted config, scheduling a debounced persist
-    /// off the synchronous `Render::render` hot path.
+    /// Pulls each tab's live view-owned layout and per-pane chat filters back
+    /// into the persisted config, scheduling a debounced persist off the
+    /// synchronous `Render::render` hot path.
     fn sync_layouts(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         for tab in &mut self.tabs {
-            if *tab.view.read(cx).layout() != tab.config.layout {
-                tab.config.layout = tab.view.read(cx).layout().clone();
+            let view = tab.view.read(cx);
+            if *view.layout() != tab.config.layout {
+                tab.config.layout = view.layout().clone();
+                changed = true;
+            }
+            let primary_filter = view.chat_filter(tabs::ChatPane::Primary);
+            if primary_filter != tab.config.chat_filter {
+                tab.config.chat_filter = primary_filter;
+                changed = true;
+            }
+            let split_filter = view.chat_filter(tabs::ChatPane::Split);
+            if split_filter != tab.config.split_chat_filter {
+                tab.config.split_chat_filter = split_filter;
                 changed = true;
             }
         }
@@ -1579,6 +1590,33 @@ impl BackseaterApp {
         self.update_tab_views(ix, cx, |view, cx| view.set_layout(layout.clone(), cx));
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Updates a single chat pane's message filter for tab `ix` (primary or
+    /// split pane), pushes it to live views, and persists.
+    fn set_chat_filter(
+        &mut self,
+        ix: usize,
+        pane: tabs::ChatPane,
+        filter: bks_core::ChatFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        *tab.config.chat_filter_mut(pane) = filter;
+        self.update_tab_views(ix, cx, move |view, cx| view.set_chat_filter(pane, filter, cx));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Toggles the split chat pane for tab `ix`.
+    fn toggle_split_chat(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let show = !tab.config.layout.contains(tabs::PanelKind::SplitChat);
+        self.set_panel_shown(ix, tabs::PanelKind::SplitChat, show, cx);
     }
 
     /// Toggles whether tab `ix`'s mentions panel shows every tab's mentions
@@ -2915,6 +2953,7 @@ impl BackseaterApp {
                     },
                 ];
                 let has_channel = tab.config.has_channel();
+                let split_active = tab.config.layout.contains(tabs::PanelKind::SplitChat);
                 // Any of the tab's platforms currently live → a green dot on the chip.
                 let any_live = tip_platforms
                     .iter()
@@ -3040,6 +3079,7 @@ impl BackseaterApp {
                         move |menu, _window, _cx| {
                             let for_settings = app.clone();
                             let for_search = app.clone();
+                            let for_split = app.clone();
                             let for_popout = app.clone();
                             let for_close = app.clone();
                             // A comfortable width so the items don't feel cramped.
@@ -3070,6 +3110,21 @@ impl BackseaterApp {
                                                 })
                                                 .ok();
                                         }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(if split_active {
+                                        "Close split chat"
+                                    } else {
+                                        "Split chat"
+                                    })
+                                    .icon(IconName::PanelRight)
+                                    .disabled(!has_channel)
+                                    .on_click(move |_, _, cx| {
+                                        for_split
+                                            .update(cx, |this, cx| this.toggle_split_chat(ix, cx))
+                                            .ok();
+                                    }),
                                 )
                                 .separator()
                                 .item(

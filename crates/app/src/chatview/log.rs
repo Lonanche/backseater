@@ -175,7 +175,7 @@ fn build_inline_preview(
 
 #[derive(Clone, Copy)]
 struct CachedFilterFlags {
-    ignored: bool,
+    hidden: bool,
     mentioned: bool,
     suppressed: bool,
 }
@@ -188,7 +188,12 @@ struct RowFilterCache {
 }
 
 impl RowFilterCache {
-    fn get_or_eval(&mut self, this: &ChatView, msg: &std::sync::Arc<Message>) -> CachedFilterFlags {
+    fn get_or_eval(
+        &mut self,
+        this: &ChatView,
+        pane: crate::tabs::ChatPane,
+        msg: &std::sync::Arc<Message>,
+    ) -> CachedFilterFlags {
         let block_gen = crate::session::twitch_block_generation();
         if self.generation != this.filter_generation || self.block_generation != block_gen {
             self.entries.clear();
@@ -204,18 +209,21 @@ impl RowFilterCache {
         if let Some(&flags) = self.entries.get(&key) {
             return flags;
         }
-        let ignored = this.ignore.matches_message(msg)
+        let hidden = this.ignore.matches_message(msg)
             || (msg.platform == bks_core::Platform::Twitch
-                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login));
-        let flags = if ignored {
+                && crate::session::is_twitch_blocked(&msg.author.user_id, &msg.author.login))
+            || !this
+                .chat_filter(pane)
+                .matches_message(msg, ChatView::author_extra_roles(msg));
+        let flags = if hidden {
             CachedFilterFlags {
-                ignored: true,
+                hidden: true,
                 mentioned: false,
                 suppressed: false,
             }
         } else {
             CachedFilterFlags {
-                ignored: false,
+                hidden: false,
                 mentioned: this.mentions.matches(&msg.raw_text),
                 suppressed: this.suppress.matches_message(msg),
             }
@@ -227,6 +235,7 @@ impl RowFilterCache {
 
 pub(super) struct LogView {
     host: WeakEntity<ChatView>,
+    pane: crate::tabs::ChatPane,
     /// The local date this view was created — the reference "today" for the
     /// trailing new-day band (see [`trailing_day_label`]).
     today: chrono::NaiveDate,
@@ -236,9 +245,10 @@ pub(super) struct LogView {
 }
 
 impl LogView {
-    pub(super) fn new(host: WeakEntity<ChatView>) -> Self {
+    pub(super) fn new(host: WeakEntity<ChatView>, pane: crate::tabs::ChatPane) -> Self {
         Self {
             host,
+            pane,
             today: chrono::Local::now().date_naive(),
             filter_cache: std::rc::Rc::new(std::cell::RefCell::new(RowFilterCache::default())),
         }
@@ -267,19 +277,36 @@ impl Render for LogView {
         let Some(host) = self.host.upgrade() else {
             return div().into_any_element();
         };
-        let (font_size, selection, focus, list_state, log_image_cache, hide_events_in_log, model) = {
+        let pane = self.pane;
+        let pane_ix = pane.index();
+        let (
+            font_size,
+            selection,
+            focus,
+            list_state,
+            log_image_cache,
+            chat_filter,
+            hide_events_in_log,
+            model,
+            paused,
+        ) = {
             let h = host.read(cx);
+            let p = h.pane(pane);
+            let chat_filter = h.chat_filter(pane);
             (
                 h.font_size,
-                h.selection.clone(),
-                h.focus.clone(),
-                h.list_state.clone(),
+                p.selection.clone(),
+                p.focus.clone(),
+                p.list_state.clone(),
                 h.image_cache.clone(),
-                h.config.layout.contains(crate::tabs::PanelKind::Events) && h.config.events_only,
+                chat_filter,
+                !chat_filter.allows_non_chat_row()
+                    || (h.config.layout.contains(crate::tabs::PanelKind::Events)
+                        && h.config.events_only),
                 h.channel.clone(),
+                p.paused,
             )
         };
-        let paused = host.read(cx).log_paused;
 
         // Rebuild the per-frame token registry. This runs only when the log
         // actually re-renders; while the cached paint is reused the registry
@@ -425,16 +452,18 @@ impl Render for LogView {
             let mut hover_track: Option<String> = None;
             // Message rows open the message menu on right-click.
             let mut row_menu_click = None;
+            let mut row_debug_id: Option<String> = None;
             let inner = match row {
                 Row::Message { msg, historical } => {
-                    // This view's own filters (shared buffer, per-view display):
-                    // an ignored message renders as an empty (height-0) row so the
+                    // This pane's own filters (shared buffer, per-pane display):
+                    // a hidden message renders as an empty (height-0) row so the
                     // list stays index-aligned with the shared model; mention tint
                     // is this view's terms.
-                    let cached_filters = filter_cache.borrow_mut().get_or_eval(this, msg);
-                    if cached_filters.ignored {
+                    let cached_filters = filter_cache.borrow_mut().get_or_eval(this, pane, msg);
+                    if cached_filters.hidden {
                         return divider_only(&divider, &trailing);
                     }
+                    row_debug_id = Some(msg.id.clone());
                     let mentioned = cached_filters.mentioned;
                     flash = this.flash_strength_for(msg.platform, &msg.id);
                     // A suspicious-user (monitored/restricted) mark outranks the
@@ -462,7 +491,7 @@ impl Render for LogView {
                     } else {
                         animated_effect.map(|anim| pal.highlight_effect(anim))
                     };
-                    row_menu_click = Some(row_menu_click_for(&render_entity, msg));
+                    row_menu_click = Some(row_menu_click_for(&render_entity, pane, msg));
                     let name_click = name_click_for(&render_entity, msg);
                     let name_right_click = name_right_click_for(&render_entity, msg);
                     let reply_click = matches!(
@@ -489,7 +518,7 @@ impl Render for LogView {
                     // moderates anything (rows whose platform isn't moderated
                     // get all-ghost slots), so a merged feed's messages stay
                     // horizontally aligned; Hover renders it only on the
-                    // moderatable row under the pointer (tracked on the view
+                    // moderatable row under the pointer (tracked on the pane
                     // via the wrapper's `on_hover`, so every frame is laid out
                     // consistently — a group-hover display switch panicked
                     // when hover flipped between prepaint and paint).
@@ -501,7 +530,8 @@ impl Render for LogView {
                             crate::settings::ModButtonMode::Hover => {
                                 can_moderate && {
                                     hover_track = Some(msg.id.clone());
-                                    this.hover_strip_row.as_deref() == Some(msg.id.as_str())
+                                    this.pane(pane).hover_strip_row.as_deref()
+                                        == Some(msg.id.as_str())
                                 }
                             }
                         };
@@ -532,7 +562,7 @@ impl Render for LogView {
                             palette: Some(pal),
                         },
                         font_size,
-                        &this.selection,
+                        &this.pane(pane).selection,
                         &mut ordinal,
                         render::RowHandlers {
                             name_click: Some(name_click),
@@ -551,7 +581,16 @@ impl Render for LogView {
                     )
                     .into_any_element()
                 }
+                Row::System(_) if !chat_filter.allows_non_chat_row() => {
+                    return divider_only(&divider, &trailing);
+                }
                 Row::System(text) => render::render_system(text, font_size).into_any_element(),
+                Row::Error { .. }
+                    if pane == crate::tabs::ChatPane::Split
+                        && !chat_filter.allows_non_chat_row() =>
+                {
+                    return divider_only(&divider, &trailing);
+                }
                 Row::Error { text, action } => {
                     highlight = Some(pal.highlight_error());
                     render::render_error(
@@ -560,7 +599,7 @@ impl Render for LogView {
                             .as_ref()
                             .map(|(label, url)| (label.as_str(), url.as_str())),
                         font_size,
-                        &this.selection,
+                        &this.pane(pane).selection,
                         &mut ordinal,
                     )
                     .into_any_element()
@@ -601,6 +640,9 @@ impl Render for LogView {
                     )
                     .into_any_element()
                 }
+                Row::Live { .. } if !chat_filter.allows_non_chat_row() => {
+                    return divider_only(&divider, &trailing);
+                }
                 Row::Live {
                     platform,
                     live,
@@ -608,6 +650,9 @@ impl Render for LogView {
                 } => {
                     highlight = Some(pal.highlight_live(*live));
                     render::render_live(*platform, *live, title, font_size).into_any_element()
+                }
+                Row::AutoMod { .. } if !chat_filter.allows_non_chat_row() => {
+                    return divider_only(&divider, &trailing);
                 }
                 Row::AutoMod {
                     message_id,
@@ -629,7 +674,7 @@ impl Render for LogView {
                         reason,
                         resolved.as_ref().map(|(s, m)| (*s, m.as_str())),
                         font_size,
-                        &this.selection,
+                        &this.pane(pane).selection,
                         &mut ordinal,
                         automod_click.clone(),
                         Some(&name_click),
@@ -660,6 +705,9 @@ impl Render for LogView {
                 .w_full()
                 .min_w_0()
                 .pb_1()
+                .when_some(row_debug_id, |w, id| {
+                    w.debug_selector(move || format!("chat-row-{pane_ix}-{id}"))
+                })
                 .when_some(divider, |w, label| {
                     w.child(render::render_day_divider(&label, font_size))
                 })
@@ -718,17 +766,18 @@ impl Render for LogView {
                 Some(msg_id) => {
                     let entity = render_entity.clone();
                     wrapper
-                        .id(("mod-hover", ix))
+                        .id(("mod-hover", pane_ix * 1_000_000 + ix))
                         .on_hover(move |hovered, _window, cx| {
                             entity.update(cx, |this, cx| {
+                                let cur = this.pane(pane).hover_strip_row.as_deref();
                                 if *hovered {
-                                    if this.hover_strip_row.as_deref() != Some(msg_id.as_str()) {
-                                        this.hover_strip_row = Some(msg_id.clone());
-                                        this.refresh_log(cx);
+                                    if cur != Some(msg_id.as_str()) {
+                                        this.pane_mut(pane).hover_strip_row = Some(msg_id.clone());
+                                        this.refresh_log_pane(pane, cx);
                                     }
-                                } else if this.hover_strip_row.as_deref() == Some(msg_id.as_str()) {
-                                    this.hover_strip_row = None;
-                                    this.refresh_log(cx);
+                                } else if cur == Some(msg_id.as_str()) {
+                                    this.pane_mut(pane).hover_strip_row = None;
+                                    this.refresh_log_pane(pane, cx);
                                 }
                             });
                         })
@@ -750,7 +799,7 @@ impl Render for LogView {
         let host_down = host.clone();
 
         v_flex()
-            .id("chat-log")
+            .id(("chat-log", pane_ix))
             .track_focus(&focus)
             // Fill the bounds the cached wrapper node resolved (the flex math
             // lives on that node — see [`log_view_style`]); `min_*_0` keep the
@@ -776,7 +825,7 @@ impl Render for LogView {
                 MouseButton::Left,
                 cx.listener(move |_, ev: &gpui::MouseDownEvent, window, cx| {
                     host_down.update(cx, |this, cx| {
-                        this.focus.focus(window, cx);
+                        this.pane(pane).focus.focus(window, cx);
                     });
                     sel_down.start(ev.position);
                     cx.notify();
@@ -838,7 +887,7 @@ impl Render for LogView {
             )
             // When scrolled up off the bottom, show a "jump to latest" pill;
             // while hover-paused at the bottom, a "paused" pill instead.
-            .children(self.jump_to_latest(&host, &list_state, cx))
+            .children(self.jump_to_latest(&host, pane, &list_state, cx))
             .children(self.paused_pill(paused, &list_state, cx))
             // A transient note when a clicked mention can't be jumped to (aged
             // out of the buffer).
@@ -855,10 +904,11 @@ impl LogView {
     fn jump_to_latest(
         &self,
         host: &gpui::Entity<ChatView>,
+        pane: crate::tabs::ChatPane,
         list_state: &gpui::ListState,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let unseen = &host.read(cx).unseen_messages;
+        let unseen = &host.read(cx).pane(pane).unseen_messages;
         if list_state.is_following_tail() {
             // Back at the bottom: everything has been seen.
             unseen.set(0);

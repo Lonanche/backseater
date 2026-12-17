@@ -552,6 +552,12 @@ pub(super) struct RowMenu {
     pub(super) _dismiss: gpui::Subscription,
 }
 
+/// The open per-pane chat filter popover, anchored near its trigger button.
+pub(super) struct FilterPopup {
+    pub(super) pane: tabs::ChatPane,
+    pub(super) anchor: Point<Pixels>,
+}
+
 /// Byte offset where the word ending at `cursor` starts: just past the last
 /// whitespace before the cursor, or 0. The one place the "word at the cursor"
 /// scan lives (Tab completion, the autocomplete popup, and the `:`-stem check

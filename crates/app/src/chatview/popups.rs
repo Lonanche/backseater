@@ -4,9 +4,10 @@ use gpui::{
     App, Context, Entity, FontWeight, MouseButton, Pixels, Point, SharedString, Window, div, img,
     px,
 };
-use gpui_component::button::Button;
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme, Sizable, v_flex};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 use super::ChatView;
 use super::types::*;
@@ -19,6 +20,7 @@ impl ChatView {
     /// ages out of the buffer while the menu is up is a no-op.
     pub(super) fn open_row_menu(
         &mut self,
+        pane: crate::tabs::ChatPane,
         platform: bks_core::Platform,
         msg_id: &str,
         position: Point<Pixels>,
@@ -28,7 +30,7 @@ impl ChatView {
         let Some(msg) = self.message_by_id(platform, msg_id, cx) else {
             return;
         };
-        let selected = self.selection.selected_text();
+        let selected = self.pane(pane).selection.selected_text();
         let can_reply = !self.config.read_only()
             && matches!(
                 msg.platform,
@@ -603,6 +605,168 @@ impl ChatView {
             .into_any_element(),
         )
     }
+
+    pub(super) fn open_filter_popup(
+        &mut self,
+        pane: crate::tabs::ChatPane,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .filter_popup
+            .as_ref()
+            .is_some_and(|open| open.pane == pane)
+        {
+            self.filter_popup = None;
+        } else {
+            self.filter_popup = Some(FilterPopup { pane, anchor });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_filter_popup(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let popup = self.filter_popup.as_ref()?;
+        let pane = popup.pane;
+        let pane_ix = pane.index();
+        let filter = self.chat_filter(pane);
+        let anchor = gpui::point(popup.anchor.x, popup.anchor.y + px(10.));
+        let title = match pane {
+            crate::tabs::ChatPane::Primary => "Chat filters",
+            crate::tabs::ChatPane::Split => "Chat 2 filters",
+        };
+        let checkbox = |id_suffix: &'static str,
+                        label: &'static str,
+                        checked: bool,
+                        mutate: fn(&mut bks_core::ChatFilter, bool)| {
+            let debug_id = SharedString::from(format!("filter-pop-{pane_ix}-{id_suffix}"));
+            Checkbox::new(debug_id.clone())
+                .debug_selector(move || debug_id.to_string())
+                .small()
+                .label(label)
+                .checked(checked)
+                .on_click(cx.listener(move |this, val: &bool, _, cx| {
+                    let mut next = this.chat_filter(pane);
+                    mutate(&mut next, *val);
+                    this.set_chat_filter(pane, next, cx);
+                }))
+        };
+
+        let mut card = v_flex()
+            .occlude()
+            .w(px(236.))
+            .p_3()
+            .gap_2()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_lg()
+            .shadow_lg()
+            .text_color(cx.theme().popover_foreground)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(13.))
+                            .child(SharedString::from(title)),
+                    )
+                    .when(filter.is_active(), |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!("filter-pop-reset-{pane_ix}")))
+                                .label("Reset")
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_chat_filter(pane, bks_core::ChatFilter::default(), cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from("Show only from")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from("Leave all unchecked for everyone")),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(checkbox("broadcaster", "Broadcaster", filter.only_broadcaster, |f, v| {
+                        f.only_broadcaster = v;
+                    }))
+                    .child(checkbox("mods", "Moderators", filter.only_moderators, |f, v| {
+                        f.only_moderators = v;
+                    }))
+                    .child(checkbox("vips", "VIPs", filter.only_vips, |f, v| {
+                        f.only_vips = v;
+                    }))
+                    .child(checkbox("subs", "Subscribers", filter.only_subscribers, |f, v| {
+                        f.only_subscribers = v;
+                    })),
+            )
+            .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from("Hide")),
+            )
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .child(checkbox("emote-only", "Emote-only messages", filter.hide_emote_only, |f, v| {
+                        f.hide_emote_only = v;
+                    }))
+                    .child(checkbox("events", "Events & notices", filter.hide_events, |f, v| {
+                        f.hide_events = v;
+                    })),
+            );
+
+        // Keep clicks on the card background from dismissing through the backdrop.
+        card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        Some(
+            gpui::deferred(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.filter_popup = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        gpui::anchored()
+                            .position(anchor)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(card),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
 }
 
 /// Builds the name-click callback for one message: clicking the author opens that
@@ -614,6 +778,7 @@ impl ChatView {
 /// pointer. Captures the view handle + message id, like the other row callbacks.
 pub(super) fn row_menu_click_for(
     entity: &Entity<ChatView>,
+    pane: crate::tabs::ChatPane,
     msg: &Message,
 ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static {
     let entity = entity.clone();
@@ -621,7 +786,7 @@ pub(super) fn row_menu_click_for(
     let msg_id = msg.id.clone();
     move |ev, window, cx| {
         entity.update(cx, |this, cx| {
-            this.open_row_menu(platform, &msg_id, ev.position, window, cx);
+            this.open_row_menu(pane, platform, &msg_id, ev.position, window, cx);
         });
     }
 }

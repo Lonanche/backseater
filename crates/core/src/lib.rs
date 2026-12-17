@@ -3,6 +3,7 @@
 //! Nothing in this crate depends on a GUI framework or on networking. Adding a
 //! new platform means producing [`Message`] values; the UI only ever reads them.
 
+mod chat_filter;
 mod emote;
 #[cfg(feature = "http")]
 pub mod http;
@@ -16,6 +17,7 @@ mod term_rules;
 mod text;
 mod time;
 
+pub use chat_filter::{AuthorRoles, ChatFilter, is_emote_only};
 pub use emote::{Emote, EmoteTooltip};
 pub use ignore::IgnoreList;
 pub use links::{linkify, mentionize};
