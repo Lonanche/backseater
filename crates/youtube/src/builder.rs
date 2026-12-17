@@ -9,7 +9,8 @@
 //!   Kick builder splits `[emote:…]` markers.
 //! - `liveChatPaidMessageRenderer` / `liveChatPaidStickerRenderer` (Super Chat /
 //!   Super Sticker) → an [`EventKind::Bits`] event (money, closest existing kind).
-//! - `liveChatMembershipItemRenderer` → an [`EventKind::Sub`] event.
+//! - `liveChatMembershipItemRenderer` → an [`EventKind::Sub`] event (new member
+//!   or milestone; a milestone's comment rides as an attached message).
 //! - `liveChatSponsorshipsGiftPurchaseAnnouncementRenderer` → [`EventKind::Gift`].
 //!
 //! Anything else is ignored.
@@ -153,33 +154,7 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     // color their name via `authorNameTextColor` (Super Chat tiers have their
     // own name colors) like a normal message; reuse the same author/element path.
     let message = if with_body {
-        let badges = author_badges(r);
-        let color = author_color(r, &badges);
-        let elements =
-            bks_core::mentionize(bks_core::linkify(parse_message_runs(&r["message"], color)));
-        if elements.is_empty() {
-            None
-        } else {
-            let raw_text = elements_to_text(&elements);
-            Some(Arc::new(Message {
-                id: str_field(r, "id"),
-                platform: Platform::YouTube,
-                channel: String::new(),
-                timestamp,
-                author: build_author(r, author_name.clone(), color, badges),
-                elements,
-                raw_text,
-                reply: None,
-                first_message: false,
-                highlighted: false,
-                historical: false,
-                is_action: false,
-                returning_chatter: false,
-                effect: None,
-                reward_id: None,
-                source: None,
-            }))
-        }
+        attached_message(r, &author_name, timestamp)
     } else {
         None
     };
@@ -195,41 +170,89 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     }
 }
 
+/// The chatter's comment on a Super Chat / member milestone (`message` runs) as
+/// a full chat [`Message`] (author color, badges, inline emotes), rendered as a
+/// line under the event header. `None` when there's no comment.
+fn attached_message(
+    r: &Value,
+    author_name: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> Option<Arc<Message>> {
+    let badges = author_badges(r);
+    let color = author_color(r, &badges);
+    let elements =
+        bks_core::mentionize(bks_core::linkify(parse_message_runs(&r["message"], color)));
+    if elements.is_empty() {
+        return None;
+    }
+    let raw_text = elements_to_text(&elements);
+    Some(Arc::new(Message {
+        id: str_field(r, "id"),
+        platform: Platform::YouTube,
+        channel: String::new(),
+        timestamp,
+        author: build_author(r, author_name.to_string(), color, badges),
+        elements,
+        raw_text,
+        reply: None,
+        first_message: false,
+        highlighted: false,
+        historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
+        reward_id: None,
+        source: None,
+    }))
+}
+
 /// A new member / member milestone → a Sub-kind event.
+///
+/// - New member: only `headerSubtext` ("New member" / "Welcome to <tier>!").
+/// - Milestone: `headerPrimaryText` is "Member for N months", `headerSubtext`
+///   is the membership tier name, and `message` holds the member's optional
+///   comment, which rides as an attached chat line (like a Twitch resub).
 fn membership_event(r: &Value) -> ParsedItem {
     let raw_author = parse_runs_text(&r["authorName"]);
-    let author = bks_core::normalize_username(&raw_author);
-    // `headerSubtext` is "Welcome!" / "Member for N months"; `headerPrimaryText`
-    // exists on milestones. Prefer whichever is present.
-    let header = {
-        let sub = parse_runs_text(&r["headerSubtext"]);
-        if sub.is_empty() {
-            parse_runs_text(&r["headerPrimaryText"])
-        } else {
-            sub
-        }
-    };
+    let author = bks_core::normalize_username(&raw_author).to_string();
     if author.is_empty() {
         return ParsedItem::Ignored;
     }
-    let compact = if header.is_empty() {
-        "became a member".to_string()
+    let timestamp = parse_timestamp_usec(&str_field(r, "timestampUsec"));
+    let primary = parse_runs_text(&r["headerPrimaryText"]);
+    let sub = parse_runs_text(&r["headerSubtext"]);
+    // Always say what happened: the tier name or welcome blurb alone (and
+    // certainly the member's comment alone) doesn't read as a membership.
+    // The tier follows in parentheses when YouTube gives one.
+    let (action, tier) = if primary.is_empty() {
+        ("became a member".to_string(), new_member_tier(&sub))
     } else {
-        header.clone()
+        (
+            lowercase_first(&primary),
+            Some(sub.as_str()).filter(|s| !s.is_empty()),
+        )
     };
-    let text = if header.is_empty() {
-        format!("{author} became a member")
-    } else {
-        format!("{author}: {header}")
+    let compact = match tier {
+        Some(tier) => format!("{action} ({tier})"),
+        None => action,
     };
     ParsedItem::Event {
         kind: EventKind::Sub,
-        text,
-        timestamp: parse_timestamp_usec(&str_field(r, "timestampUsec")),
-        message: None,
-        actor: Some(author.to_string()),
+        text: format!("{author} {compact}"),
+        timestamp,
+        message: attached_message(r, &author, timestamp),
+        actor: Some(author),
         compact: Some(compact),
     }
+}
+
+/// The tier name from a new member's `headerSubtext`, which reads "Welcome to
+/// <tier>!" (InnerTube requests are pinned to `hl=en`). A plain "New member"
+/// or any other wording carries no tier.
+fn new_member_tier(sub: &str) -> Option<&str> {
+    let tier = sub.strip_prefix("Welcome to ")?;
+    let tier = tier.strip_suffix('!').unwrap_or(tier).trim();
+    (!tier.is_empty()).then_some(tier)
 }
 
 /// A gifted-membership announcement → a Gift-kind event.
@@ -796,7 +819,59 @@ mod tests {
         match build_item("chan", &item) {
             ParsedItem::Event { kind, text, .. } => {
                 assert_eq!(kind, EventKind::Sub);
-                assert_eq!(text, "Dave: Welcome!");
+                assert_eq!(text, "Dave became a member");
+            }
+            _ => panic!("expected event"),
+        }
+    }
+
+    #[test]
+    fn new_member_includes_tier_from_welcome() {
+        let item = serde_json::json!({
+            "liveChatMembershipItemRenderer": {
+                "id": "m3",
+                "authorName": { "simpleText": "Dave" },
+                "headerSubtext": { "runs": [
+                    { "text": "Welcome to " }, { "text": "Super Fan" }, { "text": "!" }
+                ] }
+            }
+        });
+        match build_item("chan", &item) {
+            ParsedItem::Event { text, message, .. } => {
+                assert_eq!(text, "Dave became a member (Super Fan)");
+                assert!(message.is_none());
+            }
+            _ => panic!("expected event"),
+        }
+    }
+
+    #[test]
+    fn membership_milestone_keeps_header_and_attaches_comment() {
+        let item = serde_json::json!({
+            "liveChatMembershipItemRenderer": {
+                "id": "m2",
+                "authorName": { "simpleText": "Dave" },
+                "headerPrimaryText": { "runs": [
+                    { "text": "Member for " }, { "text": "6" }, { "text": " months" }
+                ] },
+                "headerSubtext": { "simpleText": "Super Fan" },
+                "message": { "runs": [{ "text": "half a year already!" }] }
+            }
+        });
+        match build_item("chan", &item) {
+            ParsedItem::Event {
+                kind,
+                text,
+                message,
+                compact,
+                ..
+            } => {
+                assert_eq!(kind, EventKind::Sub);
+                assert_eq!(text, "Dave member for 6 months (Super Fan)");
+                assert_eq!(compact.as_deref(), Some("member for 6 months (Super Fan)"));
+                let msg = message.expect("comment should be attached");
+                assert_eq!(msg.raw_text, "half a year already!");
+                assert_eq!(msg.author.display_name, "Dave");
             }
             _ => panic!("expected event"),
         }
