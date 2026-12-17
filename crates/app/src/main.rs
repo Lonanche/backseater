@@ -1643,6 +1643,7 @@ impl BackseaterApp {
 
     /// Updates a single chat pane's message filter for tab `ix` (primary or
     /// split pane), pushes it to live views, and persists.
+    #[cfg(test)]
     fn set_chat_filter(
         &mut self,
         ix: usize,
@@ -1749,15 +1750,6 @@ impl BackseaterApp {
         self.update_tab_views(ix, cx, move |view, _| view.set_event_sounds(sounds));
         self.persist(cx);
         cx.notify();
-    }
-
-    /// Toggles "events only" (hide events from the main log) for tab `ix`.
-    fn set_events_only(&mut self, ix: usize, only: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(ix) else {
-            return;
-        };
-        tab.config.events_only = only;
-        self.push_events_filter(ix, cx);
     }
 
     /// Toggles hiding sub/resub attached messages in tab `ix`'s events panel.

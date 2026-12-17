@@ -186,8 +186,7 @@ impl SettingsView {
             )
             .into_any_element()
     }
-    /// Split-chat toggle and per-pane chat filters ("Chat" and, when split,
-    /// "Chat 2"). All controls toggle live and persist immediately.
+    /// Split-chat toggle. Toggles live and persists immediately.
     pub(super) fn chat_panels_section(
         &self,
         ix: usize,
@@ -209,183 +208,11 @@ impl SettingsView {
             }),
         ));
 
-        let mut col =
-            v_flex()
-                .gap_4()
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(section_title("Split chat"))
-                        .child(split_card),
-                )
-                .child(v_flex().gap_2().child(section_title("Chat filter")).child(
-                    self.chat_filter_card(tabs::ChatPane::Primary, tab.config.chat_filter, cx),
-                ));
-
-        if show_split {
-            col = col.child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title("Chat 2 filter"))
-                    .child(self.chat_filter_card(
-                        tabs::ChatPane::Split,
-                        tab.config.split_chat_filter,
-                        cx,
-                    )),
-            );
-        }
-
-        col.into_any_element()
-    }
-
-    fn chat_filter_card(
-        &self,
-        pane: tabs::ChatPane,
-        filter: bks_core::ChatFilter,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        use gpui_component::checkbox::Checkbox;
-
-        let pane_ix = pane.index();
-        let role_checkbox =
-            |suffix: &'static str,
-             label: &'static str,
-             checked: bool,
-             mutate: fn(&mut bks_core::ChatFilter, bool)| {
-                Checkbox::new(SharedString::from(format!(
-                    "chat-filter-{pane_ix}-{suffix}"
-                )))
-                .small()
-                .label(label)
-                .checked(checked)
-                .on_click(cx.listener(move |this, val: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        let Some(tab) = app.tabs.get(ix) else {
-                            return;
-                        };
-                        let mut next = tab.config.chat_filter(pane);
-                        mutate(&mut next, *val);
-                        app.set_chat_filter(ix, pane, next, cx);
-                    });
-                }))
-                .into_any_element()
-            };
-
-        let muted_fg = cx.theme().muted_foreground;
-        let mut card =
-            setting_card()
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .px_3()
-                        .py_2()
-                        .text_size(px(13.))
-                        .child(div().text_xs().text_color(muted_fg).child(
-                            "Show only matching messages (leave all unchecked to show all).",
-                        ))
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_x_4()
-                                .gap_y_1p5()
-                                .child(role_checkbox(
-                                    "broadcaster",
-                                    "Broadcaster",
-                                    filter.only_broadcaster,
-                                    |f, v| f.only_broadcaster = v,
-                                ))
-                                .child(role_checkbox(
-                                    "mods",
-                                    "Moderators",
-                                    filter.only_moderators,
-                                    |f, v| f.only_moderators = v,
-                                ))
-                                .child(role_checkbox("vips", "VIPs", filter.only_vips, |f, v| {
-                                    f.only_vips = v
-                                }))
-                                .child(role_checkbox(
-                                    "subs",
-                                    "Subscribers",
-                                    filter.only_subscribers,
-                                    |f, v| f.only_subscribers = v,
-                                ))
-                                .child(role_checkbox(
-                                    "mentions",
-                                    "Mentions (this chat)",
-                                    filter.only_mentions,
-                                    |f, v| f.only_mentions = v,
-                                )),
-                        ),
-                )
-                .child(card_divider())
-                .child(switch_row(
-                    SharedString::from(format!("chat-filter-{pane_ix}-emote-only")),
-                    "Hide emote-only messages",
-                    Some("Hide messages that contain only emotes."),
-                    filter.hide_emote_only,
-                    cx.listener(move |this, val: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            let Some(tab) = app.tabs.get(ix) else {
-                                return;
-                            };
-                            let mut next = tab.config.chat_filter(pane);
-                            next.hide_emote_only = *val;
-                            app.set_chat_filter(ix, pane, next, cx);
-                        });
-                    }),
-                ))
-                .child(card_divider())
-                .child(switch_row(
-                    SharedString::from(format!("chat-filter-{pane_ix}-bots")),
-                    "Hide bot messages",
-                    Some("Hide messages from accounts with a bot badge (Twitch, Kick)."),
-                    filter.hide_bots,
-                    cx.listener(move |this, val: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            let Some(tab) = app.tabs.get(ix) else {
-                                return;
-                            };
-                            let mut next = tab.config.chat_filter(pane);
-                            next.hide_bots = *val;
-                            app.set_chat_filter(ix, pane, next, cx);
-                        });
-                    }),
-                ))
-                .child(card_divider())
-                .child(switch_row(
-                    SharedString::from(format!("chat-filter-{pane_ix}-events")),
-                    "Hide events & notices",
-                    Some("Hide channel events, live notices, and system notices in this pane."),
-                    filter.hide_events,
-                    cx.listener(move |this, val: &bool, _, cx| {
-                        this.with_tab(cx, |app, ix, cx| {
-                            let Some(tab) = app.tabs.get(ix) else {
-                                return;
-                            };
-                            let mut next = tab.config.chat_filter(pane);
-                            next.hide_events = *val;
-                            app.set_chat_filter(ix, pane, next, cx);
-                        });
-                    }),
-                ));
-
-        if filter.is_active() {
-            card = card.child(card_divider()).child(
-                h_flex().justify_end().px_3().py_1p5().child(
-                    Button::new(SharedString::from(format!("chat-filter-{pane_ix}-reset")))
-                        .label("Reset filter")
-                        .ghost()
-                        .xsmall()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.with_tab(cx, |app, ix, cx| {
-                                app.set_chat_filter(ix, pane, bks_core::ChatFilter::default(), cx);
-                            });
-                        })),
-                ),
-            );
-        }
-
-        card.into_any_element()
+        v_flex()
+            .gap_2()
+            .child(section_title("Split chat"))
+            .child(split_card)
+            .into_any_element()
     }
 
     /// The Panels category of a tab's settings: an Events-panel card (show
@@ -419,17 +246,6 @@ impl SettingsView {
         ));
 
         if show {
-            let events_only = tab.config.events_only;
-            card = card.child(card_divider()).child(switch_row(
-                "events-only",
-                "Events only",
-                Some("Hide events from the chat log; they show only in the panel."),
-                events_only,
-                cx.listener(move |this, checked: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| app.set_events_only(ix, *checked, cx));
-                }),
-            ));
-
             card = card.child(card_divider()).child(switch_row(
                 "hide-sub-messages",
                 "Hide sub messages",

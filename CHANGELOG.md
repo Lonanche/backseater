@@ -3,6 +3,14 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.9.6
+
+**TL;DR:** Simplified tab settings by removing duplicate chat filter controls so all chat filters live in one place.
+
+### Improvements
+
+- **Single place for chat filters:** Removed the duplicate Chat filter / Chat 2 filter sections and the redundant Events only toggle from tab settings — use the chat filters dropdown menu on each chat pane instead.
+
 ## v0.9.5
 
 **TL;DR:** Split a chat into two panes with their own filters, see Streamlabs and StreamElements donations right in chat, and enjoy a big round of under-the-hood stability and speed fixes.
