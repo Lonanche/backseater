@@ -279,7 +279,11 @@ impl ChatView {
                         },
                         expandable,
                         expanded_names: names,
-                        mention_click: Some(mention_click_for_platform(&view, ev.platform)),
+                        mention_click: ev
+                            .details
+                            .donation_provider
+                            .is_none()
+                            .then(|| mention_click_for_platform(&view, ev.platform)),
                     },
                     font_size,
                 );
@@ -320,22 +324,39 @@ impl ChatView {
         // shape as `panel_scroll_list`, but the overlay scrollbar drives the
         // `ListState` instead of a `ScrollHandle`; tailing is the list's native
         // `FollowMode::Tail`.
-        let body = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(
-                gpui::image_cache(self.image_cache.clone())
-                    .size_full()
-                    .text_size(px(font_size))
-                    .child(events_list),
-            )
-            // Mounted only while scrolled off the bottom, like the chat log's —
-            // tail-follow offset changes otherwise keep the bar visible.
-            .when(!self.events_list_state.is_following_tail(), |d| {
-                d.vertical_scrollbar(&self.events_list_state)
-            })
-            .into_any_element();
+        let body = if self.events_shown.is_empty() {
+            let any_donations = self.channel.read(cx).donation_status.any_active();
+            div()
+                .flex_1()
+                .min_h_0()
+                .px_2()
+                .pt_1()
+                .text_size(px(font_size * 0.82))
+                .text_color(cx.theme().muted_foreground)
+                .child(if any_donations {
+                    "Listening for channel events & donations…"
+                } else {
+                    "No events yet."
+                })
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    gpui::image_cache(self.image_cache.clone())
+                        .size_full()
+                        .text_size(px(font_size))
+                        .child(events_list),
+                )
+                // Mounted only while scrolled off the bottom, like the chat log's —
+                // tail-follow offset changes otherwise keep the bar visible.
+                .when(!self.events_list_state.is_following_tail(), |d| {
+                    d.vertical_scrollbar(&self.events_list_state)
+                })
+                .into_any_element()
+        };
         self.aux_panel("events-panel", "Events", tabs::PanelKind::Events, body, cx)
     }
 
@@ -403,6 +424,81 @@ impl ChatView {
             .child(SharedString::from(glyph))
     }
 
+    /// Compact donation-feed status pills rendered in the Events panel header
+    /// when Streamlabs and/or StreamElements tokens are active on this tab.
+    /// Clicking opens Tab Settings directly to the Donations page.
+    fn events_donation_pills(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        use crate::donations::ProviderConnectionState;
+        use bks_platform::DonationProvider;
+
+        let status = self.channel.read(cx).donation_status.clone();
+        if !status.any_active() {
+            return None;
+        }
+        let mut row = h_flex().items_center().gap_1();
+        for provider in DonationProvider::ALL {
+            let state = status.get(provider);
+            if matches!(state, ProviderConnectionState::Disconnected) {
+                continue;
+            }
+            let (dot_color, tip) = match state {
+                ProviderConnectionState::Connected { detail } => {
+                    let detail = detail
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    (
+                        gpui::rgb(render::live_text()),
+                        format!(
+                            "{}: Connected{detail} — click to configure",
+                            provider.label()
+                        ),
+                    )
+                }
+                ProviderConnectionState::Connecting => (
+                    gpui::rgb(0xf59e0b),
+                    format!("{}: Connecting… — click to configure", provider.label()),
+                ),
+                ProviderConnectionState::Error(err) => (
+                    gpui::rgb(render::highlight_error().1),
+                    format!("{}: {err} — click to configure", provider.label()),
+                ),
+                ProviderConnectionState::Disconnected => continue,
+            };
+            row = row.child(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "events-don-pill-{}",
+                        provider.short_tag()
+                    )))
+                    .items_center()
+                    .gap_1()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_full()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(render::chrome_hover()))
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.emit(DonationSettingsRequested)),
+                    )
+                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px((self.font_size * 0.62).clamp(9.5, 11.5)))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(provider.short_tag())),
+                    ),
+            );
+        }
+        Some(row.into_any_element())
+    }
+
     /// A panel's pinned header: the muted label plus ◀ ▲ ▼ ▶ buttons that move
     /// the panel through the layout grid (its position persists per tab).
     pub(super) fn panel_header(
@@ -412,16 +508,25 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         use tabs::MoveDir;
+        let donation_pills = (kind == tabs::PanelKind::Events)
+            .then(|| self.events_donation_pills(cx))
+            .flatten();
         h_flex()
             .pl_2()
             .pr_1()
             .justify_between()
             .items_center()
             .child(
-                div()
-                    .text_size(px(self.font_size * 0.72))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(label.into()),
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(self.font_size * 0.72))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label.into()),
+                    )
+                    .children(donation_pills),
             )
             .child(
                 h_flex()
@@ -556,7 +661,10 @@ impl ChatView {
 
     /// Compact banner shown above the primary log in single-panel mode whenever
     /// a chat filter is active, so hidden messages never go unnoticed.
-    pub(super) fn render_active_filter_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    pub(super) fn render_active_filter_bar(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let summary = self.config.chat_filter.summary()?;
         Some(
             h_flex()

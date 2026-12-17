@@ -410,6 +410,7 @@ impl Render for LogView {
             log_image_cache,
             chat_filter,
             hide_events_in_log,
+            show_test_donations,
             model,
             paused,
         ) = {
@@ -426,6 +427,7 @@ impl Render for LogView {
                 !chat_filter.allows_non_chat_row()
                     || (h.config.layout.contains(crate::tabs::PanelKind::Events)
                         && h.config.events_only),
+                h.config.show_test_donations,
                 h.channel.clone(),
                 p.paused,
             )
@@ -661,7 +663,11 @@ impl Render for LogView {
                     )
                     .into_any_element()
                 }
-                Row::Event { .. } if hide_events_in_log => {
+                Row::Event { donation, .. }
+                    if hide_events_in_log
+                        || (!show_test_donations
+                            && donation.as_deref().is_some_and(|d| d.is_test)) =>
+                {
                     return divider_only(&divider, &trailing);
                 }
                 Row::Event {
@@ -673,14 +679,19 @@ impl Render for LogView {
                     accent,
                     actor,
                     source,
+                    donation,
                     ..
                 } => {
                     highlight = Some(pal.highlight_event(*kind, *accent));
-                    let mention_click = match *platform {
-                        Platform::Twitch => Some(&twitch_mention_click),
-                        Platform::Kick => Some(&kick_mention_click),
-                        Platform::YouTube => Some(&youtube_mention_click),
-                        _ => None,
+                    let mention_click = if donation.is_some() {
+                        None
+                    } else {
+                        match *platform {
+                            Platform::Twitch => Some(&twitch_mention_click),
+                            Platform::Kick => Some(&kick_mention_click),
+                            Platform::YouTube => Some(&youtube_mention_click),
+                            _ => None,
+                        }
                     };
                     let ev_cosmetics = message
                         .as_deref()
@@ -696,6 +707,7 @@ impl Render for LogView {
                         *accent,
                         actor.as_deref(),
                         source.as_ref(),
+                        donation.as_deref(),
                         mention_click,
                         font_size,
                         false,

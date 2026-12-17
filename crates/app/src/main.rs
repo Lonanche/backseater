@@ -17,6 +17,7 @@ mod chatview;
 mod child_window;
 mod commands;
 mod controller;
+mod donations;
 mod emote_cache;
 mod http_client;
 mod image_cache;
@@ -124,6 +125,13 @@ struct TabEntry {
     /// Keeps the [`LayoutChanged`](chatview::LayoutChanged) subscription
     /// (view-side divider drag / panel move / remove → debounced persist) alive.
     _layout_sub: gpui::Subscription,
+    /// Keeps the [`DonationSettingsRequested`](chatview::DonationSettingsRequested)
+    /// subscription (Events panel donation pill → Tab Settings → Donations) alive.
+    _donation_settings_sub: gpui::Subscription,
+    /// Keeps the [`DonationStatusChanged`](chatview::DonationStatusChanged)
+    /// subscription alive so live Streamlabs/StreamElements status updates repaint
+    /// the Settings window immediately.
+    _donation_status_sub: gpui::Subscription,
 }
 
 /// Compiles mention terms into a matcher with the per-term mute flags applied
@@ -639,6 +647,8 @@ impl BackseaterApp {
         let _activate_sub = Self::subscribe_tab_activate(&view, id, cx);
         let _settings_sub = Self::subscribe_tab_settings(&view, id, cx);
         let _layout_sub = Self::subscribe_tab_layout(&view, id, cx);
+        let _donation_settings_sub = Self::subscribe_tab_donation_settings(&view, id, cx);
+        let _donation_status_sub = Self::subscribe_tab_donation_status(&view, cx);
         TabEntry {
             id,
             config,
@@ -650,6 +660,8 @@ impl BackseaterApp {
             _activate_sub,
             _settings_sub,
             _layout_sub,
+            _donation_settings_sub,
+            _donation_status_sub,
         }
     }
 
@@ -755,6 +767,34 @@ impl BackseaterApp {
                 cfg.chat_filter = next_primary;
                 cfg.split_chat_filter = next_split;
                 this.schedule_layout_save(cx);
+            },
+        )
+    }
+
+    fn subscribe_tab_donation_settings(
+        view: &Entity<ChatView>,
+        id: u64,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(
+            view,
+            move |this, _view, _ev: &chatview::DonationSettingsRequested, cx| {
+                if let Some(ix) = this.tabs.iter().position(|t| t.id == id) {
+                    this.open_tab_donations(ix, cx);
+                }
+            },
+        )
+    }
+
+    fn subscribe_tab_donation_status(
+        view: &Entity<ChatView>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        cx.subscribe(
+            view,
+            move |_, _view, _ev: &chatview::DonationStatusChanged, cx| {
+                cx.emit(settings_ui::SettingsChanged);
+                cx.notify();
             },
         )
     }
@@ -1108,6 +1148,14 @@ impl BackseaterApp {
             return; // Keep at least one tab.
         }
         let removed = self.tabs.remove(ix);
+        if let Some(key) = removed.config.donation_key.as_deref()
+            && !self
+                .tabs
+                .iter()
+                .any(|t| t.config.donation_key.as_deref() == Some(key))
+        {
+            donations::store::remove_key(key);
+        }
         // Drop its mentions so the shared feed doesn't offer dead jumps.
         self.mention_store
             .update(cx, |store, cx| store.remove_tab(removed.id, cx));
@@ -1239,6 +1287,14 @@ impl BackseaterApp {
             return;
         }
         self.show_settings_panel(Panel::Tab(ix), cx);
+    }
+
+    /// Opens tab `ix`'s settings focused directly on the Donations page.
+    fn open_tab_donations(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tabs.get(ix).is_none() {
+            return;
+        }
+        self.show_settings_panel_inner(Panel::Tab(ix), true, cx);
     }
 
     /// Pops tab `ix` out into its own OS window: a
@@ -1401,6 +1457,15 @@ impl BackseaterApp {
     /// Shows `panel` in the settings child window (opening it if needed,
     /// re-pointing + focusing it if already open).
     fn show_settings_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        self.show_settings_panel_inner(panel, false, cx);
+    }
+
+    fn show_settings_panel_inner(
+        &mut self,
+        panel: Panel,
+        focus_donations: bool,
+        cx: &mut Context<Self>,
+    ) {
         let host = cx.entity();
         child_window::ChildWindowSlot::open_or_focus(
             self,
@@ -1413,13 +1478,24 @@ impl BackseaterApp {
                 persist: None,
             },
             panel,
-            |app, handle, view, panel, cx| {
+            move |app, handle, view, panel, cx| {
                 let _ = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.set_panel_from(panel, app, window, cx));
+                    view.update(cx, |view, cx| {
+                        view.set_panel_from(panel, app, window, cx);
+                        if focus_donations {
+                            view.show_tab_donations(cx);
+                        }
+                    });
                 });
                 cx.notify();
             },
-            move |panel, window, cx| SettingsView::new(host, panel, window, cx),
+            move |panel, window, cx| {
+                let mut view = SettingsView::new(host, panel, window, cx);
+                if focus_donations {
+                    view.show_tab_donations(cx);
+                }
+                view
+            },
             move |app, handle, view, pending, cx| {
                 if let Some(pending) = pending.filter(|&p| p != panel) {
                     let _ = handle.update(cx, |_, window, cx| {
@@ -1512,6 +1588,8 @@ impl BackseaterApp {
             let _activate_sub = Self::subscribe_tab_activate(&view, id, cx);
             let _settings_sub = Self::subscribe_tab_settings(&view, id, cx);
             let _layout_sub = Self::subscribe_tab_layout(&view, id, cx);
+            let _donation_settings_sub = Self::subscribe_tab_donation_settings(&view, id, cx);
+            let _donation_status_sub = Self::subscribe_tab_donation_status(&view, cx);
             self.tabs[ix] = TabEntry {
                 id,
                 config: config.clone(),
@@ -1523,6 +1601,8 @@ impl BackseaterApp {
                 _activate_sub,
                 _settings_sub,
                 _layout_sub,
+                _donation_settings_sub,
+                _donation_status_sub,
             };
             // Keep any popped-out mirrors of this tab pointing at the new channels.
             self.popout_views
@@ -1574,7 +1654,9 @@ impl BackseaterApp {
             return;
         };
         *tab.config.chat_filter_mut(pane) = filter;
-        self.update_tab_views(ix, cx, move |view, cx| view.set_chat_filter(pane, filter, cx));
+        self.update_tab_views(ix, cx, move |view, cx| {
+            view.set_chat_filter(pane, filter, cx)
+        });
         self.persist(cx);
         cx.notify();
     }
@@ -1694,6 +1776,85 @@ impl BackseaterApp {
         };
         tab.config.collapse_gift_subs = collapse;
         self.push_events_filter(ix, cx);
+    }
+
+    /// Returns the live Streamlabs / StreamElements connection status for tab `ix`.
+    fn tab_donation_status(&self, ix: usize, cx: &gpui::App) -> donations::DonationStatus {
+        self.tabs
+            .get(ix)
+            .map(|tab| tab.view.read(cx).donation_status(cx))
+            .unwrap_or_default()
+    }
+
+    /// Saves or clears a Streamlabs / StreamElements token for tab `ix`,
+    /// encrypted in the OS keyring, and live-connects or disconnects the worker
+    /// without interrupting chat.
+    fn set_tab_donation_token(
+        &mut self,
+        ix: usize,
+        provider: bks_platform::DonationProvider,
+        token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        let had_key = tab.config.donation_key.is_some();
+        let existing_key = tab.config.donation_key.clone();
+        let mut tokens = donations::store::get_tokens(existing_key.as_deref());
+        tokens.set_token(provider, token);
+
+        if !had_key {
+            if tokens.is_empty() {
+                return;
+            }
+            let key = donations::store::generate_key();
+            donations::store::set_tokens(&key, tokens);
+            tab.config.donation_key = Some(key);
+            let config = tab.config.clone();
+            // Switch to a tab-scoped ChannelModel keeping all existing scrollback
+            // and reusing all live Twitch/Kick/YouTube/TikTok shared sources.
+            self.update_tab_views(ix, cx, |view, cx| view.reconnect(config.clone(), true, cx));
+        } else if let Some(key) = existing_key {
+            donations::store::set_tokens(&key, tokens.clone());
+            if tokens.is_empty() {
+                tab.config.donation_key = None;
+            }
+            // Hot-reload only the changed donation worker in place.
+            let view = tab.view.clone();
+            view.update(cx, |view, cx| view.set_donation_tokens(tokens, cx));
+        }
+
+        self.persist(cx);
+        cx.emit(settings_ui::SettingsChanged);
+        cx.notify();
+    }
+
+    /// Toggles whether test donations show in tab `ix`'s Events panel and log.
+    fn set_show_test_donations(&mut self, ix: usize, show: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        tab.config.show_test_donations = show;
+        self.update_tab_views(ix, cx, move |view, cx| {
+            view.set_show_test_donations(show, cx)
+        });
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Fires a local test donation preview into tab `ix`'s Events panel (also
+    /// ensures test donations are visible if the user clicked the preview button).
+    fn send_test_donation(
+        &mut self,
+        ix: usize,
+        provider: bks_platform::DonationProvider,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        tab.view.read(cx).send_test_donation(provider, cx);
     }
 
     /// Opens the app-wide settings window: an Account section (Twitch/Kick login)
@@ -3239,11 +3400,15 @@ impl BackseaterApp {
                                     })
                                     .icon(IconName::PanelRight)
                                     .disabled(!has_channel)
-                                    .on_click(move |_, _, cx| {
-                                        for_split
-                                            .update(cx, |this, cx| this.toggle_split_chat(ix, cx))
-                                            .ok();
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            for_split
+                                                .update(cx, |this, cx| {
+                                                    this.toggle_split_chat(ix, cx)
+                                                })
+                                                .ok();
+                                        },
+                                    ),
                                 )
                                 .separator()
                                 .item(

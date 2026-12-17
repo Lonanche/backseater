@@ -107,6 +107,9 @@ pub struct ChannelKey {
     pub kick: String,
     pub youtube: String,
     pub tiktok: String,
+    /// Opaque donation-token key scoping third-party donation feeds to a
+    /// specific tab (empty when no donation feed is configured).
+    pub donation_key: String,
 }
 
 impl ChannelKey {
@@ -116,17 +119,22 @@ impl ChannelKey {
             kick: crate::bridge::canonical_channel(Platform::Kick, kick),
             youtube: crate::bridge::canonical_channel(Platform::YouTube, youtube),
             tiktok: crate::bridge::canonical_channel(Platform::TikTok, tiktok),
+            donation_key: String::new(),
         }
     }
 
     /// Builds a normalized [`ChannelKey`] from a tab configuration.
     pub fn from_tab(tab: &crate::tabs::TabConfig) -> Self {
-        Self::new(
+        let mut key = Self::new(
             tab.channel(Platform::Twitch),
             tab.channel(Platform::Kick),
             tab.channel(Platform::YouTube),
             tab.channel(Platform::TikTok),
-        )
+        );
+        if let Some(dk) = &tab.donation_key {
+            key.donation_key = dk.trim().to_string();
+        }
+        key
     }
 
     /// A key with no channels at all — an unconfigured tab, never shared.
@@ -135,6 +143,7 @@ impl ChannelKey {
             && self.kick.is_empty()
             && self.youtube.is_empty()
             && self.tiktok.is_empty()
+            && self.donation_key.is_empty()
     }
 }
 
@@ -221,6 +230,8 @@ pub enum ChannelEvent {
     WentLive {
         platform: bks_core::Platform,
     },
+    /// Streamlabs / StreamElements connection status changed for this channel.
+    DonationStatusChanged,
 }
 
 /// Match identities after the structural event batch has settled; indices in an
@@ -377,6 +388,13 @@ pub struct ChannelModel {
     /// popouts/duplicates), each with its own sound filter, and the first
     /// sound-enabled view to claim wins so one event pings once app-wide.
     event_sound_mark: std::cell::Cell<u64>,
+    /// Live connection status of Streamlabs / StreamElements donation feeds.
+    pub donation_status: crate::donations::DonationStatus,
+    /// Supervises the Streamlabs / StreamElements WebSocket tasks for this channel.
+    donations: crate::donations::DonationHandle,
+    /// Watches [`donations`](Self::donations) status changes and reflects them into
+    /// [`donation_status`](Self::donation_status) + [`ChannelEvent::DonationStatusChanged`].
+    _donation_status_task: Task<()>,
     /// The connection handle (send/moderation), shared by every view.
     pub controller: Controller,
     /// Drains the connection's event stream into this model. Dropping the model
@@ -397,6 +415,24 @@ impl ChannelModel {
     pub fn event_at(&self, seq: u64) -> Option<&RetainedEvent> {
         let ix = seq.checked_sub(self.events_base)?;
         self.events.get(ix as usize)
+    }
+
+    /// Hot-reloads this channel's Streamlabs / StreamElements donation feeds
+    /// without reconnecting any chat platforms.
+    pub fn set_donation_tokens(
+        &mut self,
+        tokens: crate::donations::DonationTokens,
+        cx: &mut Context<Self>,
+    ) {
+        self.donations.apply_tokens(tokens);
+        self.donation_status = self.donations.status();
+        cx.emit(ChannelEvent::DonationStatusChanged);
+        cx.notify();
+    }
+
+    /// Fires a local test donation preview into this channel's Events panel.
+    pub fn send_test_donation(&self, provider: bks_platform::DonationProvider) {
+        self.donations.send_test_donation(provider);
     }
 
     /// Claims the alert ping for event `seq`: true exactly once per event no
@@ -854,6 +890,14 @@ impl ChannelModel {
         let accent = details.accent;
         let actor = details.actor.clone();
         let source = details.source.clone();
+        let donation = details.donation_provider.map(|provider| {
+            Box::new(crate::chatview::DonationRowDetails {
+                provider,
+                amount: details.donation_amount.clone().unwrap_or_default(),
+                message: details.donation_message.clone(),
+                is_test: details.is_test,
+            })
+        });
         self.events.push_back(RetainedEvent {
             platform,
             kind,
@@ -886,6 +930,7 @@ impl ChannelModel {
                 accent,
                 actor,
                 source,
+                donation,
                 historical: false,
             },
             cx,
@@ -1045,6 +1090,14 @@ impl ChannelModel {
                 // the panel would misread it as live activity. Gift grouping
                 // and reward pairing are live/panel concerns, skipped with it.
                 if seed_historical || details.historical {
+                    let donation = details.donation_provider.map(|provider| {
+                        Box::new(crate::chatview::DonationRowDetails {
+                            provider,
+                            amount: details.donation_amount.unwrap_or_default(),
+                            message: details.donation_message,
+                            is_test: details.is_test,
+                        })
+                    });
                     let row = Row::Event {
                         platform,
                         kind,
@@ -1054,6 +1107,7 @@ impl ChannelModel {
                         accent: details.accent,
                         actor: details.actor,
                         source: details.source,
+                        donation,
                         historical: true,
                     };
                     match self.historical_insert_ix(timestamp) {
@@ -1523,12 +1577,14 @@ impl Global for ChannelStore {}
 /// Returns the shared [`ChannelModel`] for `key`, connecting on first use. Later
 /// views of the same key get the same entity (shared buffer + connection). An
 /// empty key (unconfigured tab) always gets a fresh, unregistered model.
+#[allow(clippy::too_many_arguments)]
 pub fn get_or_create(
     key: ChannelKey,
     config_twitch: &str,
     config_kick: &str,
     config_youtube: &str,
     config_tiktok: &str,
+    donation_key: Option<&str>,
     session: Session,
     cx: &mut App,
 ) -> Entity<ChannelModel> {
@@ -1543,11 +1599,13 @@ pub fn get_or_create(
         return model;
     }
 
+    let donation_tokens = crate::donations::store::get_tokens(donation_key);
     let model = build_model(
         config_twitch,
         config_kick,
         config_youtube,
         config_tiktok,
+        donation_tokens,
         session,
         cx,
     );
@@ -1566,18 +1624,33 @@ fn build_model(
     kick: &str,
     youtube: &str,
     tiktok: &str,
+    donation_tokens: crate::donations::DonationTokens,
     session: Session,
     cx: &mut App,
 ) -> Entity<ChannelModel> {
-    let (rx, controller) = crate::bridge::connect(session, twitch, kick, youtube, tiktok);
-    model_from_connection(rx, controller, cx)
+    let (rx, controller, donations) =
+        crate::bridge::connect(session, twitch, kick, youtube, tiktok, donation_tokens);
+    model_from_connection(rx, controller, donations, cx)
 }
 
 fn model_from_connection(
     rx: smol::channel::Receiver<DeliveredEvent>,
     controller: Controller,
+    donations: crate::donations::DonationHandle,
     cx: &mut App,
 ) -> Entity<ChannelModel> {
+    let initial_donation_status = donations.status();
+    let mut status_rx = donations.subscribe_status();
+    let (status_tx_ui, status_rx_ui) =
+        smol::channel::bounded::<crate::donations::DonationStatus>(16);
+    controller.runtime().spawn(async move {
+        while status_rx.changed().await.is_ok() {
+            let next = status_rx.borrow_and_update().clone();
+            if status_tx_ui.send(next).await.is_err() {
+                break;
+            }
+        }
+    });
     cx.new(|cx| {
         let drain = cx.spawn(async move |weak: WeakEntity<ChannelModel>, cx| {
             while let Ok(event) = rx.recv().await {
@@ -1591,6 +1664,20 @@ fn model_from_connection(
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(1))
                         .await;
+                }
+            }
+        });
+        let donation_status_task = cx.spawn(async move |weak: WeakEntity<ChannelModel>, cx| {
+            while let Ok(status) = status_rx_ui.recv().await {
+                let ok = weak.update(cx, |model, cx| {
+                    if model.donation_status != status {
+                        model.donation_status = status;
+                        cx.emit(ChannelEvent::DonationStatusChanged);
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
                 }
             }
         });
@@ -1620,6 +1707,9 @@ fn model_from_connection(
             pending_reward_msgs: HashMap::new(),
             recent_reward_events: HashMap::new(),
             event_sound_mark: std::cell::Cell::new(0),
+            donation_status: initial_donation_status,
+            donations,
+            _donation_status_task: donation_status_task,
             controller,
             _drain: drain,
         }
@@ -1634,14 +1724,11 @@ pub(crate) fn register_for_test(
     cx: &mut App,
 ) -> Entity<ChannelModel> {
     let (tx, rx) = smol::channel::bounded(1024);
-    let controller = Controller::new(
-        session,
-        tx,
-        tokio::runtime::Handle::current(),
-        twitch.into(),
-        String::new(),
-    );
-    let model = model_from_connection(rx, controller, cx);
+    let rt = tokio::runtime::Handle::current();
+    let donations =
+        crate::donations::DonationHandle::inert(rt.clone(), Platform::Twitch, tx.clone().into());
+    let controller = Controller::new(session, tx, rt, twitch.into(), String::new());
+    let model = model_from_connection(rx, controller, donations, cx);
     let mut store = ChannelStore::default();
     store
         .channels
@@ -1997,5 +2084,91 @@ mod tests {
         assert_eq!(pending.len(), 4);
         assert!(!pending.contains_key(&(Platform::Twitch, "g0".into())));
         assert!(pending.contains_key(&(Platform::Twitch, "g9".into())));
+    }
+
+    #[test]
+    fn donation_key_scopes_channel_key_to_specific_tab() {
+        let mut plain = crate::tabs::TabConfig::empty();
+        plain.twitch_channel = "streamer".into();
+        let mut with_donations = plain.clone();
+        with_donations.donation_key = Some("don_tab1".into());
+        let mut other_tab = plain.clone();
+        other_tab.donation_key = Some("don_tab2".into());
+
+        assert_ne!(
+            ChannelKey::from_tab(&plain),
+            ChannelKey::from_tab(&with_donations)
+        );
+        assert_ne!(
+            ChannelKey::from_tab(&with_donations),
+            ChannelKey::from_tab(&other_tab)
+        );
+        assert_eq!(
+            ChannelKey::from_tab(&with_donations),
+            ChannelKey::from_tab(&with_donations)
+        );
+    }
+
+    #[gpui::test]
+    fn donation_events_retain_details_and_filter_test_donations(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let model = cx.update(|cx| register_for_test(Session::for_test(), "fixture", cx));
+        let make_ev = |is_test: bool, text: &str| {
+            ChatEvent::Event(Box::new(bks_platform::EventPayload {
+                platform: Platform::Twitch,
+                kind: EventKind::Donation,
+                text: text.into(),
+                timestamp: Utc::now(),
+                message: None,
+                details: EventDetails {
+                    actor: Some("GenerousViewer".into()),
+                    compact: Some("donated $10.00".into()),
+                    accent: Some(bks_platform::DonationProvider::Streamlabs.accent_color()),
+                    donation_provider: Some(bks_platform::DonationProvider::Streamlabs),
+                    donation_amount: Some("$10.00".into()),
+                    donation_message: Some("Keep it up!".into()),
+                    is_test,
+                    ..Default::default()
+                },
+            }))
+        };
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                model.push(DeliveredEvent::live(make_ev(false, "real tip")), cx);
+                model.push(DeliveredEvent::live(make_ev(true, "test tip")), cx);
+                assert_eq!(model.events.len(), 2);
+                assert_eq!(
+                    model.events[0].details.donation_provider,
+                    Some(bks_platform::DonationProvider::Streamlabs)
+                );
+                assert_eq!(
+                    model.events[0].details.donation_amount.as_deref(),
+                    Some("$10.00")
+                );
+                assert_eq!(
+                    model.events[0].details.donation_message.as_deref(),
+                    Some("Keep it up!")
+                );
+                let all = crate::tabs::EventFilter::default();
+                assert_eq!(
+                    crate::chatview::filtered_event_seqs(model, all, true, true).len(),
+                    2
+                );
+                assert_eq!(
+                    crate::chatview::filtered_event_seqs(model, all, true, false).len(),
+                    1
+                );
+                let mut no_don = all;
+                *no_don.toggle_mut(EventKind::Donation) = false;
+                assert_eq!(
+                    crate::chatview::filtered_event_seqs(model, no_don, true, true).len(),
+                    0
+                );
+            })
+        });
     }
 }

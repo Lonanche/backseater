@@ -97,6 +97,17 @@ pub(super) const SEARCH_MIN_SIZE: gpui::Size<Pixels> = gpui::Size {
     height: px(280.),
 };
 
+/// Structured donation metadata attached to a [`Row::Event`] emitted by a
+/// Streamlabs or StreamElements token feed. Boxed on `Row::Event` so normal
+/// chat rows stay compact.
+#[derive(Clone, Debug)]
+pub(crate) struct DonationRowDetails {
+    pub(crate) provider: bks_platform::DonationProvider,
+    pub(crate) amount: String,
+    pub(crate) message: Option<String>,
+    pub(crate) is_test: bool,
+}
+
 /// A row in the chat log: a real message or a connector notice. Message rows hold
 /// an immutable [`Arc<Message>`] so the same message can be shared cheaply (the
 /// coming shared-channel store); its removed/decorated state (struck on ban/
@@ -138,6 +149,9 @@ pub(crate) enum Row {
         /// Shared-chat source channel id when the public event was relayed from
         /// another channel in a shared-chat session.
         source: Option<bks_core::MessageSource>,
+        /// Third-party donation details (Streamlabs / StreamElements), when this
+        /// row represents a live donation alert.
+        donation: Option<Box<DonationRowDetails>>,
         /// Replayed from the join backlog (`EventDetails::historical`): sorted
         /// into the log by timestamp, rendered faded, never flashes the tab —
         /// like [`Message::historical`].
@@ -600,6 +614,18 @@ pub(crate) struct SettingsRequested;
 
 impl gpui::EventEmitter<SettingsRequested> for ChatView {}
 
+/// Emitted by the Events panel's donation status pill; the app answers by
+/// opening this tab's settings directly on the Donations page.
+pub(crate) struct DonationSettingsRequested;
+
+impl gpui::EventEmitter<DonationSettingsRequested> for ChatView {}
+
+/// Emitted when Streamlabs / StreamElements connection status changes on this
+/// view's channel model so the Settings window refreshes its live status pills.
+pub(crate) struct DonationStatusChanged;
+
+impl gpui::EventEmitter<DonationStatusChanged> for ChatView {}
+
 /// The open right-click message menu: the kit menu entity, where it was
 /// opened (window coordinates), and the subscription that clears it on dismiss.
 pub(super) struct RowMenu {
@@ -660,16 +686,18 @@ pub(super) fn starts_with_ci(name: &str, stem_lc: &str) -> bool {
 
 /// The stable sequence numbers of the model's retained events that pass
 /// `filter` — seeds a view's events panel (see [`ChatView::events_shown`]).
-pub(super) fn filtered_event_seqs(
+pub(crate) fn filtered_event_seqs(
     model: &crate::channel_store::ChannelModel,
     filter: tabs::EventFilter,
     collapse_gifts: bool,
+    show_test_donations: bool,
 ) -> std::collections::VecDeque<u64> {
     model
         .events
         .iter()
         .enumerate()
         .filter(|(_, ev)| filter.enabled(ev.kind))
+        .filter(|(_, ev)| show_test_donations || !ev.details.is_test)
         // Collapsing hides a mass gift's per-recipient rows; their names show
         // under the batch's summary row instead.
         .filter(|(_, ev)| !(collapse_gifts && ev.group.is_some()))

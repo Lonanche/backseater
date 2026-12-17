@@ -690,18 +690,33 @@ impl ChatView {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(checkbox("broadcaster", "Broadcaster", filter.only_broadcaster, |f, v| {
-                        f.only_broadcaster = v;
-                    }))
-                    .child(checkbox("mods", "Moderators", filter.only_moderators, |f, v| {
-                        f.only_moderators = v;
-                    }))
+                    .child(checkbox(
+                        "broadcaster",
+                        "Broadcaster",
+                        filter.only_broadcaster,
+                        |f, v| {
+                            f.only_broadcaster = v;
+                        },
+                    ))
+                    .child(checkbox(
+                        "mods",
+                        "Moderators",
+                        filter.only_moderators,
+                        |f, v| {
+                            f.only_moderators = v;
+                        },
+                    ))
                     .child(checkbox("vips", "VIPs", filter.only_vips, |f, v| {
                         f.only_vips = v;
                     }))
-                    .child(checkbox("subs", "Subscribers", filter.only_subscribers, |f, v| {
-                        f.only_subscribers = v;
-                    })),
+                    .child(checkbox(
+                        "subs",
+                        "Subscribers",
+                        filter.only_subscribers,
+                        |f, v| {
+                            f.only_subscribers = v;
+                        },
+                    )),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border))
             .child(
@@ -714,12 +729,22 @@ impl ChatView {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(checkbox("emote-only", "Emote-only messages", filter.hide_emote_only, |f, v| {
-                        f.hide_emote_only = v;
-                    }))
-                    .child(checkbox("events", "Events & notices", filter.hide_events, |f, v| {
-                        f.hide_events = v;
-                    })),
+                    .child(checkbox(
+                        "emote-only",
+                        "Emote-only messages",
+                        filter.hide_emote_only,
+                        |f, v| {
+                            f.hide_emote_only = v;
+                        },
+                    ))
+                    .child(checkbox(
+                        "events",
+                        "Events & notices",
+                        filter.hide_events,
+                        |f, v| {
+                            f.hide_events = v;
+                        },
+                    )),
             );
 
         // Keep clicks on the card background from dismissing through the backdrop.

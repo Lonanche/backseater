@@ -79,6 +79,9 @@ impl SettingsView {
                 .gap_5()
                 .child(self.chat_panels_section(ix, cx))
                 .child(self.events_panel_section(ix, cx)),
+            TabSettingsCategory::Donations => {
+                v_flex().gap_5().child(self.tab_donations_section(ix, cx))
+            }
             TabSettingsCategory::Highlights => v_flex()
                 .gap_5()
                 .child(self.term_list_section(TermList::tab(TermKind::Mentions, ix), cx))
@@ -206,24 +209,18 @@ impl SettingsView {
             }),
         ));
 
-        let mut col = v_flex()
-            .gap_4()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title("Split chat"))
-                    .child(split_card),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(section_title("Chat filter"))
-                    .child(self.chat_filter_card(
-                        tabs::ChatPane::Primary,
-                        tab.config.chat_filter,
-                        cx,
-                    )),
-            );
+        let mut col =
+            v_flex()
+                .gap_4()
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(section_title("Split chat"))
+                        .child(split_card),
+                )
+                .child(v_flex().gap_2().child(section_title("Chat filter")).child(
+                    self.chat_filter_card(tabs::ChatPane::Primary, tab.config.chat_filter, cx),
+                ));
 
         if show_split {
             col = col.child(
@@ -250,28 +247,29 @@ impl SettingsView {
         use gpui_component::checkbox::Checkbox;
 
         let pane_ix = pane.index();
-        let role_checkbox = |suffix: &'static str,
-                             label: &'static str,
-                             checked: bool,
-                             mutate: fn(&mut bks_core::ChatFilter, bool)| {
-            Checkbox::new(SharedString::from(format!(
-                "chat-filter-{pane_ix}-{suffix}"
-            )))
-            .small()
-            .label(label)
-            .checked(checked)
-            .on_click(cx.listener(move |this, val: &bool, _, cx| {
-                this.with_tab(cx, |app, ix, cx| {
-                    let Some(tab) = app.tabs.get(ix) else {
-                        return;
-                    };
-                    let mut next = tab.config.chat_filter(pane);
-                    mutate(&mut next, *val);
-                    app.set_chat_filter(ix, pane, next, cx);
-                });
-            }))
-            .into_any_element()
-        };
+        let role_checkbox =
+            |suffix: &'static str,
+             label: &'static str,
+             checked: bool,
+             mutate: fn(&mut bks_core::ChatFilter, bool)| {
+                Checkbox::new(SharedString::from(format!(
+                    "chat-filter-{pane_ix}-{suffix}"
+                )))
+                .small()
+                .label(label)
+                .checked(checked)
+                .on_click(cx.listener(move |this, val: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| {
+                        let Some(tab) = app.tabs.get(ix) else {
+                            return;
+                        };
+                        let mut next = tab.config.chat_filter(pane);
+                        mutate(&mut next, *val);
+                        app.set_chat_filter(ix, pane, next, cx);
+                    });
+                }))
+                .into_any_element()
+            };
 
         let muted_fg = cx.theme().muted_foreground;
         let mut card = setting_card()
@@ -479,6 +477,37 @@ impl SettingsView {
                 }))
                 .children(kinds.map(IntoElement::into_any_element)),
         );
+
+        let don_tokens = crate::donations::store::get_tokens(tab.config.donation_key.as_deref());
+        let don_summary = match (
+            don_tokens.streamlabs_token.is_some(),
+            don_tokens.streamelements_token.is_some(),
+        ) {
+            (true, true) => "Streamlabs & StreamElements connected.",
+            (true, false) => "Streamlabs connected.",
+            (false, true) => "StreamElements connected.",
+            (false, false) => {
+                "Connect Streamlabs or StreamElements tokens to display donations here."
+            }
+        };
+        card = card.child(card_divider()).child(setting_row(
+            "Donation alerts",
+            Some(don_summary),
+            Button::new("events-panel-donations-btn")
+                .label(if don_tokens.is_empty() {
+                    "Connect…"
+                } else {
+                    "Manage…"
+                })
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tab_settings_category = TabSettingsCategory::Donations;
+                    this.reset_page_state();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ));
 
         let show_mentions = tab.config.layout.contains(tabs::PanelKind::Mentions);
         let mut mentions_card = setting_card().child(switch_row(

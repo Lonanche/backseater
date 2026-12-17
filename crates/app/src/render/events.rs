@@ -11,9 +11,9 @@ use gpui_component::{h_flex, v_flex};
 use super::palette::{Palette, author_name_color_on, blend, palette};
 use super::tokens::{
     ElementHandlers, HIGHLIGHT_INSET, MentionClick, MentionClickAction, NameClickAction, RenderCtx,
-    RowIds, Scale, author_badge_elements, format_local_hhmm, image_line_box, inline_link, line_box,
-    name_token, platform_badge, push_message_elements, resolved_paint, source_badge, split_words,
-    stable_id,
+    RowIds, Scale, author_badge_elements, donation_provider_badge, format_local_hhmm,
+    image_line_box, inline_link, line_box, name_token, platform_badge, push_message_elements,
+    resolved_paint, source_badge, split_words, stable_id,
 };
 
 /// Extracts the clickable name from an event word, or `None` if the word isn't
@@ -124,6 +124,7 @@ pub fn render_event(
     accent: Option<u32>,
     actor: Option<&str>,
     source: Option<&bks_core::MessageSource>,
+    donation: Option<&crate::chatview::DonationRowDetails>,
     mention_click: Option<&MentionClick>,
     font_size: f32,
     panel: bool,
@@ -138,6 +139,7 @@ pub fn render_event(
         accent,
         actor,
         source,
+        donation,
         mention_click,
         font_size,
         panel,
@@ -156,6 +158,7 @@ pub(crate) fn render_event_with_palette(
     accent: Option<u32>,
     actor: Option<&str>,
     source: Option<&bks_core::MessageSource>,
+    donation: Option<&crate::chatview::DonationRowDetails>,
     mention_click: Option<&MentionClick>,
     font_size: f32,
     panel: bool,
@@ -163,12 +166,76 @@ pub(crate) fn render_event_with_palette(
 ) -> impl IntoElement {
     let scale = Scale::new(font_size);
     let (bg, fg) = p.highlight_event(kind, accent);
+    let chrome_hover = p.chrome_hover();
 
     let row_id = stable_id(text);
     let shared_source = source.and_then(|s| bks_twitch::shared_source(&s.id));
-    let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
 
     let time = timestamp.map(format_local_hhmm);
+    let badge = match donation {
+        Some(don) => donation_provider_badge(don.provider, scale, p).flex_none(),
+        None => platform_badge(platform, scale).flex_none(),
+    };
+
+    let content_el = if let Some(don) = donation {
+        let donor = actor.unwrap_or("Anonymous");
+        let accent_color = accent.unwrap_or_else(|| don.provider.accent_color());
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .line_height(px(scale.line))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(donor.to_string())),
+            )
+            .child(div().text_color(rgb(p.timestamp)).child("donated"))
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(blend(accent_color, bg, 0.78)))
+                    .border_1()
+                    .border_color(rgb(blend(accent_color, bg, 0.35)))
+                    .text_size(px((scale.font * 0.88).max(11.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(accent_color))
+                    .child(SharedString::from(don.amount.clone())),
+            )
+            .child(
+                div()
+                    .text_size(px(scale.small))
+                    .text_color(rgb(p.timestamp))
+                    .child(SharedString::from(format!("via {}", don.provider.label()))),
+            )
+            .when(don.is_test, |r| {
+                r.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(chrome_hover)
+                        .text_size(px((scale.small * 0.82).max(9.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.timestamp))
+                        .child("TEST"),
+                )
+            })
+            .into_any_element()
+    } else {
+        let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_start()
+            .line_height(px(scale.line))
+            .children(tokens)
+            .into_any_element()
+    };
 
     let header = h_flex()
         .w_full()
@@ -183,20 +250,15 @@ pub(crate) fn render_event_with_palette(
                     .child(time),
             )
         })
-        .child(platform_badge(platform, scale).flex_none())
+        .child(badge)
         .children(
             source
                 .map(|_| source_badge(shared_source.as_deref(), &format!("ev-{row_id}"), scale, p)),
         )
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .flex_wrap()
-                .items_start()
-                .line_height(px(scale.line))
-                .children(tokens),
-        );
+        .child(content_el);
+
+    let donation_msg = donation.and_then(|d| d.message.as_deref());
+    let donation_accent = donation.map(|d| accent.unwrap_or_else(|| d.provider.accent_color()));
 
     v_flex()
         .w_full()
@@ -213,6 +275,23 @@ pub(crate) fn render_event_with_palette(
         .text_color(rgb(fg))
         .text_size(px(scale.font))
         .child(header)
+        .when_some(donation_msg, |col, msg_text| {
+            let bar = donation_accent.unwrap_or(fg);
+            col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .mt_1()
+                    .pl_2()
+                    .pr_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(rgb(bar))
+                    .text_size(px((scale.font * 0.94).max(12.0)))
+                    .line_height(px(scale.line))
+                    .child(SharedString::from(msg_text.to_string())),
+            )
+        })
         .when_some(message, |col, msg| {
             col.child(event_message_line(
                 msg,
@@ -233,6 +312,7 @@ fn event_kind_color(kind: EventKind) -> u32 {
         EventKind::Gift => 0x2ecc71,
         EventKind::Raid => 0xff8a3d,
         EventKind::Bits => 0x00bcd4,
+        EventKind::Donation => 0x10b981,
         EventKind::Reward => 0x4a90e2,
         EventKind::WatchStreak => 0xffb340,
         EventKind::Announcement => 0x9147ff,
@@ -281,47 +361,91 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         .flex_wrap()
         .items_start()
         .line_height(px(scale.line));
-    content = match (&ev.details.actor, &ev.details.compact) {
-        (Some(actor_name), Some(detail)) => {
-            let actor_token = div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .mr_1()
-                .child(SharedString::from(actor_name.clone()));
-            let actor_el = match mention_click {
-                Some(cb) => {
-                    let cb = cb.clone();
-                    let login = actor_name.clone();
-                    actor_token
-                        .id(("event-actor", row_id))
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                            cb(&login, window, cx);
-                        })
-                        .into_any_element()
-                }
-                None => actor_token.into_any_element(),
-            };
-            content.child(actor_el).children(event_word_tokens(
-                detail,
+    content = if let Some(provider) = ev.details.donation_provider {
+        let donor = ev.details.actor.as_deref().unwrap_or("Anonymous");
+        let amount = ev.details.donation_amount.as_deref().unwrap_or_default();
+        let amount_pill = div()
+            .ml_1p5()
+            .px_1p5()
+            .rounded_sm()
+            .bg(rgb(blend(accent, p.chat_bg, 0.82)))
+            .border_1()
+            .border_color(rgb(blend(accent, p.chat_bg, 0.40)))
+            .text_size(px((scale.font * 0.86).max(11.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(accent))
+            .child(SharedString::from(amount.to_string()));
+        content
+            .items_center()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(donor.to_string())),
+            )
+            .when(!amount.is_empty(), |r| r.child(amount_pill))
+            .child(
+                div()
+                    .ml_1p5()
+                    .text_size(px(scale.small))
+                    .text_color(rgb(p.timestamp))
+                    .child(SharedString::from(provider.label())),
+            )
+            .when(ev.details.is_test, |r| {
+                r.child(
+                    div()
+                        .ml_1()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(chrome_hover)
+                        .text_size(px((scale.small * 0.80).max(9.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.timestamp))
+                        .child("TEST"),
+                )
+            })
+    } else {
+        match (&ev.details.actor, &ev.details.compact) {
+            (Some(actor_name), Some(detail)) => {
+                let actor_token = div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mr_1()
+                    .child(SharedString::from(actor_name.clone()));
+                let actor_el = match mention_click {
+                    Some(cb) => {
+                        let cb = cb.clone();
+                        let login = actor_name.clone();
+                        actor_token
+                            .id(("event-actor", row_id))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                                cb(&login, window, cx);
+                            })
+                            .into_any_element()
+                    }
+                    None => actor_token.into_any_element(),
+                };
+                content.child(actor_el).children(event_word_tokens(
+                    detail,
+                    actor,
+                    true,
+                    row_id,
+                    mention_click,
+                    p,
+                ))
+            }
+            _ => content.children(event_word_tokens(
+                ev.text,
                 actor,
-                true,
+                false,
                 row_id,
                 mention_click,
                 p,
-            ))
+            )),
         }
-        _ => content.children(event_word_tokens(
-            ev.text,
-            actor,
-            false,
-            row_id,
-            mention_click,
-            p,
-        )),
     };
     if ev.expandable {
         content = content.child(
@@ -350,6 +474,26 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 .text_size(px(scale.small))
                 .text_color(rgb(p.timestamp))
                 .child(SharedString::from(format!("→ {}", names.join(", ")))),
+        );
+    }
+
+    if let Some(don_msg) = ev.details.donation_message.as_deref() {
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .mt_1()
+                .mb_1()
+                .pl_2()
+                .pr_2()
+                .py_1()
+                .rounded_sm()
+                .border_l_2()
+                .border_color(rgb(accent))
+                .bg(rgb(blend(accent, p.chat_bg, 0.92)))
+                .text_size(px((scale.font * 0.92).max(12.0)))
+                .line_height(px(scale.line))
+                .child(SharedString::from(don_msg.to_string())),
         );
     }
 
@@ -403,7 +547,10 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                     .child(time),
             )
         })
-        .child(platform_badge(ev.platform, scale).flex_none())
+        .child(match ev.details.donation_provider {
+            Some(provider) => donation_provider_badge(provider, scale, p).flex_none(),
+            None => platform_badge(ev.platform, scale).flex_none(),
+        })
         .children(
             ev.details.source.as_ref().map(|_| {
                 source_badge(shared_source.as_deref(), &format!("evc-{row_id}"), scale, p)

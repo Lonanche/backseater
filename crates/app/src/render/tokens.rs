@@ -14,7 +14,7 @@ use gpui::{
 };
 use gpui_component::{WindowExt, h_flex, tooltip::Tooltip, v_flex};
 
-use super::palette::{Palette, sample_gradient};
+use super::palette::{Palette, blend, sample_gradient};
 use crate::animated_img::animated_img;
 use crate::selectable::{SelectableImage, SelectableText, Selection};
 
@@ -248,6 +248,39 @@ pub(super) fn platform_badge(platform: Platform, scale: Scale) -> gpui::Div {
                 .child(SharedString::from(crate::assets::platform_glyph(platform))),
         ),
     }
+}
+
+/// A compact brand pill (`SL` / `SE`) occupying the exact same fixed-width slot
+/// as [`platform_badge`] so donation rows align cleanly with Twitch/Kick/YouTube
+/// event rows in both the Events panel and the chat log.
+pub(super) fn donation_provider_badge(
+    provider: bks_platform::DonationProvider,
+    scale: Scale,
+    p: Palette,
+) -> gpui::Div {
+    let slot = px(crate::assets::platform_icon_slot_width(scale.icon));
+    let accent = provider.accent_color();
+    let badge_h = (scale.icon * 0.92).round().max(13.0);
+    let badge_font = (scale.small * 0.78).round().max(8.5);
+    image_line_box(scale, badge_h)
+        .w(slot)
+        .justify_center()
+        .child(
+            div()
+                .h(px(badge_h))
+                .px(px(3.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(blend(accent, p.chat_bg, 0.80)))
+                .border_1()
+                .border_color(rgb(blend(accent, p.chat_bg, 0.35)))
+                .text_size(px(badge_font))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(accent))
+                .child(SharedString::from(provider.short_tag())),
+        )
 }
 
 /// The shared-chat source channel's avatar (Twitch shared chat relays messages

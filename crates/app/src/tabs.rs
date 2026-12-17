@@ -31,6 +31,7 @@ macro_rules! event_toggles {
             pub gift: bool,
             pub raid: bool,
             pub bits: bool,
+            pub donation: bool,
             pub reward: bool,
             pub watch_streak: bool,
             pub announcement: bool,
@@ -44,6 +45,7 @@ macro_rules! event_toggles {
                     gift: $default,
                     raid: $default,
                     bits: $default,
+                    donation: $default,
                     reward: $default,
                     watch_streak: $default,
                     announcement: $default,
@@ -60,6 +62,7 @@ macro_rules! event_toggles {
                     EventKind::Gift => self.gift,
                     EventKind::Raid => self.raid,
                     EventKind::Bits => self.bits,
+                    EventKind::Donation => self.donation,
                     EventKind::Reward => self.reward,
                     EventKind::WatchStreak => self.watch_streak,
                     EventKind::Announcement => self.announcement,
@@ -74,6 +77,7 @@ macro_rules! event_toggles {
                     EventKind::Gift => &mut self.gift,
                     EventKind::Raid => &mut self.raid,
                     EventKind::Bits => &mut self.bits,
+                    EventKind::Donation => &mut self.donation,
                     EventKind::Reward => &mut self.reward,
                     EventKind::WatchStreak => &mut self.watch_streak,
                     EventKind::Announcement => &mut self.announcement,
@@ -432,6 +436,14 @@ pub struct TabConfig {
     /// in this tab only. Empty by default.
     #[serde(default)]
     pub suppressed_terms: Vec<String>,
+    /// Opaque key referencing this tab's encrypted Streamlabs / StreamElements
+    /// donation tokens in the OS keyring (`bks_auth::store`). Never holds secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donation_key: Option<String>,
+    /// Whether to display test/simulated donations triggered from Streamlabs or
+    /// StreamElements dashboards. On by default so streamers can verify setup.
+    #[serde(default = "default_true")]
+    pub show_test_donations: bool,
     /// The panel arrangement (chat/events/mentions grid). A config without one
     /// (or with a broken one) is repaired to defaults on load by
     /// [`Layout::sanitize`] — no migration of old formats.
@@ -464,6 +476,8 @@ impl TabConfig {
             custom_mentions: Vec::new(),
             ignored_terms: Vec::new(),
             suppressed_terms: Vec::new(),
+            donation_key: None,
+            show_test_donations: true,
             layout: Layout::single_chat(),
             chat_filter: bks_core::ChatFilter::default(),
             split_chat_filter: bks_core::ChatFilter::default(),
@@ -670,6 +684,21 @@ mod tests {
         config.kick_channel.clear();
         config.youtube_channel = "@creator".into();
         assert!(!config.read_only());
+    }
+
+    #[test]
+    fn donation_fields_default_cleanly_for_legacy_configs() {
+        let legacy: super::TabConfig =
+            serde_json::from_str(r#"{"name":"old","twitch_channel":"streamer"}"#).unwrap();
+        assert_eq!(legacy.donation_key, None);
+        assert!(legacy.show_test_donations);
+        assert!(legacy.event_kinds.enabled(EventKind::Donation));
+        assert!(!legacy.event_sounds.enabled(EventKind::Donation));
+        let serialized = serde_json::to_string(&legacy).unwrap();
+        assert!(
+            !serialized.contains("donation_key"),
+            "unset donation_key should be omitted from tabs.json"
+        );
     }
 
     use super::*;

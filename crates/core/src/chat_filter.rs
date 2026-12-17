@@ -264,9 +264,16 @@ mod tests {
             "founder/0",
         ] {
             let m = msg(Platform::Twitch, vec![badge(id)], vec![text("hi")]);
-            assert!(mod_vip_sub.matches_message(&m, AuthorRoles::default()), "{id}");
+            assert!(
+                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                "{id}"
+            );
         }
-        let twitch_broadcaster = msg(Platform::Twitch, vec![badge("broadcaster/1")], vec![text("hi")]);
+        let twitch_broadcaster = msg(
+            Platform::Twitch,
+            vec![badge("broadcaster/1")],
+            vec![text("hi")],
+        );
         assert!(!mod_vip_sub.matches_message(&twitch_broadcaster, AuthorRoles::default()));
         let broadcaster_filter = ChatFilter {
             only_broadcaster: true,
@@ -277,7 +284,10 @@ mod tests {
         // Kick badges (bare or `subscriber/months`)
         for id in ["moderator", "vip", "subscriber/5", "founder"] {
             let m = msg(Platform::Kick, vec![badge(id)], vec![text("hi")]);
-            assert!(mod_vip_sub.matches_message(&m, AuthorRoles::default()), "{id}");
+            assert!(
+                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                "{id}"
+            );
         }
         let kick_broadcaster = msg(Platform::Kick, vec![badge("broadcaster")], vec![text("hi")]);
         assert!(broadcaster_filter.matches_message(&kick_broadcaster, AuthorRoles::default()));
@@ -309,9 +319,16 @@ mod tests {
         // TikTok badges
         for id in ["moderator", "subscriber"] {
             let m = msg(Platform::TikTok, vec![badge(id)], vec![text("hi")]);
-            assert!(mod_vip_sub.matches_message(&m, AuthorRoles::default()), "{id}");
+            assert!(
+                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                "{id}"
+            );
         }
-        let tiktok_broadcaster = msg(Platform::TikTok, vec![badge("broadcaster")], vec![text("hi")]);
+        let tiktok_broadcaster = msg(
+            Platform::TikTok,
+            vec![badge("broadcaster")],
+            vec![text("hi")],
+        );
         assert!(broadcaster_filter.matches_message(&tiktok_broadcaster, AuthorRoles::default()));
 
         // Regular viewer without matching role

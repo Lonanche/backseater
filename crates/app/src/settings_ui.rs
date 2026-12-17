@@ -11,6 +11,7 @@ use gpui_component::searchable_list::SearchableVec;
 
 mod account;
 mod appearance;
+mod donations;
 mod mod_buttons;
 mod notifications;
 mod tab_settings;
@@ -77,6 +78,8 @@ pub(super) enum SettingsInput {
     ModName,
     ModIcon,
     ModCommand,
+    StreamlabsToken,
+    StreamElementsToken,
 }
 
 /// The font-family dropdown's state type: a searchable list of font names.
@@ -117,6 +120,8 @@ pub(super) struct SettingsInputs {
     mod_name: Entity<InputState>,
     mod_icon: Entity<InputState>,
     mod_command: Entity<InputState>,
+    streamlabs_token: Entity<InputState>,
+    streamelements_token: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -137,6 +142,8 @@ impl SettingsInputs {
             mod_name: settings_input(SettingsInput::ModName, window, cx),
             mod_icon: settings_input(SettingsInput::ModIcon, window, cx),
             mod_command: settings_input(SettingsInput::ModCommand, window, cx),
+            streamlabs_token: settings_input(SettingsInput::StreamlabsToken, window, cx),
+            streamelements_token: settings_input(SettingsInput::StreamElementsToken, window, cx),
         }
     }
 }
@@ -163,8 +170,18 @@ pub(super) fn settings_input(
         SettingsInput::ModName => "Button name (the tooltip)",
         SettingsInput::ModIcon => "Icon — pick below or type text/emoji",
         SettingsInput::ModCommand => "/timeout 1h reason",
+        SettingsInput::StreamlabsToken => "Paste Streamlabs Socket API Token",
+        SettingsInput::StreamElementsToken => "Paste StreamElements JWT Token",
     };
-    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+    let masked = matches!(
+        which,
+        SettingsInput::StreamlabsToken | SettingsInput::StreamElementsToken
+    );
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .masked(masked)
+    })
 }
 
 /// The app-settings categories, shown as a sidebar of tabs in the settings panel.
@@ -224,14 +241,16 @@ impl SettingsCategory {
 pub(super) enum TabSettingsCategory {
     Channels,
     Panels,
+    Donations,
     Highlights,
 }
 
 impl TabSettingsCategory {
     /// The categories, in sidebar order.
-    pub(super) const ALL: [TabSettingsCategory; 3] = [
+    pub(super) const ALL: [TabSettingsCategory; 4] = [
         TabSettingsCategory::Channels,
         TabSettingsCategory::Panels,
+        TabSettingsCategory::Donations,
         TabSettingsCategory::Highlights,
     ];
 
@@ -239,6 +258,7 @@ impl TabSettingsCategory {
         match self {
             TabSettingsCategory::Channels => "Channels",
             TabSettingsCategory::Panels => "Panels",
+            TabSettingsCategory::Donations => "Donations",
             TabSettingsCategory::Highlights => "Highlights",
         }
     }
@@ -248,6 +268,7 @@ impl TabSettingsCategory {
         match self {
             TabSettingsCategory::Channels => IconName::Globe,
             TabSettingsCategory::Panels => IconName::LayoutDashboard,
+            TabSettingsCategory::Donations => IconName::Heart,
             TabSettingsCategory::Highlights => IconName::Bell,
         }
     }
@@ -281,6 +302,10 @@ pub(super) struct SettingsView {
     _settings_submit_subs: Vec<Subscription>,
     /// The Channels page shows "Saved" until one of its fields is edited again.
     channels_saved: bool,
+    /// Which donation provider just saved its token (cleared when edited).
+    donation_saved: Option<bks_platform::DonationProvider>,
+    /// Which donation provider's inline "?" setup guide is currently expanded.
+    donation_help_open: Option<bks_platform::DonationProvider>,
     /// "Reset to defaults" on Mod Buttons was clicked once and awaits the
     /// confirming second click.
     confirm_reset_mod_buttons: bool,
@@ -372,6 +397,8 @@ impl SettingsView {
             _settings_mentions_name_sub: name_sub,
             _settings_submit_subs: submit_subs,
             channels_saved: false,
+            donation_saved: None,
+            donation_help_open: None,
             confirm_reset_mod_buttons: false,
             confirm_delete_theme: None,
             font_combobox: None,
@@ -395,6 +422,7 @@ impl SettingsView {
         };
         if let Panel::Tab(ix) = panel {
             view.prefill_tab_settings(ix, window, cx);
+            view.prefill_tab_donations(ix, window, cx);
         }
         view
     }
@@ -436,8 +464,11 @@ impl SettingsView {
         if let Panel::Tab(ix) = panel {
             self.tab_settings_category = TabSettingsCategory::Channels;
             self.prefill_tab_settings(ix, window, cx);
+            self.prefill_tab_donations(ix, window, cx);
         }
         self.channels_saved = false;
+        self.donation_saved = None;
+        self.donation_help_open = None;
         self.reset_page_state();
         cx.notify();
     }
@@ -450,10 +481,17 @@ impl SettingsView {
         self.tab_settings_scroll.set_offset(top);
         self.confirm_reset_mod_buttons = false;
         self.confirm_delete_theme = None;
+        self.donation_help_open = None;
     }
 
     pub(super) fn show_account(&mut self, cx: &mut Context<Self>) {
         self.settings_category = SettingsCategory::Account;
+        cx.notify();
+    }
+
+    pub(super) fn show_tab_donations(&mut self, cx: &mut Context<Self>) {
+        self.tab_settings_category = TabSettingsCategory::Donations;
+        self.reset_page_state();
         cx.notify();
     }
 
@@ -879,6 +917,7 @@ impl SettingsView {
             Channels,
             Term(TermKind, bool),
             ModButton,
+            Donation(bks_platform::DonationProvider),
         }
         let bindings = [
             (&inputs.name, Submit::Channels),
@@ -895,6 +934,14 @@ impl SettingsView {
             (&inputs.mod_name, Submit::ModButton),
             (&inputs.mod_icon, Submit::ModButton),
             (&inputs.mod_command, Submit::ModButton),
+            (
+                &inputs.streamlabs_token,
+                Submit::Donation(bks_platform::DonationProvider::Streamlabs),
+            ),
+            (
+                &inputs.streamelements_token,
+                Submit::Donation(bks_platform::DonationProvider::StreamElements),
+            ),
         ];
         bindings
             .into_iter()
@@ -907,10 +954,19 @@ impl SettingsView {
                             if matches!(submit, Submit::Channels) && this.channels_saved {
                                 this.channels_saved = false;
                                 cx.notify();
+                            } else if let Submit::Donation(provider) = submit {
+                                if this.donation_saved == Some(provider) {
+                                    this.donation_saved = None;
+                                }
+                                // Re-render so Connect/Update button enablement tracks edits live.
+                                cx.notify();
                             }
                         }
                         InputEvent::PressEnter { .. } => match (submit, this.panel) {
                             (Submit::Channels, Panel::Tab(ix)) => this.save_tab_channels(ix, cx),
+                            (Submit::Donation(provider), Panel::Tab(_)) => {
+                                this.save_donation_token(provider, window, cx)
+                            }
                             (Submit::Term(kind, false), _) => {
                                 this.add_term(TermList::global(kind), window, cx)
                             }

@@ -532,7 +532,12 @@ fn tab_settings_split_chat_and_filters_update_live_view(cx: &mut TestAppContext)
 
     harness.cx.update(|_, cx| {
         let app = harness.app.read(cx);
-        assert!(app.tabs[0].config.layout.contains(tabs::PanelKind::SplitChat));
+        assert!(
+            app.tabs[0]
+                .config
+                .layout
+                .contains(tabs::PanelKind::SplitChat)
+        );
         assert_eq!(app.tabs[0].config.split_chat_filter, split_filter);
         let live_view = app.tabs[0].view.read(cx);
         assert!(live_view.has_split_chat());
