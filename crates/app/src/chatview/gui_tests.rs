@@ -1436,14 +1436,22 @@ fn gui_split_chat_mentions_filter_shows_only_active_chat_mentions(cx: &mut TestA
             "primary pane missing {sel}"
         );
     }
-    assert!(app.cx.debug_bounds("chat-row-0-other-tab-mention").is_none());
+    assert!(
+        app.cx
+            .debug_bounds("chat-row-0-other-tab-mention")
+            .is_none()
+    );
 
     // Split pane shows only mods OR active-chat mentions (excluding other tabs).
     assert!(app.cx.debug_bounds("chat-row-1-mention-here").is_some());
     assert!(app.cx.debug_bounds("chat-row-1-mod-msg").is_some());
     assert!(app.cx.debug_bounds("chat-row-1-pleb").is_none());
     assert!(app.cx.debug_bounds("chat-row-1-banana-msg").is_none());
-    assert!(app.cx.debug_bounds("chat-row-1-other-tab-mention").is_none());
+    assert!(
+        app.cx
+            .debug_bounds("chat-row-1-other-tab-mention")
+            .is_none()
+    );
 
     // Restrict split pane to active-chat mentions alone: mod-msg is hidden.
     app.cx.update(|_, cx| {

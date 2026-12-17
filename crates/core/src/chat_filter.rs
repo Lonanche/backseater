@@ -464,7 +464,11 @@ mod tests {
     #[test]
     fn mentions_filter_works_alone_with_roles_and_with_emote_exclusion() {
         let pleb = msg(Platform::Twitch, vec![], vec![text("@streamer hi")]);
-        let mod_msg = msg(Platform::Twitch, vec![badge("moderator/1")], vec![text("hi")]);
+        let mod_msg = msg(
+            Platform::Twitch,
+            vec![badge("moderator/1")],
+            vec![text("hi")],
+        );
         let mention_emote = msg(
             Platform::Twitch,
             vec![],
@@ -511,7 +515,11 @@ mod tests {
             vec![badge("moderator"), badge("bot")],
             vec![text("!uptime")],
         );
-        let human_mod = msg(Platform::Twitch, vec![badge("moderator/1")], vec![text("hi")]);
+        let human_mod = msg(
+            Platform::Twitch,
+            vec![badge("moderator/1")],
+            vec![text("hi")],
+        );
         let plain = msg(Platform::Twitch, vec![badge("turbo/1")], vec![text("hi")]);
 
         assert!(is_bot_message(&twitch_bot));

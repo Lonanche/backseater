@@ -128,9 +128,7 @@ impl ChatView {
                 return false;
             }
             match act {
-                StreamActivity::HypeTrain(h) => {
-                    !h.ended && h.expires_at.is_some_and(|t| t > now)
-                }
+                StreamActivity::HypeTrain(h) => !h.ended && h.expires_at.is_some_and(|t| t > now),
                 StreamActivity::Poll(p) => {
                     p.status == PollStatus::Active && p.ends_at.is_some_and(|t| t > now)
                 }

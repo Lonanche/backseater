@@ -272,104 +272,102 @@ impl SettingsView {
             };
 
         let muted_fg = cx.theme().muted_foreground;
-        let mut card = setting_card()
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .px_3()
-                    .py_2()
-                    .text_size(px(13.))
-                    .child(div().text_xs().text_color(muted_fg).child(
-                        "Show only matching messages (leave all unchecked to show all).",
-                    ))
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_x_4()
-                            .gap_y_1p5()
-                            .child(role_checkbox(
-                                "broadcaster",
-                                "Broadcaster",
-                                filter.only_broadcaster,
-                                |f, v| f.only_broadcaster = v,
-                            ))
-                            .child(role_checkbox(
-                                "mods",
-                                "Moderators",
-                                filter.only_moderators,
-                                |f, v| f.only_moderators = v,
-                            ))
-                            .child(role_checkbox(
-                                "vips",
-                                "VIPs",
-                                filter.only_vips,
-                                |f, v| f.only_vips = v,
-                            ))
-                            .child(role_checkbox(
-                                "subs",
-                                "Subscribers",
-                                filter.only_subscribers,
-                                |f, v| f.only_subscribers = v,
-                            ))
-                            .child(role_checkbox(
-                                "mentions",
-                                "Mentions (this chat)",
-                                filter.only_mentions,
-                                |f, v| f.only_mentions = v,
-                            )),
-                    ),
-            )
-            .child(card_divider())
-            .child(switch_row(
-                SharedString::from(format!("chat-filter-{pane_ix}-emote-only")),
-                "Hide emote-only messages",
-                Some("Hide messages that contain only emotes."),
-                filter.hide_emote_only,
-                cx.listener(move |this, val: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        let Some(tab) = app.tabs.get(ix) else {
-                            return;
-                        };
-                        let mut next = tab.config.chat_filter(pane);
-                        next.hide_emote_only = *val;
-                        app.set_chat_filter(ix, pane, next, cx);
-                    });
-                }),
-            ))
-            .child(card_divider())
-            .child(switch_row(
-                SharedString::from(format!("chat-filter-{pane_ix}-bots")),
-                "Hide bot messages",
-                Some("Hide messages from accounts with a bot badge (Twitch, Kick)."),
-                filter.hide_bots,
-                cx.listener(move |this, val: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        let Some(tab) = app.tabs.get(ix) else {
-                            return;
-                        };
-                        let mut next = tab.config.chat_filter(pane);
-                        next.hide_bots = *val;
-                        app.set_chat_filter(ix, pane, next, cx);
-                    });
-                }),
-            ))
-            .child(card_divider())
-            .child(switch_row(
-                SharedString::from(format!("chat-filter-{pane_ix}-events")),
-                "Hide events & notices",
-                Some("Hide channel events, live notices, and system notices in this pane."),
-                filter.hide_events,
-                cx.listener(move |this, val: &bool, _, cx| {
-                    this.with_tab(cx, |app, ix, cx| {
-                        let Some(tab) = app.tabs.get(ix) else {
-                            return;
-                        };
-                        let mut next = tab.config.chat_filter(pane);
-                        next.hide_events = *val;
-                        app.set_chat_filter(ix, pane, next, cx);
-                    });
-                }),
-            ));
+        let mut card =
+            setting_card()
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .px_3()
+                        .py_2()
+                        .text_size(px(13.))
+                        .child(div().text_xs().text_color(muted_fg).child(
+                            "Show only matching messages (leave all unchecked to show all).",
+                        ))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap_x_4()
+                                .gap_y_1p5()
+                                .child(role_checkbox(
+                                    "broadcaster",
+                                    "Broadcaster",
+                                    filter.only_broadcaster,
+                                    |f, v| f.only_broadcaster = v,
+                                ))
+                                .child(role_checkbox(
+                                    "mods",
+                                    "Moderators",
+                                    filter.only_moderators,
+                                    |f, v| f.only_moderators = v,
+                                ))
+                                .child(role_checkbox("vips", "VIPs", filter.only_vips, |f, v| {
+                                    f.only_vips = v
+                                }))
+                                .child(role_checkbox(
+                                    "subs",
+                                    "Subscribers",
+                                    filter.only_subscribers,
+                                    |f, v| f.only_subscribers = v,
+                                ))
+                                .child(role_checkbox(
+                                    "mentions",
+                                    "Mentions (this chat)",
+                                    filter.only_mentions,
+                                    |f, v| f.only_mentions = v,
+                                )),
+                        ),
+                )
+                .child(card_divider())
+                .child(switch_row(
+                    SharedString::from(format!("chat-filter-{pane_ix}-emote-only")),
+                    "Hide emote-only messages",
+                    Some("Hide messages that contain only emotes."),
+                    filter.hide_emote_only,
+                    cx.listener(move |this, val: &bool, _, cx| {
+                        this.with_tab(cx, |app, ix, cx| {
+                            let Some(tab) = app.tabs.get(ix) else {
+                                return;
+                            };
+                            let mut next = tab.config.chat_filter(pane);
+                            next.hide_emote_only = *val;
+                            app.set_chat_filter(ix, pane, next, cx);
+                        });
+                    }),
+                ))
+                .child(card_divider())
+                .child(switch_row(
+                    SharedString::from(format!("chat-filter-{pane_ix}-bots")),
+                    "Hide bot messages",
+                    Some("Hide messages from accounts with a bot badge (Twitch, Kick)."),
+                    filter.hide_bots,
+                    cx.listener(move |this, val: &bool, _, cx| {
+                        this.with_tab(cx, |app, ix, cx| {
+                            let Some(tab) = app.tabs.get(ix) else {
+                                return;
+                            };
+                            let mut next = tab.config.chat_filter(pane);
+                            next.hide_bots = *val;
+                            app.set_chat_filter(ix, pane, next, cx);
+                        });
+                    }),
+                ))
+                .child(card_divider())
+                .child(switch_row(
+                    SharedString::from(format!("chat-filter-{pane_ix}-events")),
+                    "Hide events & notices",
+                    Some("Hide channel events, live notices, and system notices in this pane."),
+                    filter.hide_events,
+                    cx.listener(move |this, val: &bool, _, cx| {
+                        this.with_tab(cx, |app, ix, cx| {
+                            let Some(tab) = app.tabs.get(ix) else {
+                                return;
+                            };
+                            let mut next = tab.config.chat_filter(pane);
+                            next.hide_events = *val;
+                            app.set_chat_filter(ix, pane, next, cx);
+                        });
+                    }),
+                ));
 
         if filter.is_active() {
             card = card.child(card_divider()).child(
