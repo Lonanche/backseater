@@ -25,9 +25,12 @@ anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 chrono.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 smol = "2"
 # For `FutureExt::shared` to build the `Shared<Task<..>>` gpui's ImageCache wants.
 futures = "0.3"
+# Real-time Streamlabs (Socket.IO) & StreamElements (Astro) donation feeds.
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 # Runtime-agnostic async Semaphore to cap concurrent image downloads (the picker
 # otherwise fires hundreds of GETs at once and the CDN throttles them to a crawl).
 async-lock = "3"
@@ -63,5 +66,4 @@ winresource = "0.1"
 
 [dev-dependencies]
 bks-kick = { workspace = true, features = ["test-support"] }
-serde_json.workspace = true
 gpui = { version = "=0.3.0", features = ["test-support"] }

@@ -67,6 +67,7 @@ const APP_ICONS: &[(&str, &[u8])] = app_icons![
     "alarm-clock",
     "trash-2",
     "circle-alert",
+    "circle-help",
     "octagon-alert",
     "pin",
     "reply",

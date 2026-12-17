@@ -875,6 +875,36 @@ fn platform_badge(platform: Platform, scale: Scale) -> gpui::Div {
     }
 }
 
+/// A compact brand pill (`SL` / `SE`) occupying the exact same fixed-width slot
+/// as [`platform_badge`] so donation rows align cleanly with Twitch/Kick/YouTube
+/// event rows in both the Events panel and the chat log.
+fn donation_provider_badge(provider: bks_platform::DonationProvider, scale: Scale) -> gpui::Div {
+    let slot = px(crate::assets::platform_icon_slot_width(scale.icon));
+    let accent = provider.accent_color();
+    let p = palette();
+    let badge_h = (scale.icon * 0.92).round().max(13.0);
+    let badge_font = (scale.small * 0.78).round().max(8.5);
+    image_line_box(scale, badge_h)
+        .w(slot)
+        .justify_center()
+        .child(
+            div()
+                .h(px(badge_h))
+                .px(px(3.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(blend(accent, p.chat_bg, 0.80)))
+                .border_1()
+                .border_color(rgb(blend(accent, p.chat_bg, 0.35)))
+                .text_size(px(badge_font))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(accent))
+                .child(SharedString::from(provider.short_tag())),
+        )
+}
+
 /// The shared-chat source channel's avatar (Twitch shared chat relays messages
 /// from the other channels in the session), round and badge-sized like
 /// twitch.tv's. Hovering names the channel. Before the lookup resolves (or if it
@@ -3176,6 +3206,7 @@ pub fn render_event(
     accent: Option<u32>,
     actor: Option<&str>,
     source: Option<&bks_core::MessageSource>,
+    donation: Option<&crate::chatview::DonationRowDetails>,
     mention_click: Option<&MentionClick>,
     font_size: f32,
     panel: bool,
@@ -3194,9 +3225,72 @@ pub fn render_event(
     // handler is supplied.
     let row_id = stable_id(text);
     let shared_source = source.and_then(|s| bks_twitch::shared_source(&s.id));
-    let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
 
     let time = timestamp.map(format_local_hhmm);
+    let badge = match donation {
+        Some(don) => donation_provider_badge(don.provider, scale).flex_none(),
+        None => platform_badge(platform, scale).flex_none(),
+    };
+
+    let content_el = if let Some(don) = donation {
+        let donor = actor.unwrap_or("Anonymous");
+        let accent_color = accent.unwrap_or_else(|| don.provider.accent_color());
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .line_height(px(scale.line))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(donor.to_string())),
+            )
+            .child(div().text_color(rgb(p.timestamp)).child("donated"))
+            .child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(rgb(blend(accent_color, bg, 0.78)))
+                    .border_1()
+                    .border_color(rgb(blend(accent_color, bg, 0.35)))
+                    .text_size(px((scale.font * 0.88).max(11.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(accent_color))
+                    .child(SharedString::from(don.amount.clone())),
+            )
+            .child(
+                div()
+                    .text_size(px(scale.small))
+                    .text_color(rgb(p.timestamp))
+                    .child(SharedString::from(format!("via {}", don.provider.label()))),
+            )
+            .when(don.is_test, |r| {
+                r.child(
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(chrome_hover())
+                        .text_size(px((scale.small * 0.82).max(9.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.timestamp))
+                        .child("TEST"),
+                )
+            })
+            .into_any_element()
+    } else {
+        let tokens = event_word_tokens(text, actor, false, row_id, mention_click, p);
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .items_start()
+            .line_height(px(scale.line))
+            .children(tokens)
+            .into_any_element()
+    };
 
     let header = h_flex()
         .w_full()
@@ -3214,25 +3308,17 @@ pub fn render_event(
         // The icon sits in a one-text-line box and pins to the first line (the row
         // is `items_start`), so it aligns with the leading text rather than
         // floating against the top of a multi-line event.
-        .child(platform_badge(platform, scale).flex_none())
+        .child(badge)
         .children(
             source
                 .map(|_| source_badge(shared_source.as_deref(), &format!("ev-{row_id}"), scale, p)),
         )
         // `flex_1` + `min_w_0` let the content shrink below its width so it wraps
         // to multiple lines instead of overflowing the row on one line.
-        .child(
-            // Same line box as the timestamp/icon prefixes so the text shares
-            // their baseline (see the note in `render_event_compact`); `items_start`
-            // matches the row's top-pinned prefixes.
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .flex_wrap()
-                .items_start()
-                .line_height(px(scale.line))
-                .children(tokens),
-        );
+        .child(content_el);
+
+    let donation_msg = donation.and_then(|d| d.message.as_deref());
+    let donation_accent = donation.map(|d| accent.unwrap_or_else(|| d.provider.accent_color()));
 
     v_flex()
         .w_full()
@@ -3252,6 +3338,23 @@ pub fn render_event(
         .text_color(rgb(fg))
         .text_size(px(scale.font))
         .child(header)
+        .when_some(donation_msg, |col, msg_text| {
+            let bar = donation_accent.unwrap_or(fg);
+            col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .mt_1()
+                    .pl_2()
+                    .pr_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(rgb(bar))
+                    .text_size(px((scale.font * 0.94).max(12.0)))
+                    .line_height(px(scale.line))
+                    .child(SharedString::from(msg_text.to_string())),
+            )
+        })
         .when_some(message, |col, msg| {
             col.child(event_message_line(
                 msg,
@@ -3273,6 +3376,7 @@ fn event_kind_color(kind: EventKind) -> u32 {
         EventKind::Gift => 0x2ecc71,
         EventKind::Raid => 0xff8a3d,
         EventKind::Bits => 0x00bcd4,
+        EventKind::Donation => 0x10b981,
         EventKind::Reward => 0x4a90e2,
         EventKind::WatchStreak => 0xffb340,
         EventKind::Announcement => 0x9147ff,
@@ -3338,53 +3442,97 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         .flex_wrap()
         .items_start()
         .line_height(px(scale.line));
-    content = match (&ev.details.actor, &ev.details.compact) {
-        (Some(actor_name), Some(detail)) => {
-            // The actor leads as a distinct bold token; make it clickable itself
-            // rather than routing through the word helper, so it keeps its
-            // emphasis (the helper only styles muted detail names).
-            let actor_token = div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .mr_1()
-                .child(SharedString::from(actor_name.clone()));
-            let actor_el = match mention_click {
-                Some(cb) => {
-                    let cb = cb.clone();
-                    let login = actor_name.clone();
-                    actor_token
-                        .id(("event-actor", row_id))
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        // Swallow the mouse-down so an expandable gift row's
-                        // wrapper doesn't toggle its recipient list when the actor
-                        // name is clicked — the name opens the usercard on mouse-up.
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                            cb(&login, window, cx);
-                        })
-                        .into_any_element()
-                }
-                None => actor_token.into_any_element(),
-            };
-            content.child(actor_el).children(event_word_tokens(
-                detail,
+    content = if let Some(provider) = ev.details.donation_provider {
+        let donor = ev.details.actor.as_deref().unwrap_or("Anonymous");
+        let amount = ev.details.donation_amount.as_deref().unwrap_or_default();
+        let amount_pill = div()
+            .ml_1p5()
+            .px_1p5()
+            .rounded_sm()
+            .bg(rgb(blend(accent, p.chat_bg, 0.82)))
+            .border_1()
+            .border_color(rgb(blend(accent, p.chat_bg, 0.40)))
+            .text_size(px((scale.font * 0.86).max(11.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(accent))
+            .child(SharedString::from(amount.to_string()));
+        content
+            .items_center()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(SharedString::from(donor.to_string())),
+            )
+            .when(!amount.is_empty(), |r| r.child(amount_pill))
+            .child(
+                div()
+                    .ml_1p5()
+                    .text_size(px(scale.small))
+                    .text_color(rgb(p.timestamp))
+                    .child(SharedString::from(provider.label())),
+            )
+            .when(ev.details.is_test, |r| {
+                r.child(
+                    div()
+                        .ml_1()
+                        .px_1()
+                        .rounded_sm()
+                        .bg(chrome_hover())
+                        .text_size(px((scale.small * 0.80).max(9.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.timestamp))
+                        .child("TEST"),
+                )
+            })
+    } else {
+        match (&ev.details.actor, &ev.details.compact) {
+            (Some(actor_name), Some(detail)) => {
+                // The actor leads as a distinct bold token; make it clickable itself
+                // rather than routing through the word helper, so it keeps its
+                // emphasis (the helper only styles muted detail names).
+                let actor_token = div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .mr_1()
+                    .child(SharedString::from(actor_name.clone()));
+                let actor_el = match mention_click {
+                    Some(cb) => {
+                        let cb = cb.clone();
+                        let login = actor_name.clone();
+                        actor_token
+                            .id(("event-actor", row_id))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            // Swallow the mouse-down so an expandable gift row's
+                            // wrapper doesn't toggle its recipient list when the actor
+                            // name is clicked — the name opens the usercard on mouse-up.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                                cb(&login, window, cx);
+                            })
+                            .into_any_element()
+                    }
+                    None => actor_token.into_any_element(),
+                };
+                content.child(actor_el).children(event_word_tokens(
+                    detail,
+                    actor,
+                    true,
+                    row_id,
+                    mention_click,
+                    p,
+                ))
+            }
+            _ => content.children(event_word_tokens(
+                ev.text,
                 actor,
-                true,
+                false,
                 row_id,
                 mention_click,
                 p,
-            ))
+            )),
         }
-        _ => content.children(event_word_tokens(
-            ev.text,
-            actor,
-            false,
-            row_id,
-            mention_click,
-            p,
-        )),
     };
     if ev.expandable {
         // A visible affordance, not a bare glyph: a small tinted chip in the
@@ -3415,6 +3563,26 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 .text_size(px(scale.small))
                 .text_color(rgb(p.timestamp))
                 .child(SharedString::from(format!("→ {}", names.join(", ")))),
+        );
+    }
+
+    if let Some(don_msg) = ev.details.donation_message.as_deref() {
+        body = body.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .mt_1()
+                .mb_1()
+                .pl_2()
+                .pr_2()
+                .py_1()
+                .rounded_sm()
+                .border_l_2()
+                .border_color(rgb(accent))
+                .bg(rgb(blend(accent, p.chat_bg, 0.92)))
+                .text_size(px((scale.font * 0.92).max(12.0)))
+                .line_height(px(scale.line))
+                .child(SharedString::from(don_msg.to_string())),
         );
     }
 
@@ -3467,7 +3635,10 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                     .child(time),
             )
         })
-        .child(platform_badge(ev.platform, scale).flex_none())
+        .child(match ev.details.donation_provider {
+            Some(provider) => donation_provider_badge(provider, scale).flex_none(),
+            None => platform_badge(ev.platform, scale).flex_none(),
+        })
         .children(
             ev.details.source.as_ref().map(|_| {
                 source_badge(shared_source.as_deref(), &format!("evc-{row_id}"), scale, p)

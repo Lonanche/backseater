@@ -294,6 +294,7 @@ mod tests {
             accent: None,
             actor: None,
             source: None,
+            donation: None,
             historical: false,
         }]);
         for include_events in [false, true] {

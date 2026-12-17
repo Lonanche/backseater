@@ -72,6 +72,9 @@ impl SettingsView {
             TabSettingsCategory::Panels => {
                 v_flex().gap_5().child(self.events_panel_section(ix, cx))
             }
+            TabSettingsCategory::Donations => {
+                v_flex().gap_5().child(self.tab_donations_section(ix, cx))
+            }
             TabSettingsCategory::Highlights => v_flex()
                 .gap_5()
                 .child(self.term_list_section(TermList::tab(TermKind::Mentions, ix), cx))
@@ -295,6 +298,37 @@ impl SettingsView {
                 }))
                 .children(kinds.map(IntoElement::into_any_element)),
         );
+
+        let don_tokens = crate::donations::store::get_tokens(tab.config.donation_key.as_deref());
+        let don_summary = match (
+            don_tokens.streamlabs_token.is_some(),
+            don_tokens.streamelements_token.is_some(),
+        ) {
+            (true, true) => "Streamlabs & StreamElements connected.",
+            (true, false) => "Streamlabs connected.",
+            (false, true) => "StreamElements connected.",
+            (false, false) => {
+                "Connect Streamlabs or StreamElements tokens to display donations here."
+            }
+        };
+        card = card.child(card_divider()).child(setting_row(
+            "Donation alerts",
+            Some(don_summary),
+            Button::new("events-panel-donations-btn")
+                .label(if don_tokens.is_empty() {
+                    "Connect…"
+                } else {
+                    "Manage…"
+                })
+                .outline()
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.tab_settings_category = TabSettingsCategory::Donations;
+                    this.reset_page_state();
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ));
 
         let show_mentions = tab.config.layout.contains(tabs::PanelKind::Mentions);
         let mut mentions_card = setting_card().child(setting_row(

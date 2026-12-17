@@ -46,21 +46,39 @@ pub fn runtime() -> &'static Runtime {
 }
 
 /// Connects one tab to its configured channels and returns the tab's chat-event
-/// receiver plus a [`Controller`] for sending/moderating. Either channel may be
-/// empty (the empty platform is skipped). Login is shared via `session`.
+/// receiver, a [`Controller`] for sending/moderating, and a [`DonationHandle`]
+/// managing any Streamlabs / StreamElements donation feeds attached to the tab.
+/// Either channel may be empty (the empty platform is skipped). Login is shared
+/// via `session`.
 pub fn connect(
     session: Session,
     twitch_channel: &str,
     kick_channel: &str,
     youtube_channel: &str,
     tiktok_channel: &str,
-) -> (smol::channel::Receiver<DeliveredEvent>, Controller) {
+    donation_tokens: crate::donations::DonationTokens,
+) -> (
+    smol::channel::Receiver<DeliveredEvent>,
+    Controller,
+    crate::donations::DonationHandle,
+) {
     let (tx, rx) = smol::channel::bounded::<DeliveredEvent>(1024);
     let sink = Sink::Channel(tx.clone());
     let twitch = SourceKey::new(bks_core::Platform::Twitch, twitch_channel);
     let kick = SourceKey::new(bks_core::Platform::Kick, kick_channel);
     let youtube = SourceKey::new(bks_core::Platform::YouTube, youtube_channel);
     let tiktok = SourceKey::new(bks_core::Platform::TikTok, tiktok_channel);
+    let primary_platform = if !twitch.channel.is_empty() {
+        bks_core::Platform::Twitch
+    } else if !kick.channel.is_empty() {
+        bks_core::Platform::Kick
+    } else if !youtube.channel.is_empty() {
+        bks_core::Platform::YouTube
+    } else if !tiktok.channel.is_empty() {
+        bks_core::Platform::TikTok
+    } else {
+        bks_core::Platform::Twitch
+    };
     let sources: Vec<_> = [&twitch, &kick, &youtube, &tiktok]
         .into_iter()
         .filter(|key| !key.channel.is_empty())
@@ -72,6 +90,12 @@ pub fn connect(
             .find(|source| source.key.platform == platform)
             .map(|source| &source.controller)
     };
+    let donations = crate::donations::DonationHandle::start(
+        runtime().handle().clone(),
+        primary_platform,
+        sink.clone(),
+        donation_tokens,
+    );
     let controller = Controller::new(
         session,
         sink.clone(),
@@ -88,7 +112,7 @@ pub fn connect(
     for source in sources {
         spawn_connection(&sink, forward_source(source, tx.clone()));
     }
-    (rx, controller)
+    (rx, controller, donations)
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]

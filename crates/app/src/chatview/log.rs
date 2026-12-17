@@ -267,7 +267,16 @@ impl Render for LogView {
         let Some(host) = self.host.upgrade() else {
             return div().into_any_element();
         };
-        let (font_size, selection, focus, list_state, log_image_cache, hide_events_in_log, model) = {
+        let (
+            font_size,
+            selection,
+            focus,
+            list_state,
+            log_image_cache,
+            hide_events_in_log,
+            show_test_donations,
+            model,
+        ) = {
             let h = host.read(cx);
             (
                 h.font_size,
@@ -276,6 +285,7 @@ impl Render for LogView {
                 h.list_state.clone(),
                 h.image_cache.clone(),
                 h.config.layout.contains(crate::tabs::PanelKind::Events) && h.config.events_only,
+                h.config.show_test_donations,
                 h.channel.clone(),
             )
         };
@@ -565,7 +575,11 @@ impl Render for LogView {
                     )
                     .into_any_element()
                 }
-                Row::Event { .. } if hide_events_in_log => {
+                Row::Event { donation, .. }
+                    if hide_events_in_log
+                        || (!show_test_donations
+                            && donation.as_deref().is_some_and(|d| d.is_test)) =>
+                {
                     return divider_only(&divider, &trailing);
                 }
                 Row::Event {
@@ -577,10 +591,13 @@ impl Render for LogView {
                     accent,
                     actor,
                     source,
+                    donation,
                     ..
                 } => {
                     highlight = Some(pal.highlight_event(*kind, *accent));
-                    let mention_click = mention_click_for_platform(&render_entity, *platform);
+                    let mention_click = donation
+                        .is_none()
+                        .then(|| mention_click_for_platform(&render_entity, *platform));
                     let ev_cosmetics = message
                         .as_deref()
                         .and_then(|m| model.cosmetics_for(m.platform, &m.author.user_id));
@@ -595,7 +612,8 @@ impl Render for LogView {
                         *accent,
                         actor.as_deref(),
                         source.as_ref(),
-                        Some(&mention_click),
+                        donation.as_deref(),
+                        mention_click.as_ref(),
                         font_size,
                         false,
                     )

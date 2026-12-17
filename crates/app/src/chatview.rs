@@ -46,8 +46,9 @@ use picker::{EmoteCell, PickerRow};
 
 use types::*;
 pub(crate) use types::{
-    ActivateRequested, ActivePin, FlashTarget, LiveInfo, Row, SettingsRequested, TabActivity,
-    TabWentLive, event_row_key, history_insert_index, message_row_key, row_key,
+    ActivateRequested, ActivePin, DonationRowDetails, DonationSettingsRequested,
+    DonationStatusChanged, FlashTarget, LiveInfo, Row, SettingsRequested, TabActivity, TabWentLive,
+    event_row_key, filtered_event_seqs, history_insert_index, message_row_key, row_key,
 };
 
 /// One tab's chat feed + input. Owns its connection via [`Controller`].
@@ -379,6 +380,7 @@ impl ChatView {
             &config.kick_channel,
             &config.youtube_channel,
             &config.tiktok_channel,
+            config.donation_key.as_deref(),
             session.clone(),
             cx,
         );
@@ -400,6 +402,7 @@ impl ChatView {
             channel.read(cx),
             config.event_kinds,
             config.collapse_gift_subs,
+            config.show_test_donations,
         );
         events_list_state.reset(events_shown.len());
         let applied_event_seq = channel.read(cx).next_event_seq();
@@ -739,13 +742,18 @@ impl ChatView {
                         // silent (the batch announcement pings once), and the
                         // model's claim plays one ping per event no matter how
                         // many views share the channel (popouts/duplicate tabs).
-                        Some(ev) => (
-                            self.config.event_sounds.enabled(ev.kind)
-                                && ev.group.is_none()
-                                && channel.claim_event_sound(*seq),
-                            self.config.event_kinds.enabled(ev.kind)
-                                && !(self.config.collapse_gift_subs && ev.group.is_some()),
-                        ),
+                        Some(ev) => {
+                            let allow_test = self.config.show_test_donations || !ev.details.is_test;
+                            (
+                                allow_test
+                                    && self.config.event_sounds.enabled(ev.kind)
+                                    && ev.group.is_none()
+                                    && channel.claim_event_sound(*seq),
+                                allow_test
+                                    && self.config.event_kinds.enabled(ev.kind)
+                                    && !(self.config.collapse_gift_subs && ev.group.is_some()),
+                            )
+                        }
                         None => (false, false),
                     }
                 };
@@ -824,6 +832,11 @@ impl ChatView {
                 cx.emit(TabWentLive {
                     platform: *platform,
                 });
+                cx.notify();
+                return;
+            }
+            ChannelEvent::DonationStatusChanged => {
+                cx.emit(DonationStatusChanged);
                 cx.notify();
                 return;
             }
@@ -908,6 +921,7 @@ impl ChatView {
             &self.config.kick_channel,
             &self.config.youtube_channel,
             &self.config.tiktok_channel,
+            self.config.donation_key.as_deref(),
             self.session.clone(),
             cx,
         );
@@ -1007,6 +1021,7 @@ impl ChatView {
             self.channel.read(cx),
             self.config.event_kinds,
             self.config.collapse_gift_subs,
+            self.config.show_test_donations,
         );
         self.events_list_state.reset(self.events_shown.len());
         self.mentions_list_state.remeasure();
@@ -1320,6 +1335,37 @@ impl ChatView {
     /// events-panel settings). Arrival-time only — nothing rendered changes.
     pub(crate) fn set_event_sounds(&mut self, sounds: tabs::EventSounds) {
         self.config.event_sounds = sounds;
+    }
+
+    /// Toggles whether test donations appear in this tab's Events panel and log.
+    pub(crate) fn set_show_test_donations(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.config.show_test_donations = show;
+        self.rebuild_events_shown(cx);
+        self.layout_changed(cx);
+    }
+
+    /// Live Streamlabs / StreamElements connection status for this tab's channel.
+    pub(crate) fn donation_status(&self, cx: &gpui::App) -> crate::donations::DonationStatus {
+        self.channel.read(cx).donation_status.clone()
+    }
+
+    /// Hot-reloads donation tokens on this tab's shared channel model.
+    pub(crate) fn set_donation_tokens(
+        &mut self,
+        tokens: crate::donations::DonationTokens,
+        cx: &mut Context<Self>,
+    ) {
+        self.channel
+            .update(cx, |model, cx| model.set_donation_tokens(tokens, cx));
+    }
+
+    /// Fires a local test donation preview into this tab's Events panel.
+    pub(crate) fn send_test_donation(
+        &self,
+        provider: bks_platform::DonationProvider,
+        cx: &gpui::App,
+    ) {
+        self.channel.read(cx).send_test_donation(provider);
     }
 
     /// Jumps the log to a message by identity (a clicked mention row): scroll it
@@ -1714,6 +1760,7 @@ mod tests {
             accent: None,
             actor: None,
             source: None,
+            donation: None,
             historical,
         }
     }

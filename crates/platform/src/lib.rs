@@ -26,6 +26,8 @@ pub enum EventKind {
     Raid,
     /// Bits cheer (Twitch) or Kicks gifted (Kick).
     Bits,
+    /// A third-party donation / tip (Streamlabs or StreamElements).
+    Donation,
     /// A channel-points reward redemption.
     Reward,
     /// A Twitch watch streak (`viewermilestone` USERNOTICE) — a viewer watched
@@ -40,11 +42,12 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every kind, for building a default "all enabled" checklist.
-    pub const ALL: [EventKind; 8] = [
+    pub const ALL: [EventKind; 9] = [
         EventKind::Sub,
         EventKind::Gift,
         EventKind::Raid,
         EventKind::Bits,
+        EventKind::Donation,
         EventKind::Reward,
         EventKind::WatchStreak,
         EventKind::Announcement,
@@ -58,6 +61,7 @@ impl EventKind {
             EventKind::Gift => "Gifts",
             EventKind::Raid => "Raids / Hosts",
             EventKind::Bits => "Bits / Kicks",
+            EventKind::Donation => "Donations",
             EventKind::Reward => "Channel points",
             EventKind::WatchStreak => "Watch streaks",
             EventKind::Announcement => "Announcements",
@@ -79,6 +83,48 @@ pub struct ChannelMeta {
     pub platform: Platform,
     pub id: String,
     pub name: String,
+}
+
+/// Third-party tip / donation alert provider attached to a channel tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DonationProvider {
+    Streamlabs,
+    StreamElements,
+}
+
+impl DonationProvider {
+    pub const ALL: [Self; 2] = [Self::Streamlabs, Self::StreamElements];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Streamlabs => "Streamlabs",
+            Self::StreamElements => "StreamElements",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Streamlabs => "SL",
+            Self::StreamElements => "SE",
+        }
+    }
+
+    /// Brand accent color (packed `0xRRGGBB`), legible on both dark and light themes.
+    pub const fn accent_color(self) -> u32 {
+        match self {
+            Self::Streamlabs => 0x10b981,
+            Self::StreamElements => 0x3b82f6,
+        }
+    }
+
+    /// Direct URL to the dashboard page where the streamer copies their token.
+    pub const fn dashboard_url(self) -> &'static str {
+        match self {
+            Self::Streamlabs => "https://streamlabs.com/dashboard#/settings/api-settings",
+            Self::StreamElements => "https://streamelements.com/dashboard/account/channels",
+        }
+    }
 }
 
 /// Structured extras a connector can attach to a public [`ChatEvent::Event`]
@@ -127,6 +173,15 @@ pub struct EventDetails {
     /// Shared-chat source channel id when a public event was relayed from
     /// another channel in a shared-chat session.
     pub source: Option<bks_core::MessageSource>,
+    /// Third-party donation provider when this event came from a Streamlabs or
+    /// StreamElements token feed.
+    pub donation_provider: Option<DonationProvider>,
+    /// Formatted donation amount (e.g. `"$25.00"`, `"€10.00"`).
+    pub donation_amount: Option<String>,
+    /// Optional donor comment attached to a third-party donation.
+    pub donation_message: Option<String>,
+    /// Whether the provider marked this event as a dashboard test/mock alert.
+    pub is_test: bool,
 }
 
 /// A channel's active chat-restriction modes, platform-agnostic. Always a

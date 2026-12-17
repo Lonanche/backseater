@@ -529,6 +529,7 @@ dependencies = [
  "serde_json",
  "smol",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "velopack",
