@@ -40,6 +40,10 @@ creature comforts of a mature chat client.
   reply threads, first-message highlight, mentions panel (per-tab or all-tabs),
   ignore list, per-user highlights, event feed panel, clean ban/timeout/delete
   strikes.
+- **OBS Chat Overlays** — each tab can host its own local browser-source overlay
+  (`127.0.0.1:38280` or LAN for dual-PC setups) with independent filtering
+  (hide bots, `!commands`, and optionally events), message cap + auto-fade, and
+  live font/color/custom-CSS styling.
 - **App** — dark/light/custom themes, any installed font, streamer mode
   (auto-detects OBS etc.), settings and usercards as real child OS windows, a
   disk-backed self-evicting image cache, a virtualized log that stays smooth in

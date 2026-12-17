@@ -713,6 +713,10 @@ crates/
              #     tiny overdraw + 1-thread decode cap bound the always-animated
              #     cost)
              #   render.rs = token rendering (RenderCtx threads row ids + selection)
+             #   overlay/ = per-tab local OBS chat overlay (OverlaySink -> OverlayHub
+             #     -> embedded HTTP + WS server on bridge::runtime(); persisted random slug,
+             #     independent bot/!command/event filters, live CSS vars + auto-fade,
+             #     localhost or LAN with Host/Origin checks, ChannelEvent::Struck)
 ```
 
 Outside `crates/`: `worker/` is the Kick OAuth broker (Cloudflare Worker) and `site/` is the

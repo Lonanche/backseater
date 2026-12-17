@@ -18,9 +18,9 @@ mod tokens;
 // Re-export the full `crate::render::*` surface across submodules so callers
 // and follow-up passes can import from `crate::render::*` uniformly.
 #[allow(unused_imports)]
-pub(crate) use events::render_event_with_palette;
-#[allow(unused_imports)]
 pub use events::{PanelEvent, render_event, render_event_compact};
+#[allow(unused_imports)]
+pub(crate) use events::{event_accent, render_event_with_palette};
 
 #[allow(unused_imports)]
 pub use message::{
@@ -59,4 +59,6 @@ pub use tokens::{
     set_font_metrics,
 };
 #[allow(unused_imports)]
-pub(crate) use tokens::{HISTORY_OPACITY, format_local_hhmm, local_date_and_hhmm};
+pub(crate) use tokens::{
+    HISTORY_OPACITY, format_local_hhmm, local_date_and_hhmm, resolved_author_badges,
+};

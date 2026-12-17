@@ -22,6 +22,7 @@ mod emote_cache;
 mod http_client;
 mod image_cache;
 mod mentions;
+mod overlay;
 mod popout;
 mod preview;
 mod render;
@@ -132,6 +133,8 @@ struct TabEntry {
     /// subscription alive so live Streamlabs/StreamElements status updates repaint
     /// the Settings window immediately.
     _donation_status_sub: gpui::Subscription,
+    /// Per-tab local OBS chat overlay sink when `config.overlay.enabled` is true.
+    overlay_sink: Option<Entity<overlay::OverlaySink>>,
 }
 
 /// Compiles mention terms into a matcher with the per-term mute flags applied
@@ -341,6 +344,11 @@ pub(crate) struct BackseaterApp {
     /// Mention-store subscriptions: row clicks → select the source tab, and
     /// new mentions → tail + repaint the global tab.
     _mention_subs: Vec<Subscription>,
+    /// Shared per-tab overlay fan-out hub and local HTTP+WS server controller.
+    overlay_hub: Arc<overlay::OverlayHub>,
+    overlay_server: overlay::OverlayServerManager,
+    overlay_status_tx: smol::channel::Sender<()>,
+    _overlay_status_watch: Task<()>,
 }
 
 impl gpui::EventEmitter<settings_ui::SettingsChanged> for BackseaterApp {}
@@ -565,7 +573,22 @@ impl BackseaterApp {
             }
         });
 
-        Self {
+        let overlay_hub = Arc::new(overlay::OverlayHub::new());
+        let overlay_server = overlay::OverlayServerManager::new();
+        let (overlay_status_tx, overlay_status_rx) = smol::channel::bounded::<()>(8);
+        let _overlay_status_watch = cx.spawn(async move |weak, cx| {
+            while overlay_status_rx.recv().await.is_ok() {
+                let ok = weak.update(cx, |_, cx| {
+                    cx.emit(settings_ui::SettingsChanged);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut app = Self {
             session,
             tabs,
             active,
@@ -609,7 +632,13 @@ impl BackseaterApp {
             layout_save_task: None,
             tab_flash_armed: false,
             _mention_subs,
-        }
+            overlay_hub,
+            overlay_server,
+            overlay_status_tx,
+            _overlay_status_watch,
+        };
+        app.init_restored_overlays(cx);
+        app
     }
 
     #[allow(clippy::too_many_arguments)] // A constructor threading app context.
@@ -662,6 +691,7 @@ impl BackseaterApp {
             _layout_sub,
             _donation_settings_sub,
             _donation_status_sub,
+            overlay_sink: None,
         }
     }
 
@@ -1148,6 +1178,11 @@ impl BackseaterApp {
             return; // Keep at least one tab.
         }
         let removed = self.tabs.remove(ix);
+        if !removed.config.overlay.slug.is_empty() {
+            self.overlay_hub.remove(&removed.config.overlay.slug);
+        }
+        drop(removed.overlay_sink);
+        self.sync_overlay_server(cx);
         if let Some(key) = removed.config.donation_key.as_deref()
             && !self
                 .tabs
@@ -1294,7 +1329,23 @@ impl BackseaterApp {
         if self.tabs.get(ix).is_none() {
             return;
         }
-        self.show_settings_panel_inner(Panel::Tab(ix), true, cx);
+        self.show_settings_panel_inner(
+            Panel::Tab(ix),
+            Some(settings_ui::TabSettingsCategory::Donations),
+            cx,
+        );
+    }
+
+    /// Opens tab `ix`'s settings focused directly on the Overlay page.
+    fn open_tab_overlay(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tabs.get(ix).is_none() {
+            return;
+        }
+        self.show_settings_panel_inner(
+            Panel::Tab(ix),
+            Some(settings_ui::TabSettingsCategory::Overlay),
+            cx,
+        );
     }
 
     /// Pops tab `ix` out into its own OS window: a
@@ -1457,13 +1508,13 @@ impl BackseaterApp {
     /// Shows `panel` in the settings child window (opening it if needed,
     /// re-pointing + focusing it if already open).
     fn show_settings_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        self.show_settings_panel_inner(panel, false, cx);
+        self.show_settings_panel_inner(panel, None, cx);
     }
 
     fn show_settings_panel_inner(
         &mut self,
         panel: Panel,
-        focus_donations: bool,
+        focus_tab_category: Option<settings_ui::TabSettingsCategory>,
         cx: &mut Context<Self>,
     ) {
         let host = cx.entity();
@@ -1482,8 +1533,8 @@ impl BackseaterApp {
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |view, cx| {
                         view.set_panel_from(panel, app, window, cx);
-                        if focus_donations {
-                            view.show_tab_donations(cx);
+                        if let Some(cat) = focus_tab_category {
+                            view.show_tab_category(cat, cx);
                         }
                     });
                 });
@@ -1491,8 +1542,8 @@ impl BackseaterApp {
             },
             move |panel, window, cx| {
                 let mut view = SettingsView::new(host, panel, window, cx);
-                if focus_donations {
-                    view.show_tab_donations(cx);
+                if let Some(cat) = focus_tab_category {
+                    view.show_tab_category(cat, cx);
                 }
                 view
             },
@@ -1548,6 +1599,10 @@ impl BackseaterApp {
         if channels_changed && keep_log {
             self.tabs[ix].config = config.clone();
             self.update_tab_views(ix, cx, |view, cx| view.reconnect(config.clone(), true, cx));
+            let channel = self.tabs[ix].view.read(cx).channel();
+            if let Some(sink) = &self.tabs[ix].overlay_sink {
+                sink.update(cx, |sink, cx| sink.rebind_model(&channel, false, cx));
+            }
         } else if channels_changed {
             // Rebuild the tab's view on a fresh connection to the new channels.
             // The view is created against the main window (where tabs render),
@@ -1590,6 +1645,8 @@ impl BackseaterApp {
             let _layout_sub = Self::subscribe_tab_layout(&view, id, cx);
             let _donation_settings_sub = Self::subscribe_tab_donation_settings(&view, id, cx);
             let _donation_status_sub = Self::subscribe_tab_donation_status(&view, cx);
+            let prev_sink = self.tabs[ix].overlay_sink.take();
+            let next_channel = view.read(cx).channel();
             self.tabs[ix] = TabEntry {
                 id,
                 config: config.clone(),
@@ -1603,7 +1660,11 @@ impl BackseaterApp {
                 _layout_sub,
                 _donation_settings_sub,
                 _donation_status_sub,
+                overlay_sink: prev_sink,
             };
+            if let Some(sink) = &self.tabs[ix].overlay_sink {
+                sink.update(cx, |sink, cx| sink.rebind_model(&next_channel, true, cx));
+            }
             // Keep any popped-out mirrors of this tab pointing at the new channels.
             self.popout_views
                 .retain(|(_, weak)| weak.upgrade().is_some());
@@ -1768,6 +1829,188 @@ impl BackseaterApp {
         };
         tab.config.collapse_gift_subs = collapse;
         self.push_events_filter(ix, cx);
+    }
+
+    fn init_restored_overlays(&mut self, cx: &mut Context<Self>) {
+        let any_enabled = self.tabs.iter().any(|t| t.config.overlay.enabled);
+        if !any_enabled {
+            return;
+        }
+        let mut tabs_dirty = false;
+        for ix in 0..self.tabs.len() {
+            if self.tabs[ix].config.overlay.enabled {
+                tabs_dirty |= self.ensure_tab_overlay_slug(ix);
+                self.sync_tab_overlay_sink(ix, cx);
+            }
+        }
+        self.sync_overlay_server(cx);
+        if tabs_dirty {
+            self.persist(cx);
+        }
+    }
+
+    fn ensure_tab_overlay_slug(&mut self, ix: usize) -> bool {
+        let Some(current) = self.tabs.get(ix).map(|t| t.config.overlay.slug.clone()) else {
+            return false;
+        };
+        let trimmed = current.trim();
+        let collides = !trimmed.is_empty()
+            && self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(j, t)| j != ix && t.config.overlay.slug == trimmed);
+        if trimmed.is_empty() || collides {
+            loop {
+                let candidate = bks_auth::random_token(12);
+                if !self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .any(|(j, t)| j != ix && t.config.overlay.slug == candidate)
+                {
+                    self.tabs[ix].config.overlay.slug = candidate;
+                    return true;
+                }
+            }
+        } else if trimmed.len() != current.len() {
+            self.tabs[ix].config.overlay.slug = trimmed.to_string();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_overlay_server(&mut self, cx: &mut Context<Self>) {
+        let any_enabled = self.tabs.iter().any(|t| t.config.overlay.enabled);
+        let desired = if any_enabled {
+            Some(overlay::ServerConfig {
+                lan: self.settings.overlay_server.lan,
+                port: self.settings.overlay_server.port.max(1024),
+            })
+        } else {
+            None
+        };
+        let tx = self.overlay_status_tx.clone();
+        self.overlay_server
+            .sync(desired, Arc::clone(&self.overlay_hub), move || {
+                let _ = tx.try_send(());
+            });
+        cx.emit(settings_ui::SettingsChanged);
+    }
+
+    fn sync_tab_overlay_sink(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        if !tab.config.overlay.enabled {
+            let slug = tab.config.overlay.slug.clone();
+            if !slug.is_empty() {
+                self.overlay_hub.remove(&slug);
+            }
+            if let Some(tab) = self.tabs.get_mut(ix) {
+                tab.overlay_sink = None;
+            }
+            return;
+        }
+        let cfg = tab.config.overlay.clone();
+        if let Some(sink) = &tab.overlay_sink {
+            sink.update(cx, |s, _| s.update_config(cfg));
+        } else {
+            let channel = tab.view.read(cx).channel();
+            let hub = Arc::clone(&self.overlay_hub);
+            let sink = cx.new(|cx| overlay::OverlaySink::new(&channel, cfg, hub, cx));
+            if let Some(tab) = self.tabs.get_mut(ix) {
+                tab.overlay_sink = Some(sink);
+            }
+        }
+    }
+
+    pub(crate) fn overlay_server_status(&self) -> overlay::ServerStatus {
+        self.overlay_server.status()
+    }
+
+    pub(crate) fn overlay_url_for_tab(&self, ix: usize) -> Option<String> {
+        let tab = self.tabs.get(ix)?;
+        if !tab.config.overlay.enabled {
+            return None;
+        }
+        let slug = tab.config.overlay.slug.trim();
+        if slug.is_empty() {
+            return None;
+        }
+        let host = if self.settings.overlay_server.lan {
+            match self.overlay_server.status() {
+                overlay::ServerStatus::Running {
+                    lan_ip: Some(ip), ..
+                } => ip.to_string(),
+                _ => overlay::detect_lan_ip()
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string()),
+            }
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let port = self.settings.overlay_server.port.max(1024);
+        Some(format!("http://{host}:{port}/o/{slug}"))
+    }
+
+    pub(crate) fn set_tab_overlay(
+        &mut self,
+        ix: usize,
+        cfg: tabs::OverlayConfig,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.get(ix).is_none() {
+            return;
+        }
+        self.tabs[ix].config.overlay = cfg.sanitized();
+        if self.tabs[ix].config.overlay.enabled {
+            self.ensure_tab_overlay_slug(ix);
+        }
+        self.sync_tab_overlay_sink(ix, cx);
+        self.sync_overlay_server(cx);
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn regenerate_tab_overlay_slug(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.tabs.get(ix).is_none() {
+            return;
+        }
+        self.tabs[ix].config.overlay.slug.clear();
+        self.ensure_tab_overlay_slug(ix);
+        if self.tabs[ix].config.overlay.enabled {
+            self.sync_tab_overlay_sink(ix, cx);
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_overlay_url(&self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(url) = self.overlay_url_for_tab(ix) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        }
+    }
+
+    pub(crate) fn open_overlay_preview(&self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(url) = self.overlay_url_for_tab(ix) {
+            cx.open_url(&url);
+        }
+    }
+
+    pub(crate) fn set_overlay_server(
+        &mut self,
+        mut cfg: settings::OverlayServerSettings,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg.port < 1024 {
+            cfg.port = settings::DEFAULT_OVERLAY_PORT;
+        }
+        self.settings.overlay_server = cfg;
+        self.sync_overlay_server(cx);
+        self.save_settings(cx);
+        cx.notify();
     }
 
     /// Returns the live Streamlabs / StreamElements connection status for tab `ix`.
@@ -3414,6 +3657,19 @@ impl BackseaterApp {
                                                 .ok();
                                         }),
                                 )
+                                .separator()
+                                .item({
+                                    let for_overlay_cfg = app.clone();
+                                    PopupMenuItem::new("Overlay settings")
+                                        .icon(IconName::Settings2)
+                                        .on_click(move |_, _, cx| {
+                                            for_overlay_cfg
+                                                .update(cx, |this, cx| {
+                                                    this.open_tab_overlay(ix, cx);
+                                                })
+                                                .ok();
+                                        })
+                                })
                                 .separator()
                                 .item(
                                     PopupMenuItem::new("Close tab")

@@ -769,6 +769,23 @@ fn resolved_badges<'a>(
     resolved_badges_slice(&author.badges, cosmetics)
 }
 
+/// Resolves a message's author badges (handling shared-chat relayed badges
+/// plus any 7TV cosmetic badge) without constructing GPUI elements.
+pub(crate) fn resolved_author_badges(
+    msg: &Message,
+    cosmetics: Option<&bks_emotes::Cosmetics>,
+) -> Vec<Badge> {
+    let relayed_badges = msg.source.as_ref().map(|source| {
+        bks_twitch::shared_source(&source.id)
+            .map(|s| s.resolve_badges(&msg.author.badges))
+            .unwrap_or_default()
+    });
+    let badge_slice: &[Arc<Badge>] = relayed_badges.as_deref().unwrap_or(&msg.author.badges);
+    resolved_badges_slice(badge_slice, cosmetics)
+        .cloned()
+        .collect()
+}
+
 /// Resolves a message's shared-chat source (if relayed) and builds its author
 /// badge elements. Shared by full chat rows and attached event message lines.
 pub(super) fn author_badge_elements(

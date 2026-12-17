@@ -103,6 +103,10 @@ impl Harness {
                     layout_save_task: None,
                     tab_flash_armed: false,
                     _mention_subs: Vec::new(),
+                    overlay_hub: std::sync::Arc::new(crate::overlay::OverlayHub::new()),
+                    overlay_server: crate::overlay::OverlayServerManager::new(),
+                    overlay_status_tx: smol::channel::bounded(1).0,
+                    _overlay_status_watch: cx.spawn(async |_, _| {}),
                 }
             });
             app = Some(entity.clone());

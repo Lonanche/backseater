@@ -19,6 +19,11 @@ pub mod store;
 pub mod twitch;
 pub mod youtube;
 
+/// Generates a URL-safe random token of `len` characters using the CSPRNG.
+pub fn random_token(len: usize) -> String {
+    server::random_token(len)
+}
+
 /// The `reqwest::Client` for all auth-side requests (token validation, broker
 /// exchange, user lookup), with timeouts and redirects disabled so OAuth
 /// tokens/codes/verifiers are never replayed across redirects.

@@ -44,6 +44,7 @@ impl SettingsView {
     pub(super) fn tab_settings_body(
         &mut self,
         ix: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let selected = self.tab_settings_category;
@@ -87,6 +88,9 @@ impl SettingsView {
                 .child(self.term_list_section(TermList::tab(TermKind::Mentions, ix), cx))
                 .child(self.term_list_section(TermList::tab(TermKind::Ignore, ix), cx))
                 .child(self.term_list_section(TermList::tab(TermKind::Suppress, ix), cx)),
+            TabSettingsCategory::Overlay => v_flex()
+                .gap_5()
+                .child(self.tab_overlay_section(ix, window, cx)),
         };
 
         settings_shell(

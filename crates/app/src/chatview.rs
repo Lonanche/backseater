@@ -931,6 +931,7 @@ impl ChatView {
                 cx.notify();
                 return;
             }
+            ChannelEvent::Struck { .. } => return,
         }
         self.flush_pending_mentions(cx);
         self.refresh_log(cx);
@@ -996,6 +997,11 @@ impl ChatView {
         let sound = self.filters.mention_sound(msg);
         self.pending_mentions
             .push((std::sync::Arc::clone(msg), sound));
+    }
+
+    /// The shared channel model backing this view.
+    pub(crate) fn channel(&self) -> Entity<crate::channel_store::ChannelModel> {
+        self.channel.clone()
     }
 
     /// Reconnects this tab to `config`'s channels — used when a platform is *added

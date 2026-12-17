@@ -393,6 +393,138 @@ fn default_true() -> bool {
     true
 }
 
+/// Default bot usernames hidden by the overlay when [`OverlayConfig::hide_bots`] is enabled.
+pub fn default_overlay_bot_names() -> Vec<String> {
+    [
+        "nightbot",
+        "streamelements",
+        "streamlabs",
+        "moobot",
+        "fossabot",
+        "wizebot",
+        "botrix",
+        "kickbot",
+        "sery_bot",
+        "soundalerts",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Per-platform visibility toggles for a tab's OBS overlay (all on by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayPlatforms {
+    #[serde(default = "default_true")]
+    pub twitch: bool,
+    #[serde(default = "default_true")]
+    pub kick: bool,
+    #[serde(default = "default_true")]
+    pub youtube: bool,
+    #[serde(default = "default_true")]
+    pub tiktok: bool,
+}
+
+impl Default for OverlayPlatforms {
+    fn default() -> Self {
+        Self {
+            twitch: true,
+            kick: true,
+            youtube: true,
+            tiktok: true,
+        }
+    }
+}
+
+impl OverlayPlatforms {
+    pub fn enabled(&self, platform: bks_core::Platform) -> bool {
+        match platform {
+            bks_core::Platform::Twitch => self.twitch,
+            bks_core::Platform::Kick => self.kick,
+            bks_core::Platform::YouTube => self.youtube,
+            bks_core::Platform::TikTok => self.tiktok,
+        }
+    }
+
+    pub fn toggle_mut(&mut self, platform: bks_core::Platform) -> &mut bool {
+        match platform {
+            bks_core::Platform::Twitch => &mut self.twitch,
+            bks_core::Platform::Kick => &mut self.kick,
+            bks_core::Platform::YouTube => &mut self.youtube,
+            bks_core::Platform::TikTok => &mut self.tiktok,
+        }
+    }
+}
+
+/// Per-tab OBS chat overlay configuration, persisted in `tabs.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub enabled: bool,
+    /// Stable per-overlay URL slug (`bks_auth::random_token(12)`), generated lazily.
+    pub slug: String,
+    pub platforms: OverlayPlatforms,
+    pub hide_bots: bool,
+    pub bot_names: Vec<String>,
+    pub hide_commands: bool,
+    pub hide_events: bool,
+    pub max_messages: u32,
+    pub fade_after_secs: Option<u32>,
+    pub newest_on_top: bool,
+    pub font_family: String,
+    pub font_size: f32,
+    pub emote_scale: f32,
+    pub text_color: u32,
+    pub name_outline: bool,
+    pub bg_color: u32,
+    pub bg_opacity: f32,
+    pub show_badges: bool,
+    pub show_platform_icon: bool,
+    pub custom_css: String,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            slug: String::new(),
+            platforms: OverlayPlatforms::default(),
+            hide_bots: true,
+            bot_names: default_overlay_bot_names(),
+            hide_commands: true,
+            hide_events: false,
+            max_messages: 20,
+            fade_after_secs: Some(30),
+            newest_on_top: false,
+            font_family: String::new(),
+            font_size: 18.0,
+            emote_scale: 1.5,
+            text_color: 0xffffff,
+            name_outline: true,
+            bg_color: 0x000000,
+            bg_opacity: 0.0,
+            show_badges: true,
+            show_platform_icon: true,
+            custom_css: String::new(),
+        }
+    }
+}
+
+impl OverlayConfig {
+    /// Returns a copy with numeric bounds clamped to valid ranges.
+    pub fn sanitized(&self) -> Self {
+        let mut out = self.clone();
+        out.max_messages = out.max_messages.clamp(1, 200);
+        out.fade_after_secs = out.fade_after_secs.map(|s| s.clamp(5, 3600));
+        out.font_size = out.font_size.clamp(10.0, 64.0);
+        out.emote_scale = out.emote_scale.clamp(1.0, 3.0);
+        out.bg_opacity = out.bg_opacity.clamp(0.0, 1.0);
+        out.text_color &= 0x00ff_ffff;
+        out.bg_color &= 0x00ff_ffff;
+        out
+    }
+}
+
 /// One tab's persisted configuration.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TabConfig {
@@ -463,6 +595,9 @@ pub struct TabConfig {
     /// Per-pane message filter for the split chat pane ("Chat 2").
     #[serde(default)]
     pub split_chat_filter: bks_core::ChatFilter,
+    /// Per-tab local OBS chat overlay settings (independent from the tab's chat filters).
+    #[serde(default)]
+    pub overlay: OverlayConfig,
 }
 
 impl TabConfig {
@@ -489,6 +624,7 @@ impl TabConfig {
             layout: Layout::single_chat(),
             chat_filter: bks_core::ChatFilter::default(),
             split_chat_filter: bks_core::ChatFilter::default(),
+            overlay: OverlayConfig::default(),
         }
     }
 
@@ -913,5 +1049,40 @@ mod tests {
         assert!(restored.layout.contains(PanelKind::SplitChat));
         assert_eq!(restored.chat_filter(ChatPane::Primary), cfg.chat_filter);
         assert_eq!(restored.chat_filter(ChatPane::Split), cfg.split_chat_filter);
+    }
+
+    #[test]
+    fn overlay_config_legacy_defaults_and_empty_bot_names_roundtrip() {
+        let legacy: TabConfig =
+            serde_json::from_str(r#"{"name":"old","twitch_channel":"ch"}"#).unwrap();
+        assert!(!legacy.overlay.enabled);
+        assert_eq!(legacy.overlay.platforms, OverlayPlatforms::default());
+        assert!(legacy.overlay.hide_bots);
+        assert!(legacy.overlay.hide_commands);
+        assert!(!legacy.overlay.hide_events);
+        assert_eq!(legacy.overlay.max_messages, 20);
+        assert_eq!(legacy.overlay.fade_after_secs, Some(30));
+        assert!(!legacy.overlay.newest_on_top);
+        assert!(!legacy.overlay.bot_names.is_empty());
+
+        let mut cfg = TabConfig::empty();
+        cfg.overlay.enabled = true;
+        cfg.overlay.slug = "abc123def456".into();
+        cfg.overlay.platforms.youtube = false;
+        cfg.overlay.platforms.tiktok = false;
+        cfg.overlay.newest_on_top = true;
+        cfg.overlay.bot_names.clear();
+        cfg.overlay.fade_after_secs = None;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let restored: TabConfig = serde_json::from_str(&saved).unwrap();
+        assert!(restored.overlay.enabled);
+        assert_eq!(restored.overlay.slug, "abc123def456");
+        assert!(restored.overlay.platforms.twitch);
+        assert!(restored.overlay.platforms.kick);
+        assert!(!restored.overlay.platforms.youtube);
+        assert!(!restored.overlay.platforms.tiktok);
+        assert!(restored.overlay.newest_on_top);
+        assert!(restored.overlay.bot_names.is_empty());
+        assert_eq!(restored.overlay.fade_after_secs, None);
     }
 }

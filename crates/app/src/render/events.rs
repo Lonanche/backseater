@@ -317,6 +317,11 @@ pub(crate) fn render_event_with_palette(
         })
 }
 
+/// Per-kind accent for the events panel's dot markers and overlay events.
+pub(crate) fn event_accent(kind: EventKind) -> u32 {
+    event_kind_color(kind)
+}
+
 /// Per-kind accent for the events panel's dot markers.
 fn event_kind_color(kind: EventKind) -> u32 {
     match kind {

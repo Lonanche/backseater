@@ -1,0 +1,166 @@
+:root {
+  --font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-size: 18px;
+  --emote-h: 27px;
+  --text-color: #ffffff;
+  --bg-color: rgba(0, 0, 0, 0);
+  --fade-after: 30s;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: var(--font-family);
+  font-size: var(--font-size);
+  line-height: 1.38;
+  color: var(--text-color);
+}
+
+#chat {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  width: 100%;
+  height: 100%;
+  padding: 8px 10px;
+  gap: 4px;
+  overflow: hidden;
+  background: var(--bg-color);
+  contain: layout style;
+}
+
+.top-down #chat {
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+
+.row {
+  contain: content;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+
+.outline .row {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.95), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+
+.row.first {
+  background: rgba(169, 112, 255, 0.16);
+  border-left: 3px solid #a970ff;
+  padding-left: 6px;
+}
+
+.row.highlight {
+  background: rgba(117, 94, 189, 0.28);
+  border-left: 3px solid #9147ff;
+  padding-left: 6px;
+}
+
+.row.event {
+  background: rgba(255, 255, 255, 0.08);
+  border-left: 3px solid var(--ev-accent, #a970ff);
+  padding: 4px 7px;
+}
+
+.event-text {
+  font-weight: 600;
+}
+
+.event-submsg {
+  margin-top: 2px;
+}
+
+.reply {
+  font-size: 0.78em;
+  opacity: 0.76;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 1px;
+}
+
+.platform,
+.badge {
+  height: 1em;
+  width: auto;
+  vertical-align: -0.15em;
+  margin-right: 4px;
+  display: inline-block;
+}
+
+.no-platform .platform {
+  display: none;
+}
+
+.no-badges .badge {
+  display: none;
+}
+
+.user {
+  font-weight: 700;
+}
+
+.user.paint {
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+}
+
+.sep {
+  margin-right: 5px;
+}
+
+.action .body {
+  font-style: italic;
+}
+
+.emote {
+  height: var(--emote-h);
+  width: auto;
+  vertical-align: middle;
+  margin: -2px 2px;
+}
+
+.gif {
+  max-height: calc(var(--emote-h) * 2.2);
+  width: auto;
+  vertical-align: middle;
+  border-radius: 4px;
+  margin: 2px 3px;
+}
+
+.mention {
+  font-weight: 600;
+  opacity: 0.95;
+}
+
+.link {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+@keyframes row-fade {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.row.fading {
+  animation: row-fade 0.5s ease-out var(--fade-after) forwards;
+}

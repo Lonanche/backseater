@@ -126,6 +126,28 @@ const KICK_BADGES: &[(&str, &[u8])] = kick_badges![
 /// Serves bundled app assets, delegating unknown paths to gpui-component.
 pub struct Assets;
 
+/// Exact lookup for bundled images served over the local overlay HTTP server.
+/// Returns `(bytes, content_type)` for platform logos and Kick standard badges;
+/// rejects any unknown path.
+pub fn bundled_image(path: &str) -> Option<(&'static [u8], &'static str)> {
+    if path == TWITCH_ICON.0 {
+        return Some((TWITCH_ICON.1, "image/png"));
+    }
+    if path == KICK_ICON.0 {
+        return Some((KICK_ICON.1, "image/png"));
+    }
+    if path == YOUTUBE_ICON.0 {
+        return Some((YOUTUBE_ICON.1, "image/png"));
+    }
+    if path == TIKTOK_ICON.0 {
+        return Some((TIKTOK_ICON.1, "image/svg+xml"));
+    }
+    KICK_BADGES
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map(|(_, bytes)| (*bytes, "image/webp"))
+}
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         if path == TWITCH_ICON.0 {

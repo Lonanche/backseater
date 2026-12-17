@@ -315,6 +315,27 @@ pub const DEFAULT_SUPPRESSED_OPACITY: f32 = 0.18;
 /// which would make it do nothing).
 pub const SUPPRESSED_OPACITY_RANGE: std::ops::RangeInclusive<f32> = 0.05..=0.9;
 
+pub const DEFAULT_OVERLAY_PORT: u16 = 38280;
+
+/// Global local overlay HTTP + WebSocket server preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayServerSettings {
+    /// Bind on all interfaces (`0.0.0.0`) instead of `127.0.0.1` for dual-PC LAN streaming.
+    pub lan: bool,
+    /// Local port (`1024..=65535`, default `38280`).
+    pub port: u16,
+}
+
+impl Default for OverlayServerSettings {
+    fn default() -> Self {
+        Self {
+            lan: false,
+            port: DEFAULT_OVERLAY_PORT,
+        }
+    }
+}
+
 /// Persisted UI preferences.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
@@ -472,6 +493,9 @@ pub struct Settings {
     /// to chat-only, the least scary consent screen.
     #[serde(default)]
     pub twitch_login_scopes: Option<bks_auth::twitch::ScopeChoice>,
+    /// Local OBS chat overlay server settings (LAN toggle, port, access key).
+    #[serde(default)]
+    pub overlay_server: OverlayServerSettings,
 }
 
 fn default_font_size() -> f32 {
@@ -528,6 +552,7 @@ impl Default for Settings {
             desktop_toasts: ToastSettings::default(),
             auto_expand_activity_cards: false,
             twitch_login_scopes: None,
+            overlay_server: OverlayServerSettings::default(),
         }
     }
 }
@@ -538,6 +563,9 @@ impl Settings {
         match crate::storage::load::<Settings>(STORE_NAME) {
             Ok(Some(mut s)) => {
                 s.font_size = s.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+                if s.overlay_server.port < 1024 {
+                    s.overlay_server.port = DEFAULT_OVERLAY_PORT;
+                }
                 // One-time seed of the stock mod buttons into a pre-existing
                 // settings file (fresh installs get them via `Default`). Not
                 // saved here — idempotent on every launch until the next save.

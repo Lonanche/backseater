@@ -232,6 +232,20 @@ pub enum ChannelEvent {
     },
     /// Streamlabs / StreamElements connection status changed for this channel.
     DonationStatusChanged,
+    /// A message, author, or channel chat was deleted/banned/cleared (additive
+    /// metadata alongside [`Repaint`](Self::Repaint) for overlay sinks).
+    Struck {
+        platform: Platform,
+        target: StrikeTarget,
+    },
+}
+
+/// Identifies what was struck by a moderation delete/ban/clear event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StrikeTarget {
+    Message(String),
+    Author { login: String, cutoff_ms: i64 },
+    ClearAll,
 }
 
 /// Match identities after the structural event batch has settled; indices in an
@@ -951,11 +965,19 @@ impl ChannelModel {
         cx: &mut Context<Self>,
     ) {
         let cutoff = timestamp.unwrap_or_else(Utc::now);
+        let lower = login.to_lowercase();
         self.struck_authors
             .entry(platform)
             .or_default()
-            .insert(login.to_lowercase(), (cutoff, std::time::Instant::now()));
+            .insert(lower.clone(), (cutoff, std::time::Instant::now()));
         cx.emit(ChannelEvent::Repaint);
+        cx.emit(ChannelEvent::Struck {
+            platform,
+            target: StrikeTarget::Author {
+                login: lower,
+                cutoff_ms: cutoff.timestamp_millis(),
+            },
+        });
     }
 
     fn mark_deleted(&mut self, platform: Platform, message_id: &str, cx: &mut Context<Self>) {
@@ -964,6 +986,10 @@ impl ChannelModel {
             .or_default()
             .insert(message_id.to_string(), ((), std::time::Instant::now()));
         cx.emit(ChannelEvent::Repaint);
+        cx.emit(ChannelEvent::Struck {
+            platform,
+            target: StrikeTarget::Message(message_id.to_string()),
+        });
     }
 
     /// Resolves a held AutoMod row in place (a status line replaces its buttons).
@@ -1126,6 +1152,11 @@ impl ChannelModel {
             } => {
                 if let Some(u) = &user {
                     self.mark_banned(platform, u, timestamp, cx);
+                } else if !(seed_historical || historical) {
+                    cx.emit(ChannelEvent::Struck {
+                        platform,
+                        target: StrikeTarget::ClearAll,
+                    });
                 }
                 // The generic "X was timed out / banned" notice is posted only when
                 // no richer source will (`rich_mod_feed`: Twitch's EventSub feed once
@@ -2173,5 +2204,71 @@ mod tests {
                 );
             })
         });
+    }
+
+    #[gpui::test]
+    fn moderation_events_emit_struck_target(cx: &mut gpui::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let model = cx.update(|cx| register_for_test(Session::for_test(), "fixture", cx));
+        let struck = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let struck = struck.clone();
+            cx.subscribe(&model, move |_, event: &ChannelEvent, _| {
+                if let ChannelEvent::Struck { platform, target } = event {
+                    struck.borrow_mut().push((*platform, target.clone()));
+                }
+            })
+        });
+
+        let ts = DateTime::from_timestamp_millis(1_700_000_000_123).unwrap();
+        cx.update(|cx| {
+            model.update(cx, |model, cx| {
+                model.push(
+                    DeliveredEvent::live(ChatEvent::DeleteMessage {
+                        platform: Platform::Twitch,
+                        message_id: "msg-42".into(),
+                    }),
+                    cx,
+                );
+                model.push(
+                    DeliveredEvent::live(ChatEvent::ClearChat {
+                        platform: Platform::Kick,
+                        user: Some("BadUser".into()),
+                        historical: false,
+                        timestamp: Some(ts),
+                    }),
+                    cx,
+                );
+                model.push(
+                    DeliveredEvent::live(ChatEvent::ClearChat {
+                        platform: Platform::Twitch,
+                        user: None,
+                        historical: false,
+                        timestamp: None,
+                    }),
+                    cx,
+                );
+            });
+        });
+
+        let events = struck.borrow();
+        assert_eq!(
+            *events,
+            vec![
+                (Platform::Twitch, StrikeTarget::Message("msg-42".into())),
+                (
+                    Platform::Kick,
+                    StrikeTarget::Author {
+                        login: "baduser".into(),
+                        cutoff_ms: 1_700_000_000_123,
+                    }
+                ),
+                (Platform::Twitch, StrikeTarget::ClearAll),
+            ]
+        );
     }
 }

@@ -14,6 +14,7 @@ mod appearance;
 mod donations;
 mod mod_buttons;
 mod notifications;
+mod overlay;
 mod tab_settings;
 mod terms;
 mod themes;
@@ -80,6 +81,9 @@ pub(super) enum SettingsInput {
     ModCommand,
     StreamlabsToken,
     StreamElementsToken,
+    OverlayBotName,
+    OverlayCustomCss,
+    OverlayPort,
 }
 
 /// The font-family dropdown's state type: a searchable list of font names.
@@ -122,6 +126,9 @@ pub(super) struct SettingsInputs {
     mod_command: Entity<InputState>,
     streamlabs_token: Entity<InputState>,
     streamelements_token: Entity<InputState>,
+    overlay_bot_name: Entity<InputState>,
+    overlay_custom_css: Entity<InputState>,
+    overlay_port: Entity<InputState>,
 }
 
 impl SettingsInputs {
@@ -144,6 +151,9 @@ impl SettingsInputs {
             mod_command: settings_input(SettingsInput::ModCommand, window, cx),
             streamlabs_token: settings_input(SettingsInput::StreamlabsToken, window, cx),
             streamelements_token: settings_input(SettingsInput::StreamElementsToken, window, cx),
+            overlay_bot_name: settings_input(SettingsInput::OverlayBotName, window, cx),
+            overlay_custom_css: settings_input(SettingsInput::OverlayCustomCss, window, cx),
+            overlay_port: settings_input(SettingsInput::OverlayPort, window, cx),
         }
     }
 }
@@ -172,6 +182,9 @@ pub(super) fn settings_input(
         SettingsInput::ModCommand => "/timeout 1h reason",
         SettingsInput::StreamlabsToken => "Paste Streamlabs Socket API Token",
         SettingsInput::StreamElementsToken => "Paste StreamElements JWT Token",
+        SettingsInput::OverlayBotName => "Bot username (e.g. nightbot)",
+        SettingsInput::OverlayCustomCss => "Optional CSS rules for OBS",
+        SettingsInput::OverlayPort => "38280",
     };
     let masked = matches!(
         which,
@@ -194,18 +207,20 @@ pub(super) enum SettingsCategory {
     Highlights,
     ModButtons,
     Streamer,
+    Overlay,
     About,
 }
 
 impl SettingsCategory {
     /// The categories, in sidebar order.
-    pub(super) const ALL: [SettingsCategory; 7] = [
+    pub(super) const ALL: [SettingsCategory; 8] = [
         SettingsCategory::Account,
         SettingsCategory::Appearance,
         SettingsCategory::Themes,
         SettingsCategory::Highlights,
         SettingsCategory::ModButtons,
         SettingsCategory::Streamer,
+        SettingsCategory::Overlay,
         SettingsCategory::About,
     ];
 
@@ -217,6 +232,7 @@ impl SettingsCategory {
             SettingsCategory::Highlights => "Highlights",
             SettingsCategory::ModButtons => "Mod Buttons",
             SettingsCategory::Streamer => "Streamer Mode",
+            SettingsCategory::Overlay => "Overlay Server",
             SettingsCategory::About => "About",
         }
     }
@@ -230,6 +246,7 @@ impl SettingsCategory {
             SettingsCategory::Highlights => IconName::Bell,
             SettingsCategory::ModButtons => IconName::TriangleAlert,
             SettingsCategory::Streamer => IconName::EyeOff,
+            SettingsCategory::Overlay => IconName::Globe,
             SettingsCategory::About => IconName::Info,
         }
     }
@@ -238,20 +255,22 @@ impl SettingsCategory {
 /// The tab-settings categories — the same sidebar-rail layout as the app
 /// settings, scoped to one tab.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TabSettingsCategory {
+pub(crate) enum TabSettingsCategory {
     Channels,
     Panels,
     Donations,
     Highlights,
+    Overlay,
 }
 
 impl TabSettingsCategory {
     /// The categories, in sidebar order.
-    pub(super) const ALL: [TabSettingsCategory; 4] = [
+    pub(super) const ALL: [TabSettingsCategory; 5] = [
         TabSettingsCategory::Channels,
         TabSettingsCategory::Panels,
         TabSettingsCategory::Donations,
         TabSettingsCategory::Highlights,
+        TabSettingsCategory::Overlay,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -260,6 +279,7 @@ impl TabSettingsCategory {
             TabSettingsCategory::Panels => "Panels",
             TabSettingsCategory::Donations => "Donations",
             TabSettingsCategory::Highlights => "Highlights",
+            TabSettingsCategory::Overlay => "Overlay",
         }
     }
 
@@ -270,6 +290,7 @@ impl TabSettingsCategory {
             TabSettingsCategory::Panels => IconName::LayoutDashboard,
             TabSettingsCategory::Donations => IconName::Heart,
             TabSettingsCategory::Highlights => IconName::Bell,
+            TabSettingsCategory::Overlay => IconName::WindowMaximize,
         }
     }
 }
@@ -336,6 +357,9 @@ pub(super) struct SettingsView {
     editing_mod_button: Option<usize>,
     twitch_perm_open: bool,
     twitch_perm_choice: bks_auth::twitch::ScopeChoice,
+    overlay_status: crate::overlay::ServerStatus,
+    overlay_copied: bool,
+    overlay_color_pickers: Option<overlay::OverlayColorPickers>,
 }
 
 impl SettingsView {
@@ -348,6 +372,7 @@ impl SettingsView {
         let settings = app.read(cx).settings.clone();
         let session = app.read(cx).session.clone();
         let obs_running = app.read(cx).obs_running;
+        let overlay_status = app.read(cx).overlay_server_status();
         let tabs: Vec<SettingsTab> = app
             .read(cx)
             .tabs
@@ -363,6 +388,10 @@ impl SettingsView {
                 .mentions_tab_name
                 .update(cx, |s, cx| s.set_value(name.clone(), window, cx));
         }
+        let port_str = settings.overlay_server.port.to_string();
+        inputs
+            .overlay_port
+            .update(cx, |s, cx| s.set_value(port_str, window, cx));
         let name_sub = Self::subscribe_mentions_name(&inputs.mentions_tab_name, cx);
         let submit_subs = Self::subscribe_input_submits(&inputs, window, cx);
         let (chat_modes, streamer, mod_mode, link_preview, select_subs) =
@@ -419,10 +448,14 @@ impl SettingsView {
             editing_mod_button: None,
             twitch_perm_open: false,
             twitch_perm_choice: bks_auth::twitch::ScopeChoice::default(),
+            overlay_status,
+            overlay_copied: false,
+            overlay_color_pickers: None,
         };
         if let Panel::Tab(ix) = panel {
             view.prefill_tab_settings(ix, window, cx);
             view.prefill_tab_donations(ix, window, cx);
+            view.prefill_tab_overlay(ix, window, cx);
         }
         view
     }
@@ -465,7 +498,14 @@ impl SettingsView {
             self.tab_settings_category = TabSettingsCategory::Channels;
             self.prefill_tab_settings(ix, window, cx);
             self.prefill_tab_donations(ix, window, cx);
+            self.prefill_tab_overlay(ix, window, cx);
+        } else {
+            let port_str = self.settings.overlay_server.port.to_string();
+            self.settings_inputs
+                .overlay_port
+                .update(cx, |s, cx| s.set_value(port_str, window, cx));
         }
+        self.overlay_color_pickers = None;
         self.channels_saved = false;
         self.donation_saved = None;
         self.donation_help_open = None;
@@ -482,6 +522,7 @@ impl SettingsView {
         self.confirm_reset_mod_buttons = false;
         self.confirm_delete_theme = None;
         self.donation_help_open = None;
+        self.overlay_copied = false;
     }
 
     pub(super) fn show_account(&mut self, cx: &mut Context<Self>) {
@@ -489,8 +530,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    pub(super) fn show_tab_donations(&mut self, cx: &mut Context<Self>) {
-        self.tab_settings_category = TabSettingsCategory::Donations;
+    pub(super) fn show_tab_category(&mut self, cat: TabSettingsCategory, cx: &mut Context<Self>) {
+        self.tab_settings_category = cat;
         self.reset_page_state();
         cx.notify();
     }
@@ -554,6 +595,7 @@ impl SettingsView {
         self.snapshot_dirty = false;
         self.settings = app.settings.clone();
         self.obs_running = app.obs_running;
+        self.overlay_status = app.overlay_server_status();
         self.tabs = app
             .tabs
             .iter()
@@ -690,7 +732,7 @@ impl Render for SettingsView {
         }
         match self.panel {
             Panel::App => self.app_settings_body(window, cx),
-            Panel::Tab(ix) => self.tab_settings_body(ix, cx),
+            Panel::Tab(ix) => self.tab_settings_body(ix, window, cx),
         }
     }
 }
@@ -711,11 +753,12 @@ impl SettingsView {
         self._settings_font_sub = Some(sub);
         font
     }
-    /// Creates the font-family dropdown bound to `window`: "Default (system)"
-    /// followed by every installed font (sorted), with the current choice
-    /// pre-selected. The subscription applies a selection app-wide.
-    pub(super) fn font_combobox(
+    /// Creates a searchable font-family dropdown bound to `window`:
+    /// `"Default (system)"` followed by every installed OS font (sorted), with
+    /// `current` pre-selected. Invokes `on_pick` whenever the selection changes.
+    pub(super) fn build_font_combobox(
         current: Option<&str>,
+        on_pick: impl Fn(&mut Self, Option<String>, &mut Context<Self>) + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<FontCombobox>, Subscription) {
@@ -733,16 +776,32 @@ impl SettingsView {
             ComboboxState::new(list, vec![IndexPath::default().row(selected)], window, cx)
                 .searchable(true)
         });
-        let sub = cx.subscribe(&state, |this, _, event: &ComboboxEvent<_>, cx| {
+        let sub = cx.subscribe(&state, move |this, _, event: &ComboboxEvent<_>, cx| {
             if let ComboboxEvent::Change(values) = event {
                 let family = values
                     .first()
                     .filter(|v| v.as_ref() != DEFAULT_FONT_LABEL)
                     .map(|v| v.to_string());
-                this.with_app(cx, |app, cx| app.set_font_family(family, cx));
+                on_pick(this, family, cx);
             }
         });
         (state, sub)
+    }
+
+    /// Creates the app-wide font-family dropdown bound to `window`.
+    pub(super) fn font_combobox(
+        current: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<FontCombobox>, Subscription) {
+        Self::build_font_combobox(
+            current,
+            |this, family, cx| {
+                this.with_app(cx, |app, cx| app.set_font_family(family, cx));
+            },
+            window,
+            cx,
+        )
     }
     /// Builds one small enum-picker dropdown ([`SettingSelect`]) bound to
     /// `window`: a non-searchable list of `labels` with `selected` pre-picked.
@@ -918,6 +977,9 @@ impl SettingsView {
             Term(TermKind, bool),
             ModButton,
             Donation(bks_platform::DonationProvider),
+            OverlayBot,
+            OverlayCustomCss,
+            OverlayPort,
         }
         let bindings = [
             (&inputs.name, Submit::Channels),
@@ -942,6 +1004,9 @@ impl SettingsView {
                 &inputs.streamelements_token,
                 Submit::Donation(bks_platform::DonationProvider::StreamElements),
             ),
+            (&inputs.overlay_bot_name, Submit::OverlayBot),
+            (&inputs.overlay_custom_css, Submit::OverlayCustomCss),
+            (&inputs.overlay_port, Submit::OverlayPort),
         ];
         bindings
             .into_iter()
@@ -974,6 +1039,13 @@ impl SettingsView {
                                 this.add_term(TermList::tab(kind, ix), window, cx)
                             }
                             (Submit::ModButton, _) => this.add_mod_button(window, cx),
+                            (Submit::OverlayBot, Panel::Tab(_)) => this.add_overlay_bot(window, cx),
+                            (Submit::OverlayCustomCss, Panel::Tab(_)) => {
+                                this.apply_overlay_custom_css(cx)
+                            }
+                            (Submit::OverlayPort, Panel::App) => {
+                                this.apply_overlay_port(window, cx)
+                            }
                             _ => {}
                         },
                         _ => {}
@@ -1036,6 +1108,7 @@ impl SettingsView {
                 .child(self.suppressed_opacity_section(cx)),
             SettingsCategory::ModButtons => v_flex().gap_5().child(self.mod_buttons_section(cx)),
             SettingsCategory::Streamer => v_flex().gap_5().child(self.streamer_section(cx)),
+            SettingsCategory::Overlay => v_flex().gap_5().child(self.overlay_server_section(cx)),
             SettingsCategory::About => v_flex().gap_5().child(self.about_section(cx)),
         };
 

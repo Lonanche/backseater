@@ -22,7 +22,7 @@ bks-preview.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 anyhow.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time"] }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
