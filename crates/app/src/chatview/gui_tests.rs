@@ -471,17 +471,23 @@ fn gui_metadata_updates_preserve_chat_scroll(cx: &mut TestAppContext) {
     app.draw();
     app.cx.update(|_, cx| {
         app.view.update(cx, |view, cx| {
-            view.list_state.scroll_to(gpui::ListOffset {
-                item_ix: 10,
-                offset_in_item: px(0.),
-            });
+            view.pane(tabs::ChatPane::Primary)
+                .list_state
+                .scroll_to(gpui::ListOffset {
+                    item_ix: 10,
+                    offset_in_item: px(0.),
+                });
             view.refresh_log(cx);
         });
     });
     app.draw();
-    let before = app
-        .cx
-        .update(|_, cx| app.view.read(cx).list_state.logical_scroll_top());
+    let before = app.cx.update(|_, cx| {
+        app.view
+            .read(cx)
+            .pane(tabs::ChatPane::Primary)
+            .list_state
+            .logical_scroll_top()
+    });
     app.cx.update(|_, cx| {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
@@ -514,7 +520,12 @@ fn gui_metadata_updates_preserve_chat_scroll(cx: &mut TestAppContext) {
     });
     app.draw();
     app.cx.update(|_, cx| {
-        let after = app.view.read(cx).list_state.logical_scroll_top();
+        let after = app
+            .view
+            .read(cx)
+            .pane(tabs::ChatPane::Primary)
+            .list_state
+            .logical_scroll_top();
         assert_eq!(after.item_ix, before.item_ix);
         assert_eq!(after.offset_in_item, before.offset_in_item);
     });
@@ -1156,4 +1167,203 @@ fn activity_strip_renders_goal_charity_and_stream_tools_tabs(cx: &mut TestAppCon
         });
         window.refresh();
     });
+}
+
+fn role_msg(
+    id: &str,
+    badge_ids: &[&str],
+    elements: Vec<bks_core::MessageElement>,
+) -> Arc<bks_core::Message> {
+    let badges = badge_ids
+        .iter()
+        .map(|bid| {
+            Arc::new(bks_core::Badge {
+                id: (*bid).into(),
+                url: String::new(),
+                title: None,
+                info: None,
+            })
+        })
+        .collect();
+    Arc::new(bks_core::Message {
+        id: id.into(),
+        platform: Platform::Twitch,
+        channel: "fixture".into(),
+        timestamp: chrono::Utc::now(),
+        author: bks_core::Author {
+            login: format!("u_{id}"),
+            display_name: format!("User_{id}"),
+            color: None,
+            badges,
+            user_id: format!("uid_{id}"),
+        },
+        raw_text: String::new(),
+        elements,
+        reply: None,
+        first_message: false,
+        returning_chatter: false,
+        is_action: false,
+        highlighted: false,
+        historical: false,
+        reward_id: None,
+        effect: None,
+        source: None,
+    })
+}
+
+fn text_el(s: &str) -> bks_core::MessageElement {
+    bks_core::MessageElement::Text {
+        text: s.into(),
+        color: None,
+    }
+}
+
+#[gpui::test]
+fn gui_split_chat_filters_panes_independently(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.toggle_split_chat(cx);
+            view.set_chat_filter(
+                tabs::ChatPane::Split,
+                bks_core::ChatFilter {
+                    only_moderators: true,
+                    only_vips: true,
+                    only_subscribers: true,
+                    hide_emote_only: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            for msg in [
+                role_msg("pleb", &[], vec![text_el("hello")]),
+                role_msg("mod", &["moderator/1"], vec![text_el("mod msg")]),
+                role_msg("vip", &["vip/1"], vec![text_el("vip msg")]),
+                role_msg("sub", &["subscriber/6"], vec![text_el("sub msg")]),
+                role_msg(
+                    "mod-emote",
+                    &["moderator/1"],
+                    vec![bks_core::MessageElement::Emote(Arc::new(emote("Kappa")))],
+                ),
+            ] {
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(msg)),
+                    cx,
+                );
+            }
+        });
+    });
+    app.draw();
+
+    // Primary pane shows all 5 messages.
+    for sel in [
+        "chat-row-0-pleb",
+        "chat-row-0-mod",
+        "chat-row-0-vip",
+        "chat-row-0-sub",
+        "chat-row-0-mod-emote",
+    ] {
+        assert!(
+            app.cx.debug_bounds(sel).is_some(),
+            "primary pane missing {sel}"
+        );
+    }
+
+    // Split pane shows only mod/vip/sub non-emote-only messages.
+    for sel in ["chat-row-1-mod", "chat-row-1-vip", "chat-row-1-sub"] {
+        assert!(
+            app.cx.debug_bounds(sel).is_some(),
+            "split pane missing {sel}"
+        );
+    }
+    assert!(app.cx.debug_bounds("chat-row-1-pleb").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-mod-emote").is_none());
+}
+
+#[gpui::test]
+fn gui_primary_chat_filter_hides_and_restores_messages_live(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            for msg in [
+                role_msg("pleb", &[], vec![text_el("ordinary")]),
+                role_msg("mod-text", &["moderator/1"], vec![text_el("important")]),
+                role_msg(
+                    "mod-emote",
+                    &["moderator/1"],
+                    vec![bks_core::MessageElement::Emote(Arc::new(emote("Kappa")))],
+                ),
+            ] {
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(msg)),
+                    cx,
+                );
+            }
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-0-pleb").is_some());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-text").is_some());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-emote").is_some());
+
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_chat_filter(
+                tabs::ChatPane::Primary,
+                bks_core::ChatFilter {
+                    only_moderators: true,
+                    hide_emote_only: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-0-pleb").is_none());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-text").is_some());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-emote").is_none());
+
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_chat_filter(tabs::ChatPane::Primary, bks_core::ChatFilter::default(), cx);
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-0-pleb").is_some());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-text").is_some());
+    assert!(app.cx.debug_bounds("chat-row-0-mod-emote").is_some());
+}
+
+#[gpui::test]
+fn gui_split_chat_close_clears_split_pane(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| view.toggle_split_chat(cx));
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(role_msg(
+                    "msg1",
+                    &["moderator/1"],
+                    vec![text_el("hello")],
+                ))),
+                cx,
+            );
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-0-msg1").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-msg1").is_some());
+
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| view.toggle_split_chat(cx));
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-0-msg1").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-msg1").is_none());
 }

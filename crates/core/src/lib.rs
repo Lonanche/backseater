@@ -4,6 +4,7 @@
 //! new platform means producing [`Message`] values; the UI only ever reads them.
 
 mod bounded;
+mod chat_filter;
 mod emote;
 #[cfg(feature = "http")]
 pub mod http;
@@ -18,6 +19,7 @@ mod text;
 mod time;
 
 pub use bounded::{BoundedMap, BoundedSet};
+pub use chat_filter::{AuthorRoles, ChatFilter, is_emote_only};
 pub use emote::{Emote, EmoteTooltip};
 pub use ignore::IgnoreList;
 pub use links::{linkify, mentionize};

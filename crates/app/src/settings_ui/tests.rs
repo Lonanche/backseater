@@ -503,3 +503,39 @@ fn settings_selects_sync_only_when_snapshot_changes_and_mutations_use_app_method
         );
     });
 }
+
+#[gpui::test]
+fn tab_settings_split_chat_and_filters_update_live_view(cx: &mut TestAppContext) {
+    let mut harness = Harness::new(Panel::Tab(0), cx);
+    harness.cx.update(|_, cx| {
+        harness.view.update(cx, |view, cx| {
+            view.tab_settings_category = TabSettingsCategory::Panels;
+            cx.notify();
+        });
+    });
+    harness.draw();
+
+    let split_filter = bks_core::ChatFilter {
+        only_moderators: true,
+        only_vips: true,
+        only_subscribers: true,
+        hide_emote_only: true,
+        ..Default::default()
+    };
+    harness.cx.update(|_, cx| {
+        harness.app.update(cx, |app, cx| {
+            app.set_panel_shown(0, tabs::PanelKind::SplitChat, true, cx);
+            app.set_chat_filter(0, tabs::ChatPane::Split, split_filter, cx);
+        });
+    });
+    harness.draw();
+
+    harness.cx.update(|_, cx| {
+        let app = harness.app.read(cx);
+        assert!(app.tabs[0].config.layout.contains(tabs::PanelKind::SplitChat));
+        assert_eq!(app.tabs[0].config.split_chat_filter, split_filter);
+        let live_view = app.tabs[0].view.read(cx);
+        assert!(live_view.has_split_chat());
+        assert_eq!(live_view.chat_filter(tabs::ChatPane::Split), split_filter);
+    });
+}

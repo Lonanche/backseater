@@ -102,18 +102,52 @@ event_toggles!(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PanelKind {
     Chat,
+    SplitChat,
     Events,
     Mentions,
 }
 
 impl PanelKind {
     /// The other auxiliary panel (used to co-locate a newly enabled panel with
-    /// its sibling). Chat has no counterpart.
+    /// its sibling). Chat panes have no counterpart.
     fn sibling(self) -> Option<PanelKind> {
         match self {
-            PanelKind::Chat => None,
+            PanelKind::Chat | PanelKind::SplitChat => None,
             PanelKind::Events => Some(PanelKind::Mentions),
             PanelKind::Mentions => Some(PanelKind::Events),
+        }
+    }
+}
+
+/// Identifies one of the two chat panes inside a tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChatPane {
+    Primary,
+    Split,
+}
+
+impl ChatPane {
+    /// Array index for per-pane state on `ChatView`.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Primary => 0,
+            Self::Split => 1,
+        }
+    }
+
+    /// Corresponding layout panel kind.
+    pub const fn panel_kind(self) -> PanelKind {
+        match self {
+            Self::Primary => PanelKind::Chat,
+            Self::Split => PanelKind::SplitChat,
+        }
+    }
+
+    /// User-visible panel header title.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Primary => "Chat",
+            Self::Split => "Chat 2",
         }
     }
 }
@@ -200,6 +234,21 @@ impl Layout {
             return;
         }
         match (on, self.position(kind)) {
+            (true, None) if kind == PanelKind::SplitChat => {
+                let ci = self
+                    .position(PanelKind::Chat)
+                    .map(|(ci, _)| ci)
+                    .unwrap_or_else(|| self.columns.len().saturating_sub(1));
+                let share = self.columns[ci].share / 2.0;
+                self.columns[ci].share -= share;
+                self.columns.insert(
+                    ci + 1,
+                    LayoutColumn {
+                        panels: vec![LayoutPanel { kind, share: 1.0 }],
+                        share,
+                    },
+                );
+            }
             (true, None) => {
                 if let Some((ci, _)) = kind.sibling().and_then(|s| self.position(s)) {
                     let n = self.columns[ci].panels.len() as f32;
@@ -388,6 +437,12 @@ pub struct TabConfig {
     /// [`Layout::sanitize`] — no migration of old formats.
     #[serde(default)]
     pub layout: Layout,
+    /// Per-pane message filter for the primary chat pane.
+    #[serde(default)]
+    pub chat_filter: bks_core::ChatFilter,
+    /// Per-pane message filter for the split chat pane ("Chat 2").
+    #[serde(default)]
+    pub split_chat_filter: bks_core::ChatFilter,
 }
 
 impl TabConfig {
@@ -410,6 +465,24 @@ impl TabConfig {
             ignored_terms: Vec::new(),
             suppressed_terms: Vec::new(),
             layout: Layout::single_chat(),
+            chat_filter: bks_core::ChatFilter::default(),
+            split_chat_filter: bks_core::ChatFilter::default(),
+        }
+    }
+
+    /// Returns the filter configured for `pane`.
+    pub fn chat_filter(&self, pane: ChatPane) -> bks_core::ChatFilter {
+        match pane {
+            ChatPane::Primary => self.chat_filter,
+            ChatPane::Split => self.split_chat_filter,
+        }
+    }
+
+    /// Mutable access to the filter configured for `pane`.
+    pub fn chat_filter_mut(&mut self, pane: ChatPane) -> &mut bks_core::ChatFilter {
+        match pane {
+            ChatPane::Primary => &mut self.chat_filter,
+            ChatPane::Split => &mut self.split_chat_filter,
         }
     }
 
@@ -745,5 +818,57 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn split_chat_inserts_beside_chat_moves_and_disables_cleanly() {
+        let mut l = Layout::single_chat();
+        l.set_enabled(PanelKind::SplitChat, true);
+        assert_eq!(
+            kinds(&l),
+            vec![vec![PanelKind::Chat], vec![PanelKind::SplitChat]]
+        );
+        assert!((l.columns[0].share - 0.5).abs() < 1e-5);
+        assert!((l.columns[1].share - 0.5).abs() < 1e-5);
+
+        // Moving SplitChat left stacks it into Chat's column; disabling drops it.
+        l.move_panel(PanelKind::SplitChat, MoveDir::Left);
+        assert_eq!(kinds(&l), vec![vec![PanelKind::SplitChat, PanelKind::Chat]]);
+        l.set_enabled(PanelKind::SplitChat, false);
+        assert_eq!(kinds(&l), vec![vec![PanelKind::Chat]]);
+
+        // With an Events panel already present, SplitChat still opens beside Chat.
+        let mut l = chat_events();
+        l.set_enabled(PanelKind::SplitChat, true);
+        assert_eq!(
+            kinds(&l),
+            vec![
+                vec![PanelKind::Chat],
+                vec![PanelKind::SplitChat],
+                vec![PanelKind::Events],
+            ]
+        );
+        let sum: f32 = l.columns.iter().map(|c| c.share).sum();
+        assert!((sum - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tab_config_roundtrips_split_chat_and_filters_with_legacy_defaults() {
+        let legacy: TabConfig =
+            serde_json::from_str(r#"{"name":"old","twitch_channel":"ch"}"#).unwrap();
+        assert_eq!(legacy.chat_filter, bks_core::ChatFilter::default());
+        assert_eq!(legacy.split_chat_filter, bks_core::ChatFilter::default());
+
+        let mut cfg = TabConfig::empty();
+        cfg.layout.set_enabled(PanelKind::SplitChat, true);
+        cfg.chat_filter.hide_emote_only = true;
+        cfg.split_chat_filter.only_moderators = true;
+        cfg.split_chat_filter.only_vips = true;
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let mut restored: TabConfig = serde_json::from_str(&saved).unwrap();
+        restored.layout.sanitize();
+        assert!(restored.layout.contains(PanelKind::SplitChat));
+        assert_eq!(restored.chat_filter(ChatPane::Primary), cfg.chat_filter);
+        assert_eq!(restored.chat_filter(ChatPane::Split), cfg.split_chat_filter);
     }
 }

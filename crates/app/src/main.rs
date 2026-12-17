@@ -721,9 +721,10 @@ impl BackseaterApp {
     }
 
     /// Subscribes to a tab view's [`LayoutChanged`](chatview::LayoutChanged)
-    /// (divider drags, panel-header arrow moves, aux-panel removal), syncing
-    /// the live layout into `TabEntry::config` and scheduling a debounced save
-    /// without polling every tab on every main-window `Render::render` frame.
+    /// (divider drags, panel-header arrow moves, aux-panel removal, or in-view
+    /// split/filter changes), syncing the live layout and per-pane chat filters
+    /// into `TabEntry::config` and scheduling a debounced save without polling
+    /// every tab on every main-window `Render::render` frame.
     fn subscribe_tab_layout(
         view: &Entity<ChatView>,
         id: u64,
@@ -735,11 +736,24 @@ impl BackseaterApp {
                 let Some(ix) = this.tabs.iter().position(|t| t.id == id) else {
                     return;
                 };
-                let next = view.read(cx).layout().clone();
-                if this.tabs[ix].config.layout == next {
+                let (next_layout, next_primary, next_split) = {
+                    let view = view.read(cx);
+                    (
+                        view.layout().clone(),
+                        view.chat_filter(tabs::ChatPane::Primary),
+                        view.chat_filter(tabs::ChatPane::Split),
+                    )
+                };
+                let cfg = &mut this.tabs[ix].config;
+                if cfg.layout == next_layout
+                    && cfg.chat_filter == next_primary
+                    && cfg.split_chat_filter == next_split
+                {
                     return;
                 }
-                this.tabs[ix].config.layout = next;
+                cfg.layout = next_layout;
+                cfg.chat_filter = next_primary;
+                cfg.split_chat_filter = next_split;
                 this.schedule_layout_save(cx);
             },
         )
@@ -963,9 +977,10 @@ impl BackseaterApp {
         cx.emit(settings_ui::SettingsChanged);
     }
 
-    /// Schedules a debounced persist for live panel-layout edits (divider
-    /// drags, panel-header moves) so dragging doesn't do synchronous disk I/O
-    /// + `SettingsChanged` emits on every mouse-move event.
+    /// Schedules a debounced persist for live panel-layout and filter edits
+    /// (divider drags, panel-header moves, in-view split/filter toggles) so
+    /// dragging doesn't do synchronous disk I/O + `SettingsChanged` emits on
+    /// every mouse-move event.
     fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
         self.layout_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1544,6 +1559,33 @@ impl BackseaterApp {
         self.update_tab_views(ix, cx, |view, cx| view.set_layout(layout.clone(), cx));
         self.persist(cx);
         cx.notify();
+    }
+
+    /// Updates a single chat pane's message filter for tab `ix` (primary or
+    /// split pane), pushes it to live views, and persists.
+    fn set_chat_filter(
+        &mut self,
+        ix: usize,
+        pane: tabs::ChatPane,
+        filter: bks_core::ChatFilter,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        *tab.config.chat_filter_mut(pane) = filter;
+        self.update_tab_views(ix, cx, move |view, cx| view.set_chat_filter(pane, filter, cx));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Toggles the split chat pane for tab `ix`.
+    fn toggle_split_chat(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else {
+            return;
+        };
+        let show = !tab.config.layout.contains(tabs::PanelKind::SplitChat);
+        self.set_panel_shown(ix, tabs::PanelKind::SplitChat, show, cx);
     }
 
     /// Toggles whether tab `ix`'s mentions panel shows every tab's mentions
@@ -3030,6 +3072,7 @@ impl BackseaterApp {
                     },
                 ];
                 let has_channel = tab.config.has_channel();
+                let split_active = tab.config.layout.contains(tabs::PanelKind::SplitChat);
                 // Any of the tab's platforms currently live → a green dot on the chip.
                 let any_live = tip_platforms
                     .iter()
@@ -3155,6 +3198,7 @@ impl BackseaterApp {
                         move |menu, _window, _cx| {
                             let for_settings = app.clone();
                             let for_search = app.clone();
+                            let for_split = app.clone();
                             let for_popout = app.clone();
                             let for_close = app.clone();
                             // A comfortable width so the items don't feel cramped.
@@ -3185,6 +3229,21 @@ impl BackseaterApp {
                                                 })
                                                 .ok();
                                         }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new(if split_active {
+                                        "Close split chat"
+                                    } else {
+                                        "Split chat"
+                                    })
+                                    .icon(IconName::PanelRight)
+                                    .disabled(!has_channel)
+                                    .on_click(move |_, _, cx| {
+                                        for_split
+                                            .update(cx, |this, cx| this.toggle_split_chat(ix, cx))
+                                            .ok();
+                                    }),
                                 )
                                 .separator()
                                 .item(

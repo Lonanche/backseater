@@ -2,7 +2,7 @@ use gpui::prelude::*;
 use gpui::{Context, MouseButton, SharedString, div, px};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 
 use super::ChatView;
 use super::log;
@@ -15,6 +15,16 @@ impl ChatView {
     /// app-side copy here), re-measuring the log since its width may change.
     pub(crate) fn set_layout(&mut self, layout: tabs::Layout, cx: &mut Context<Self>) {
         self.config.layout = layout;
+        if !self.has_split_chat() {
+            if self
+                .filter_popup
+                .as_ref()
+                .is_some_and(|p| p.pane == tabs::ChatPane::Split)
+            {
+                self.filter_popup = None;
+            }
+            self.reset_inactive_split_pane();
+        }
         self.remeasure(cx);
     }
 
@@ -442,6 +452,178 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Header for a chat pane when multiple panels are visible: shows the pane
+    /// label + active filter summary on the left, and filter + layout controls
+    /// on the right.
+    pub(super) fn chat_panel_header(
+        &self,
+        pane: tabs::ChatPane,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        use tabs::MoveDir;
+        let kind = pane.panel_kind();
+        let filter = self.chat_filter(pane);
+        let summary = filter.summary();
+        let active = summary.is_some();
+        let tip = SharedString::from(match &summary {
+            Some(s) => format!("Chat filters: {s}"),
+            None => "Chat filters".to_string(),
+        });
+        let pane_ix = pane.index();
+        h_flex()
+            .pl_2()
+            .pr_1()
+            .gap_1()
+            .justify_between()
+            .items_center()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(self.font_size * 0.72))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(pane.label())),
+                    )
+                    .when_some(summary, |row, summary| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(self.font_size * 0.70))
+                                .text_color(gpui::rgb(render::accent()))
+                                .child(SharedString::from(format!("· {summary}"))),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_0p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(("pane-filter", pane_ix))
+                            .debug_selector(move || format!("pane-filter-{pane_ix}"))
+                            .px_1()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .text_color(if active {
+                                gpui::Hsla::from(gpui::rgb(render::accent()))
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .hover(|s| s.bg(cx.theme().secondary))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .child(Icon::new(IconName::Settings2).size(px(12.)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    this.open_filter_popup(pane, ev.position, cx);
+                                }),
+                            ),
+                    )
+                    .child(self.move_button(kind, MoveDir::Left, "◀", "Move left", cx))
+                    .child(self.move_button(kind, MoveDir::Up, "▲", "Move up", cx))
+                    .child(self.move_button(kind, MoveDir::Down, "▼", "Move down", cx))
+                    .child(self.move_button(kind, MoveDir::Right, "▶", "Move right", cx))
+                    .when(pane == tabs::ChatPane::Split, |h| {
+                        h.child(
+                            self.header_chip("remove-split-chat", "🗑", cx)
+                                .debug_selector(|| "remove-split-chat".to_string())
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Close split chat").build(window, cx)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_split_chat(cx);
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Compact banner shown above the primary log in single-panel mode whenever
+    /// a chat filter is active, so hidden messages never go unnoticed.
+    pub(super) fn render_active_filter_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let summary = self.config.chat_filter.summary()?;
+        Some(
+            h_flex()
+                .w_full()
+                .px_2p5()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .bg(gpui::rgb(render::chat_bg()))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .text_size(px(self.font_size * 0.78))
+                .child(
+                    Icon::new(IconName::Settings2)
+                        .size(px(12.))
+                        .text_color(gpui::rgb(render::accent())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!("Filtered: {summary}"))),
+                )
+                .child(
+                    div()
+                        .id("active-filter-edit")
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(gpui::rgb(render::accent()))
+                        .hover(|s| s.bg(cx.theme().secondary))
+                        .child(SharedString::from("Edit"))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_filter_popup(tabs::ChatPane::Primary, ev.position, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("active-filter-clear")
+                        .px_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_color(cx.theme().muted_foreground)
+                        .hover(|s| s.bg(cx.theme().secondary))
+                        .child(SharedString::from("✕"))
+                        .tooltip(|window, cx| Tooltip::new("Clear filter").build(window, cx))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_chat_filter(
+                                    tabs::ChatPane::Primary,
+                                    bks_core::ChatFilter::default(),
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The mentions panel: messages that mention the user,
     /// rendered like normal chat rows (name click → usercard) in its own
     /// tailing scroll column. Per the tab's "all tabs" setting it shows either
@@ -548,8 +730,14 @@ impl ChatView {
         // The cached node carries the flex participation (`log_view_style`); log
         // content changes dirty it via [`refresh_log`](Self::refresh_log).
         // `Option` because chat appears exactly once (sanitize guarantees it).
-        let mut chat_log =
-            Some(gpui::AnyView::from(self.log_view.clone()).cached(log::log_view_style()));
+        let mut primary_log = Some(
+            gpui::AnyView::from(self.pane(tabs::ChatPane::Primary).log_view.clone())
+                .cached(log::log_view_style()),
+        );
+        let mut split_log = self.has_split_chat().then(|| {
+            gpui::AnyView::from(self.pane(tabs::ChatPane::Split).log_view.clone())
+                .cached(log::log_view_style())
+        });
         let single_panel = layout.columns.len() == 1 && layout.columns[0].panels.len() == 1;
 
         let bounds_cell = self.grid_bounds.clone();
@@ -580,7 +768,7 @@ impl ChatView {
                 }
                 let content: gpui::AnyElement = match panel.kind {
                     tabs::PanelKind::Chat => {
-                        let log = chat_log
+                        let log = primary_log
                             .take()
                             .map(IntoElement::into_any_element)
                             .unwrap_or_else(|| div().into_any_element());
@@ -589,7 +777,7 @@ impl ChatView {
                         // Its hover drives pause-on-hover: the region is the log
                         // only — the composer below is deliberately outside it.
                         let log = div()
-                            .id("chat-log-region")
+                            .id(("chat-log-region", 0usize))
                             .relative()
                             .flex_1()
                             .min_w_0()
@@ -597,7 +785,7 @@ impl ChatView {
                             .flex()
                             .flex_col()
                             .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
-                                this.set_log_hovered(*hovered, cx);
+                                this.set_log_hovered(tabs::ChatPane::Primary, *hovered, cx);
                             }))
                             .child(log)
                             .children(self.render_pin_overlay(cx))
@@ -607,12 +795,13 @@ impl ChatView {
                         // column, not the whole window.
                         let mut col = v_flex().size_full().min_h_0();
                         if !single_panel {
-                            // A header like the other panels' (move buttons).
                             col = col
                                 .bg(gpui::rgb(render::chat_bg()))
                                 .pt_2()
-                                .child(self.panel_header("Chat", tabs::PanelKind::Chat, cx))
+                                .child(self.chat_panel_header(tabs::ChatPane::Primary, cx))
                                 .child(div().h_1());
+                        } else {
+                            col = col.children(self.render_active_filter_bar(cx));
                         }
                         // Chat restrictions at the top of the panel (below the
                         // header, above the pinned banner that floats over the
@@ -625,6 +814,34 @@ impl ChatView {
                         }
                         col.child(log)
                             .child(self.render_composer(cx))
+                            .into_any_element()
+                    }
+                    tabs::PanelKind::SplitChat => {
+                        let log = split_log
+                            .take()
+                            .map(IntoElement::into_any_element)
+                            .unwrap_or_else(|| div().into_any_element());
+                        let log = div()
+                            .id(("chat-log-region", 1usize))
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
+                                this.set_log_hovered(tabs::ChatPane::Split, *hovered, cx);
+                            }))
+                            .child(log)
+                            .into_any_element();
+                        v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .bg(gpui::rgb(render::chat_bg()))
+                            .pt_2()
+                            .child(self.chat_panel_header(tabs::ChatPane::Split, cx))
+                            .child(div().h_1())
+                            .child(log)
                             .into_any_element()
                     }
                     tabs::PanelKind::Events => self.render_events_panel(cx),

@@ -51,12 +51,72 @@ pub(crate) use types::{
     row_key,
 };
 
+/// Per-chat-pane UI state (primary "Chat" or secondary "Chat 2").
+pub(super) struct ChatPaneState {
+    /// Virtualized list backing this pane's log: only on-screen rows are built
+    /// per frame, kept in lockstep with the shared model's `rows` via
+    /// [`ChannelEvent`] splices.
+    pub(super) list_state: ListState,
+    /// Drag-to-select state for this pane, shared into its selectable text tokens.
+    pub(super) selection: selectable::Selection,
+    /// Focus handle for this pane so Ctrl/Cmd+C reaches its copy handler.
+    pub(super) focus: gpui::FocusHandle,
+    /// Messages that arrived while this pane was scrolled up off the bottom.
+    pub(super) unseen_messages: std::cell::Cell<usize>,
+    /// Whether the pointer is over this pane's chat-log region.
+    pub(super) hovered: bool,
+    /// Hover-pause is engaged on this pane: appended rows are withheld from
+    /// `list_state` until unpause.
+    pub(super) paused: bool,
+    /// A filter/ignore change while paused is applied when this pane resumes.
+    pub(super) paused_needs_reset: bool,
+    /// Message id currently showing its mod-button strip in "On hover" mode.
+    pub(super) hover_strip_row: Option<String>,
+    /// The model `rows_generation` this pane's `list_state` seed covered.
+    pub(super) applied_rows_generation: u64,
+    /// This pane's cached child log view.
+    pub(in crate::chatview) log_view: Entity<LogView>,
+}
+
+impl ChatPaneState {
+    fn new(
+        pane: tabs::ChatPane,
+        weak_self: gpui::WeakEntity<ChatView>,
+        initial_len: usize,
+        generation: u64,
+        cx: &mut Context<ChatView>,
+    ) -> Self {
+        let list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
+        list_state.set_follow_mode(FollowMode::Tail);
+        let log_view = cx.new(|_| LogView::new(weak_self, pane));
+        {
+            let weak = log_view.downgrade();
+            list_state.set_scroll_handler(move |_ev, _window, cx| {
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            });
+        }
+        list_state.reset(initial_len);
+        Self {
+            list_state,
+            selection: selectable::Selection::new(),
+            focus: cx.focus_handle(),
+            unseen_messages: std::cell::Cell::new(0),
+            hovered: false,
+            paused: false,
+            paused_needs_reset: false,
+            hover_strip_row: None,
+            applied_rows_generation: generation,
+            log_view,
+        }
+    }
+}
+
 /// One tab's chat feed + input. Owns its connection via [`Controller`].
 pub(crate) struct ChatView {
     /// The shared channel model: the canonical row
     /// buffer + connection + per-channel state, shared with every other view on
-    /// the same channel. This view observes it and reconciles its own
-    /// [`list_state`] from the model's granular row-change events.
+    /// the same channel. This view observes it and reconciles each pane's
+    /// `list_state` from the model's granular row-change events.
     channel: Entity<crate::channel_store::ChannelModel>,
     /// This view's key into the shared-channel registry (its channel set).
     channel_key: crate::channel_store::ChannelKey,
@@ -65,11 +125,11 @@ pub(crate) struct ChatView {
     /// App-wide login, kept so [`reconnect`](Self::reconnect) can open a fresh
     /// connection with the same session.
     session: Session,
-    /// Virtualized list backing the log: only on-screen rows are built per frame
-    /// (a SumTree of cached item heights), kept in lockstep with the shared
-    /// model's `rows` by applying each [`ChannelEvent`] as a matching `splice`.
-    /// `ListAlignment::Bottom` + `FollowMode::Tail` give chat-style bottom-stick.
-    list_state: ListState,
+    /// Per-pane log state (`[Primary, Split]`).
+    panes: [ChatPaneState; 2],
+    /// View-level replay guard for side effects (mentions, previews, unread
+    /// activity) across `ChannelEvent` flushes; independent of per-pane filter resets.
+    view_rows_generation: u64,
     input: Entity<InputState>,
     /// The last placeholder pushed onto the input ("Send a message to …"), so
     /// render only calls `set_placeholder` (which notifies) on a real change.
@@ -79,11 +139,6 @@ pub(crate) struct ChatView {
     config: TabConfig,
     /// Chat font size in px (shared app preference, pushed in on change).
     font_size: f32,
-    /// Drag-to-select state for the log, shared into each selectable text token.
-    selection: selectable::Selection,
-    /// Focus for the log so Ctrl/Cmd+C reaches its copy handler (taken on a
-    /// mouse-down inside the log; clicking the input box hands focus back).
-    focus: gpui::FocusHandle,
     /// Shared per-tab filters (`MentionMatcher`, `IgnoreList`, `SuppressList`)
     /// bundled behind an `Arc` so `ChatView`, `SearchView`, and the mentions
     /// panel share one copy and one canonical ignore + Twitch-block check.
@@ -218,11 +273,6 @@ pub(crate) struct ChatView {
     /// The duration selected in the open pin-confirmation dialog (`None` =
     /// until the stream ends). Reset to the default on each dialog open.
     pin_duration_choice: Option<u32>,
-    /// The message id of the row currently showing its mod-button strip in
-    /// "On hover" mode (`None` in the other modes / when no row is hovered).
-    /// Tracked view-side and applied on the next log render — a group-hover
-    /// display switch inside the row panics when hover flips mid-frame.
-    hover_strip_row: Option<String>,
     /// A message the user jumped to (clicked in the mentions feed) that's briefly
     /// flashed in the log to catch the eye; cleared once faded. A repaint tick is
     /// re-armed while it's set (`flash_tick_pending`), like the viewer anim.
@@ -233,31 +283,10 @@ pub(crate) struct ChatView {
     /// message aged out of the buffer), with the time it appeared so it fades on
     /// the same tick as the row flash. View-local (not a shared model notice).
     jump_note: Option<(SharedString, std::time::Instant)>,
-    /// Messages that arrived while this view was scrolled up off the bottom,
-    /// shown on the "jump to latest" pill. A `Cell` because the log's render
-    /// zeroes it once the view is tail-following again (a manual scroll back
-    /// down re-engages the tail with no event to hook).
-    unseen_messages: std::cell::Cell<usize>,
     /// The right-click message menu, while open.
     row_menu: Option<RowMenu>,
-    /// Whether the pointer is over this view's chat-log region (tracked by the
-    /// log wrapper's `on_hover`; the composer/input bar is outside it).
-    log_hovered: bool,
-    /// Hover-pause is engaged: appended rows are withheld from [`list_state`]
-    /// (the shared model keeps them; [`unpause_log`](Self::unpause_log) splices
-    /// the tail back in), so a tail-following log holds still under the pointer.
-    /// Only ever engaged while following the tail — a view the user scrolled up
-    /// doesn't move on appends anyway.
-    log_paused: bool,
-    /// An ignore-filter change while paused is applied when the log resumes.
-    paused_needs_reset: bool,
-    /// The model `rows_generation` this view's `list_state` seed covered.
-    /// ⚠️ Replay guard: gpui delivers queued `cx.emit`s to subscribers created
-    /// between emit and flush, so right after seeding, this view can receive
-    /// the very events its seed already included — each would splice a phantom
-    /// list item (the 2×-items / invisible-day-divider bug). Structural events
-    /// at or below this generation are skipped; applied ones advance it.
-    applied_rows_generation: u64,
+    /// The open per-pane chat filter popover, if any.
+    filter_popup: Option<FilterPopup>,
     /// Same replay guard for the events panel: the next event sequence number
     /// this view expects (its seed covered everything below).
     applied_event_seq: u64,
@@ -300,7 +329,6 @@ pub(crate) struct ChatView {
     seen_activity_ids: HashMap<(bks_core::Platform, bks_platform::ActivitySlot), String>,
     /// Whether the 1s activity countdown timer is armed.
     activity_timer_pending: bool,
-    log_view: Entity<LogView>,
     _input_sub: gpui::Subscription,
     _picker_search_sub: gpui::Subscription,
 }
@@ -319,24 +347,6 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Bottom-aligned + tail-following: new rows stick to the bottom, and the
-        // follow re-engages when the user scrolls back down. `overdraw` measures a
-        // little beyond the viewport so scrolling doesn't pop in.
-        let list_state = ListState::new(0, ListAlignment::Bottom, px(400.));
-        list_state.set_follow_mode(FollowMode::Tail);
-        // The log renders through its own cached child view (see `log`), so a
-        // picker animation tick doesn't rebuild the log's rows.
-        let weak_self = cx.entity().downgrade();
-        let log_view = cx.new(|_| LogView::new(weak_self));
-        // Repaint the log on scroll: the scrolled content and the "jump to
-        // latest" pill both live in the cached `LogView`, which must be dirtied
-        // explicitly or its cached paint (at the old scroll offset) is reused.
-        {
-            let weak = log_view.downgrade();
-            list_state.set_scroll_handler(move |_ev, _window, cx| {
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            });
-        }
         // Join (or attach to) the shared channel model: the canonical row buffer
         // + connection, shared with every other view on the same channel.
         let channel_key = crate::channel_store::ChannelKey::from_tab(&config);
@@ -350,13 +360,27 @@ impl ChatView {
             cx,
         );
         let controller = channel.read(cx).controller.clone();
-        // Seed list_state to the model's current rows (an attach to an already-live
-        // channel starts with a full buffer), then reconcile each change onto our
-        // OWN list_state (the shared model can't touch per-view scroll state).
-        // The generation/seq watermarks make the subscription skip queued events
-        // the seed already covered (see `applied_rows_generation`).
-        list_state.reset(channel.read(cx).len());
-        let applied_rows_generation = channel.read(cx).rows_generation();
+        // Seed active pane(s) to the model's current rows (an attach to an
+        // already-live channel starts with a full buffer), then reconcile each
+        // change onto each pane's OWN `list_state`.
+        let initial_len = channel.read(cx).len();
+        let view_rows_generation = channel.read(cx).rows_generation();
+        let has_split = config.layout.contains(tabs::PanelKind::SplitChat);
+        let weak_self = cx.entity().downgrade();
+        let primary = ChatPaneState::new(
+            tabs::ChatPane::Primary,
+            weak_self.clone(),
+            initial_len,
+            view_rows_generation,
+            cx,
+        );
+        let split = ChatPaneState::new(
+            tabs::ChatPane::Split,
+            weak_self,
+            if has_split { initial_len } else { 0 },
+            if has_split { view_rows_generation } else { 0 },
+            cx,
+        );
         let _channel_sub = cx.subscribe(&channel, Self::on_channel_event);
 
         // The events panel is virtualized like the log; seed it with the shared
@@ -421,14 +445,13 @@ impl ChatView {
             channel_key,
             _channel_sub,
             session,
-            list_state,
+            panes: [primary, split],
+            view_rows_generation,
             input,
             input_placeholder: String::new(),
             controller,
             config,
             font_size,
-            selection: selectable::Selection::new(),
-            focus: cx.focus_handle(),
             filters: std::sync::Arc::new(TabFilters::new(mentions, ignore, suppress)),
             tab_id,
             mention_store,
@@ -473,16 +496,11 @@ impl ChatView {
             completion: None,
             popup: None,
             pin_duration_choice: Some(controller::Controller::PIN_DURATION_SECS),
-            hover_strip_row: None,
             flash: None,
             flash_tick_pending: false,
             jump_note: None,
-            unseen_messages: std::cell::Cell::new(0),
             row_menu: None,
-            log_hovered: false,
-            log_paused: false,
-            paused_needs_reset: false,
-            applied_rows_generation,
+            filter_popup: None,
             applied_event_seq,
             sent_history: Vec::new(),
             history_index: None,
@@ -493,7 +511,6 @@ impl ChatView {
             dismissed_activities: HashMap::new(),
             seen_activity_ids: HashMap::new(),
             activity_timer_pending: false,
-            log_view,
             _input_sub,
             _picker_search_sub,
         };
@@ -506,11 +523,97 @@ impl ChatView {
         this
     }
 
-    /// Handles a change to the shared channel model: reconcile our own
-    /// `list_state` with the model's `rows` (each structural edit mirrored so the
-    /// virtualized log stays in lockstep), tail the aux panels, schedule pin
-    /// expiry, and repaint. This replaces the old per-view drain loop — the model
-    /// owns the connection now.
+    pub(super) fn pane(&self, pane: tabs::ChatPane) -> &ChatPaneState {
+        &self.panes[pane.index()]
+    }
+
+    pub(super) fn pane_mut(&mut self, pane: tabs::ChatPane) -> &mut ChatPaneState {
+        &mut self.panes[pane.index()]
+    }
+
+    pub(crate) fn has_split_chat(&self) -> bool {
+        self.config.layout.contains(tabs::PanelKind::SplitChat)
+    }
+
+    pub(super) fn active_panes(&self) -> &'static [tabs::ChatPane] {
+        if self.has_split_chat() {
+            &[tabs::ChatPane::Primary, tabs::ChatPane::Split]
+        } else {
+            &[tabs::ChatPane::Primary]
+        }
+    }
+
+    pub(crate) fn chat_filter(&self, pane: tabs::ChatPane) -> bks_core::ChatFilter {
+        self.config.chat_filter(pane)
+    }
+
+    pub(crate) fn set_chat_filter(
+        &mut self,
+        pane: tabs::ChatPane,
+        filter: bks_core::ChatFilter,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.chat_filter(pane) == filter {
+            return;
+        }
+        *self.config.chat_filter_mut(pane) = filter;
+        self.filter_generation = self.filter_generation.wrapping_add(1);
+        if self.pane(pane).paused {
+            self.pane_mut(pane).paused_needs_reset = true;
+        } else if pane == tabs::ChatPane::Primary || self.has_split_chat() {
+            self.resync_pane_to_model(pane, cx);
+        }
+        self.refresh_log_pane(pane, cx);
+        cx.emit(LayoutChanged);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_split_chat(&mut self, cx: &mut Context<Self>) {
+        let next = !self.has_split_chat();
+        self.config.layout.set_enabled(tabs::PanelKind::SplitChat, next);
+        if !next {
+            if self
+                .filter_popup
+                .as_ref()
+                .is_some_and(|p| p.pane == tabs::ChatPane::Split)
+            {
+                self.filter_popup = None;
+            }
+            self.reset_inactive_split_pane();
+        }
+        self.layout_changed(cx);
+    }
+
+    pub(super) fn reset_inactive_split_pane(&mut self) {
+        let split = &mut self.panes[tabs::ChatPane::Split.index()];
+        split.paused = false;
+        split.paused_needs_reset = false;
+        split.hovered = false;
+        split.hover_strip_row = None;
+        split.unseen_messages.set(0);
+        split.applied_rows_generation = 0;
+        split.list_state.reset(0);
+    }
+
+    pub(super) fn author_extra_roles(msg: &Message) -> bks_core::AuthorRoles {
+        if msg.platform == bks_core::Platform::YouTube
+            && let Some(roles) = bks_youtube::author_roles(&msg.channel, &msg.author.user_id)
+        {
+            bks_core::AuthorRoles {
+                broadcaster: roles.owner,
+                moderator: roles.moderator,
+                ..Default::default()
+            }
+        } else {
+            bks_core::AuthorRoles::default()
+        }
+    }
+
+    /// Handles a change to the shared channel model: reconcile each active
+    /// pane's `list_state` with the model's `rows` (each structural edit
+    /// mirrored so the virtualized log stays in lockstep), tail the aux panels,
+    /// schedule pin expiry, and repaint. This replaces the old per-view drain
+    /// loop — the model owns the connection now.
     fn on_channel_event(
         &mut self,
         _model: Entity<crate::channel_store::ChannelModel>,
@@ -521,20 +624,20 @@ impl ChatView {
         // Replay guard: gpui flushes queued emits to subscribers created between
         // emit and flush, so a freshly-seeded view can receive the events its
         // seed already covered — applying them would splice phantom items (see
-        // `applied_rows_generation`). Skip them; advance the watermark otherwise.
+        // `view_rows_generation`). Skip them; advance the watermark otherwise.
         if let ChannelEvent::Appended { generation, .. }
         | ChannelEvent::Inserted { generation, .. }
         | ChannelEvent::RemovedFront { generation } = event
         {
-            if *generation <= self.applied_rows_generation {
+            if *generation <= self.view_rows_generation {
                 tracing::debug!(
                     "splice[{:?}]: replay-skip gen={generation} watermark={}",
                     cx.entity().entity_id(),
-                    self.applied_rows_generation
+                    self.view_rows_generation
                 );
                 return;
             }
-            self.applied_rows_generation = *generation;
+            self.view_rows_generation = *generation;
         }
         self.mentions_panel
             .apply(event, &self.mentions_list_state, |_, historical, msg| {
@@ -548,48 +651,67 @@ impl ChatView {
                 index,
                 msg,
                 historical,
+                generation,
                 ..
             } => {
-                // Engage hover-pause lazily too (not just on hover-enter): the
-                // user may have scrolled back to the bottom while hovering.
-                self.maybe_pause_log(cx);
-                // While paused, appended rows are withheld from the list (the
-                // unpause splices the missing tail back in); the view keeps
-                // showing `rows[0..item_count]`, whose indices stay valid.
-                if !self.log_paused {
-                    // Lockstep self-heal: an unpaused view mirrors
-                    // `rows[0..len]`, so a genuine append always lands at the
-                    // end — `index == item_count`. Any mismatch means the list
-                    // drifted (phantom or missing items); resync wholesale
-                    // instead of splicing relative to a wrong baseline.
-                    if *index != self.list_state.item_count() {
-                        tracing::debug!(
-                            "splice[{:?}]: resync — append idx={index} but count={}",
-                            cx.entity().entity_id(),
-                            self.list_state.item_count()
-                        );
-                        self.resync_log_to_model(cx);
-                    } else {
-                        self.list_state.splice(*index..*index, 1);
-                        // If the previously-last row drew the trailing "new day
-                        // started" band (a backlog older than the launch day),
-                        // this append replaces it with a leading divider on the
-                        // new row — re-measure the old last row so the band's
-                        // height can't linger in the cache.
-                        if *index > 0 {
-                            let stale_band = self
-                                .channel
-                                .read(cx)
-                                .rows
-                                .iter()
-                                .take(*index)
-                                .rev()
-                                .find_map(log::row_date)
-                                .is_some_and(|d| d < chrono::Local::now().date_naive());
-                            if stale_band {
-                                self.list_state.splice(*index - 1..*index, 1);
+                for &pane_kind in self.active_panes() {
+                    if *generation <= self.pane(pane_kind).applied_rows_generation {
+                        continue;
+                    }
+                    self.pane_mut(pane_kind).applied_rows_generation = *generation;
+                    // Engage hover-pause lazily too (not just on hover-enter): the
+                    // user may have scrolled back to the bottom while hovering.
+                    self.maybe_pause_log(pane_kind, cx);
+                    // While paused, appended rows are withheld from the list (the
+                    // unpause splices the missing tail back in); the view keeps
+                    // showing `rows[0..item_count]`, whose indices stay valid.
+                    if !self.pane(pane_kind).paused {
+                        let item_count = self.pane(pane_kind).list_state.item_count();
+                        // Lockstep self-heal: an unpaused view mirrors
+                        // `rows[0..len]`, so a genuine append always lands at the
+                        // end — `index == item_count`. Any mismatch means the list
+                        // drifted (phantom or missing items); resync wholesale
+                        // instead of splicing relative to a wrong baseline.
+                        if *index != item_count {
+                            tracing::debug!(
+                                "splice[{:?}:{pane_kind:?}]: resync — append idx={index} but count={item_count}",
+                                cx.entity().entity_id(),
+                            );
+                            self.resync_pane_to_model(pane_kind, cx);
+                        } else {
+                            self.pane(pane_kind).list_state.splice(*index..*index, 1);
+                            // If the previously-last row drew the trailing "new day
+                            // started" band (a backlog older than the launch day),
+                            // this append replaces it with a leading divider on the
+                            // new row — re-measure the old last row so the band's
+                            // height can't linger in the cache.
+                            if *index > 0 {
+                                let stale_band = self
+                                    .channel
+                                    .read(cx)
+                                    .rows
+                                    .iter()
+                                    .take(*index)
+                                    .rev()
+                                    .find_map(log::row_date)
+                                    .is_some_and(|d| d < chrono::Local::now().date_naive());
+                                if stale_band {
+                                    self.pane(pane_kind).list_state.splice(*index - 1..*index, 1);
+                                }
                             }
                         }
+                    }
+                    if let Some(m) = msg.as_deref()
+                        && !*historical
+                        && !self.pane(pane_kind).list_state.is_following_tail()
+                        && !self.filters.is_hidden(m)
+                        && self
+                            .config
+                            .chat_filter(pane_kind)
+                            .matches_message(m, Self::author_extra_roles(m))
+                    {
+                        let unseen = &self.pane(pane_kind).unseen_messages;
+                        unseen.set(unseen.get() + 1);
                     }
                 }
                 // A new row may be a mention (for our terms) — flag the mentions
@@ -597,12 +719,6 @@ impl ChatView {
                 self.note_new_row(msg.as_ref(), *historical);
                 if let Some(m) = msg.as_deref() {
                     self.arm_inline_preview(m, cx);
-                    if !*historical
-                        && !self.list_state.is_following_tail()
-                        && !self.filters.is_hidden(m)
-                    {
-                        self.unseen_messages.set(self.unseen_messages.get() + 1);
-                    }
                 }
                 if msg.is_none()
                     && matches!(
@@ -623,44 +739,66 @@ impl ChatView {
                     cx.emit(TabActivity);
                 }
             }
-            ChannelEvent::Inserted { index, msg, .. } => {
+            ChannelEvent::Inserted {
+                index,
+                msg,
+                generation,
+                ..
+            } => {
                 // History backfill sorts into place. While paused, an insert
                 // inside the frozen prefix must apply (it shifts the rows the
                 // frozen indices map to); one landing past it belongs to the
                 // withheld tail instead.
-                if !self.log_paused || *index <= self.list_state.item_count() {
-                    let ix = (*index).min(self.list_state.item_count());
-                    self.list_state.splice(ix..ix, 1);
-                    self.selection.on_insert_row(ix, crate::ORDINAL_STRIDE);
-                    // The insert may hand a day-divider band over to (or
-                    // introduce one under) the next *dated* row — which can sit
-                    // past undated notice rows — so re-measure through it.
-                    self.remeasure_through_next_dated(ix + 1, cx);
+                for &pane_kind in self.active_panes() {
+                    if *generation <= self.pane(pane_kind).applied_rows_generation {
+                        continue;
+                    }
+                    self.pane_mut(pane_kind).applied_rows_generation = *generation;
+                    let item_count = self.pane(pane_kind).list_state.item_count();
+                    if !self.pane(pane_kind).paused || *index <= item_count {
+                        let ix = (*index).min(item_count);
+                        self.pane(pane_kind).list_state.splice(ix..ix, 1);
+                        self.pane(pane_kind)
+                            .selection
+                            .on_insert_row(ix, crate::ORDINAL_STRIDE);
+                        // The insert may hand a day-divider band over to (or
+                        // introduce one under) the next *dated* row — which can sit
+                        // past undated notice rows — so re-measure through it.
+                        self.remeasure_through_next_dated_pane(pane_kind, ix + 1, cx);
+                    }
                 }
                 self.note_new_row(msg.as_ref(), true);
                 if let Some(m) = msg.as_deref() {
                     self.arm_inline_preview(m, cx);
                 }
             }
-            ChannelEvent::RemovedFront { .. } => {
-                self.selection.on_remove_front(crate::ORDINAL_STRIDE);
-                let count = self.list_state.item_count();
-                if self.log_paused && count <= 1 {
-                    // Every row that was visible when pause began has aged out
-                    // of the ring buffer; re-snapshot at the current tail
-                    // instead of letting the paused log drain to 0 blank rows.
-                    self.paused_needs_reset = false;
-                    self.resync_log_to_model(cx);
-                } else if count > 0 {
-                    // Applied even while paused: the frozen view tracks the shared
-                    // buffer's front so `rows[ix]` lookups can't skew, and the
-                    // trimmed rows are far above a bottom-anchored viewport.
-                    self.list_state.splice(0..1, 0);
-                    // The trim may have removed the buffer's first dated row, so
-                    // the *new* first dated row's divider status can flip —
-                    // re-measure from the front through it (it can sit past
-                    // undated notice rows).
-                    self.remeasure_through_next_dated(0, cx);
+            ChannelEvent::RemovedFront { generation } => {
+                for &pane_kind in self.active_panes() {
+                    if *generation <= self.pane(pane_kind).applied_rows_generation {
+                        continue;
+                    }
+                    self.pane_mut(pane_kind).applied_rows_generation = *generation;
+                    self.pane(pane_kind)
+                        .selection
+                        .on_remove_front(crate::ORDINAL_STRIDE);
+                    let count = self.pane(pane_kind).list_state.item_count();
+                    if self.pane(pane_kind).paused && count <= 1 {
+                        // Every row that was visible when pause began has aged out
+                        // of the ring buffer; re-snapshot at the current tail
+                        // instead of letting the paused log drain to 0 blank rows.
+                        self.pane_mut(pane_kind).paused_needs_reset = false;
+                        self.resync_pane_to_model(pane_kind, cx);
+                    } else if count > 0 {
+                        // Applied even while paused: the frozen view tracks the shared
+                        // buffer's front so `rows[ix]` lookups can't skew, and the
+                        // trimmed rows are far above a bottom-anchored viewport.
+                        self.pane(pane_kind).list_state.splice(0..1, 0);
+                        // The trim may have removed the buffer's first dated row, so
+                        // the *new* first dated row's divider status can flip —
+                        // re-measure from the front through it (it can sit past
+                        // undated notice rows).
+                        self.remeasure_through_next_dated_pane(pane_kind, 0, cx);
+                    }
                 }
             }
             ChannelEvent::EventAppended { seq } => {
@@ -796,17 +934,20 @@ impl ChatView {
             let _ = weak.update(cx, |this, cx| {
                 let changes = std::mem::take(&mut this.pending_row_changes);
                 let model = this.channel.read(cx);
-                let mut start = None;
-                let count = this.list_state.item_count().min(model.rows.len());
-                for (ix, row) in model.rows.iter().take(count).enumerate() {
-                    if changes.iter().any(|change| change.matches(row)) {
-                        start.get_or_insert(ix);
-                    } else if let Some(first) = start.take() {
-                        this.list_state.remeasure_items(first..ix);
+                for &pane_kind in this.active_panes() {
+                    let list_state = &this.pane(pane_kind).list_state;
+                    let mut start = None;
+                    let count = list_state.item_count().min(model.rows.len());
+                    for (ix, row) in model.rows.iter().take(count).enumerate() {
+                        if changes.iter().any(|change| change.matches(row)) {
+                            start.get_or_insert(ix);
+                        } else if let Some(first) = start.take() {
+                            list_state.remeasure_items(first..ix);
+                        }
                     }
-                }
-                if let Some(first) = start {
-                    this.list_state.remeasure_items(first..count);
+                    if let Some(first) = start {
+                        list_state.remeasure_items(first..count);
+                    }
                 }
                 this.mentions_list_state.remeasure();
                 this.refresh_log(cx);
@@ -863,8 +1004,10 @@ impl ChatView {
         }
         self.controller = channel.read(cx).controller.clone();
         // A fresh model means a fresh list — any hover-pause freeze is moot.
-        self.log_paused = false;
-        self.paused_needs_reset = false;
+        for pane in &mut self.panes {
+            pane.paused = false;
+            pane.paused_needs_reset = false;
+        }
         // Caches keyed on the old model's `rows_generation` would collide with
         // the new model's (each model counts from 0).
         self.mentions_panel.invalidate();
@@ -971,10 +1114,12 @@ impl ChatView {
         self.update_search_options(true, cx);
         // Reset unless paused: a paused view must not re-measure (that snaps the
         // frozen view to the live bottom) — unpause_log resets when it resumes.
-        if self.log_paused {
-            self.paused_needs_reset = true;
-        } else {
-            self.resync_log_to_model(cx);
+        for &pane_kind in self.active_panes() {
+            if self.pane(pane_kind).paused {
+                self.pane_mut(pane_kind).paused_needs_reset = true;
+            } else {
+                self.resync_pane_to_model(pane_kind, cx);
+            }
         }
     }
 
@@ -1004,10 +1149,12 @@ impl ChatView {
         self.mentions_panel.invalidate();
         self.mentions_list_state.reset(0);
         self.update_search_options(true, cx);
-        if self.log_paused {
-            self.paused_needs_reset = true;
-        } else {
-            self.resync_log_to_model(cx);
+        for &pane_kind in self.active_panes() {
+            if self.pane(pane_kind).paused {
+                self.pane_mut(pane_kind).paused_needs_reset = true;
+            } else {
+                self.resync_pane_to_model(pane_kind, cx);
+            }
         }
     }
 
@@ -1070,32 +1217,41 @@ impl ChatView {
     /// anything that changes what the log shows (new rows, fades, font size,
     /// palette, panel config) — a `.cached()` view reuses its old paint otherwise.
     pub(crate) fn refresh_log(&self, cx: &mut Context<Self>) {
-        self.log_view.update(cx, |_, cx| cx.notify());
+        for &pane in self.active_panes() {
+            self.refresh_log_pane(pane, cx);
+        }
     }
 
-    /// Resets the log list to mirror the model's rows wholesale AND re-arms the
-    /// replay watermark. The reset covers the model's *current* state, so any
-    /// structural events still queued behind it (gpui flushes emits late) must
-    /// be skipped — without the re-arm each would splice a phantom item on top
-    /// of rows the reset already counted. ⚠️ Every reset-to-model-len goes
-    /// through here; in-place row remeasurement keeps
-    /// the view's own count (see its comment).
-    fn resync_log_to_model(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_log_pane(&self, pane: tabs::ChatPane, cx: &mut Context<Self>) {
+        self.pane(pane).log_view.update(cx, |_, cx| cx.notify());
+    }
+
+    fn resync_pane_to_model(&mut self, pane: tabs::ChatPane, cx: &mut Context<Self>) {
         let model = self.channel.read(cx);
         let (len, generation) = (model.len(), model.rows_generation());
-        self.list_state.reset(len);
-        self.applied_rows_generation = generation;
+        self.pane(pane).list_state.reset(len);
+        self.pane_mut(pane).applied_rows_generation = generation;
     }
 
-    /// Re-measures the rows from `from` up to and *including* the next dated
-    /// row. A structural change just above `from` can move a day-divider band
-    /// owned by the next dated row — which may sit past undated notice rows
-    /// (Live/system), so re-measuring only the immediate neighbor left the
-    /// divider clipped inside that row's stale cached height (the "divider
-    /// missing until something re-measures" bug, seen in chats with a "went
-    /// live" row between the backlog and today's chat).
-    fn remeasure_through_next_dated(&mut self, from: usize, cx: &mut Context<Self>) {
-        let count = self.list_state.item_count();
+    fn resync_log_to_model(&mut self, cx: &mut Context<Self>) {
+        let generation = self.channel.read(cx).rows_generation();
+        self.view_rows_generation = generation;
+        for &pane in self.active_panes() {
+            self.resync_pane_to_model(pane, cx);
+        }
+        if !self.has_split_chat() {
+            self.reset_inactive_split_pane();
+        }
+    }
+
+    fn remeasure_through_next_dated_pane(
+        &mut self,
+        pane: tabs::ChatPane,
+        from: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let list_state = &self.pane(pane).list_state;
+        let count = list_state.item_count();
         if from >= count {
             return;
         }
@@ -1113,7 +1269,7 @@ impl ChatView {
                 break;
             }
         }
-        self.list_state.splice(from..end, end - from);
+        list_state.splice(from..end, end - from);
     }
 
     /// The log wrapper's hover tracking (the pause-on-hover feature). Entering
@@ -1128,60 +1284,55 @@ impl ChatView {
             .map(|info| info.title.clone())
     }
 
-    fn set_log_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        if self.log_hovered == hovered {
+    pub(super) fn set_log_hovered(
+        &mut self,
+        pane: tabs::ChatPane,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pane(pane).hovered == hovered {
             return;
         }
-        self.log_hovered = hovered;
+        self.pane_mut(pane).hovered = hovered;
         if hovered {
-            self.maybe_pause_log(cx);
-        } else if self.log_paused {
-            self.unpause_log(cx);
+            self.maybe_pause_log(pane, cx);
+        } else if self.pane(pane).paused {
+            self.unpause_log(pane, cx);
         }
     }
 
-    /// Engages hover-pause when the setting is on, the pointer is over the log,
-    /// and the view is following the tail (a scrolled-up view doesn't move on
-    /// appends, so there's nothing to pause). A no-op otherwise; called on
-    /// hover-enter and again per appended row, so scrolling back to the bottom
-    /// mid-hover pauses too.
-    fn maybe_pause_log(&mut self, cx: &mut Context<Self>) {
-        if !self.log_paused
-            && self.log_hovered
+    fn maybe_pause_log(&mut self, pane: tabs::ChatPane, cx: &mut Context<Self>) {
+        let state = self.pane(pane);
+        if !state.paused
+            && state.hovered
             && crate::settings::pause_chat_on_hover()
-            && self.list_state.is_following_tail()
+            && state.list_state.is_following_tail()
         {
-            self.log_paused = true;
-            self.refresh_log(cx); // show the "paused" pill
+            self.pane_mut(pane).paused = true;
+            self.refresh_log_pane(pane, cx);
             cx.notify();
         }
     }
 
-    /// Ends hover-pause: splices the withheld tail into the list (the follow
-    /// mode does the rest — still tail-following snaps to the newest row, a
-    /// mid-pause manual scroll keeps its place), or applies a deferred
-    /// ignore-filter change.
-    fn unpause_log(&mut self, cx: &mut Context<Self>) {
-        self.log_paused = false;
+    fn unpause_log(&mut self, pane: tabs::ChatPane, cx: &mut Context<Self>) {
+        self.pane_mut(pane).paused = false;
         let len = self.channel.read(cx).len();
-        if self.paused_needs_reset {
-            self.paused_needs_reset = false;
-            self.resync_log_to_model(cx);
+        if self.pane(pane).paused_needs_reset {
+            self.pane_mut(pane).paused_needs_reset = false;
+            self.resync_pane_to_model(pane, cx);
         } else {
-            let shown = self.list_state.item_count();
+            let shown = self.pane(pane).list_state.item_count();
             if len > shown {
-                self.list_state.splice(shown..shown, len - shown);
-                // The frozen last row may have drawn the trailing new-day band
-                // — re-measure it now that rows follow it.
+                self.pane(pane).list_state.splice(shown..shown, len - shown);
                 if shown > 0 {
-                    self.list_state.splice(shown - 1..shown, 1);
+                    self.pane(pane).list_state.splice(shown - 1..shown, 1);
                 }
             } else if len < shown {
-                // Shouldn't happen (trims apply while paused) — resync anyway.
-                self.resync_log_to_model(cx);
+                self.resync_pane_to_model(pane, cx);
             }
         }
-        self.refresh_log(cx);
+        self.refresh_log_pane(pane, cx);
+        cx.emit(LayoutChanged);
         cx.notify();
     }
 
@@ -1210,8 +1361,10 @@ impl ChatView {
         self.refresh_panel_styles(cx);
         // The reset below syncs any hover-pause-withheld tail in, so clear
         // hover-pause state to stay consistent with the now-unfrozen list.
-        self.log_paused = false;
-        self.paused_needs_reset = false;
+        for pane in &mut self.panes {
+            pane.paused = false;
+            pane.paused_needs_reset = false;
+        }
         self.resync_log_to_model(cx);
         self.events_list_state.reset(self.events_shown.len());
         self.mentions_panel.invalidate();
@@ -1228,8 +1381,13 @@ impl ChatView {
     /// Ends hover-pause immediately if the user turned off pause-on-hover in
     /// Settings while a view was paused.
     pub(crate) fn on_pause_setting_changed(&mut self, cx: &mut Context<Self>) {
-        if self.log_paused && !crate::settings::pause_chat_on_hover() {
-            self.unpause_log(cx);
+        if crate::settings::pause_chat_on_hover() {
+            return;
+        }
+        for &pane_kind in self.active_panes() {
+            if self.pane(pane_kind).paused {
+                self.unpause_log(pane_kind, cx);
+            }
         }
     }
 
@@ -1269,51 +1427,52 @@ impl ChatView {
         msg_id: &str,
         cx: &mut Context<Self>,
     ) {
-        // The index below comes from the full model, but a hover-paused list
-        // only holds `rows[0..item_count]` — a search/mention click on a
-        // withheld message would reveal an index the frozen list doesn't
-        // have. Normally the pointer already left the log (which unpauses);
-        // this flushes any pause that survived.
-        if self.log_paused {
-            self.unpause_log(cx);
-        }
-        let index = self.channel.read(cx).rows.iter().position(|row| {
-            matches!(row, Row::Message { msg, .. } if msg.platform == platform && msg.id == msg_id)
-        });
-        match index {
-            Some(ix) => {
-                // The log lives in `FollowMode::Tail`: while it's actively
-                // following, every layout forces the scroll to the end, which
-                // would immediately undo the reveal below. A negative `scroll_by`
-                // disengages tail-follow (like a user wheel-up) *without* leaving
-                // Tail mode — so it still re-engages when scrolled back to the
-                // bottom and the "Jump to latest" pill appears. Then reveal the
-                // row centered so surrounding context is visible.
-                if self.list_state.is_following_tail() {
-                    self.list_state.scroll_by(px(-1.));
+        let found = self
+            .channel
+            .read(cx)
+            .rows
+            .iter()
+            .enumerate()
+            .find_map(|(ix, row)| match row {
+                Row::Message { msg, .. } if msg.platform == platform && msg.id == msg_id => {
+                    Some((ix, msg.clone()))
                 }
-                // The pinned-message cards float over the log's top edge, so a
-                // reveal must keep the target below them. Two occlusion cases:
-                // a target at/above the current scroll top gets revealed flush
-                // with the viewport's top (note it before revealing — the
-                // target is usually unmeasured then, so its bounds are
-                // unknowable); a target already on-screen inside the covered
-                // strip isn't moved by the reveal at all, but being on-screen
-                // it has measured bounds (reflecting the just-set scroll) to
-                // compute the exact shortfall from. Clamped at the buffer top —
-                // best effort there, like the web clients.
-                let lands_at_top = ix <= self.list_state.logical_scroll_top().item_ix;
-                self.list_state.scroll_to_reveal_item(ix);
-                let pin_headroom = self.pin_overlay_height.get();
+                _ => None,
+            });
+        match found {
+            Some((ix, msg)) => {
+                let extra = Self::author_extra_roles(&msg);
+                let target_pane = if !self.has_split_chat()
+                    || self.config.chat_filter.matches_message(&msg, extra)
+                {
+                    tabs::ChatPane::Primary
+                } else if self.config.split_chat_filter.matches_message(&msg, extra) {
+                    tabs::ChatPane::Split
+                } else {
+                    tabs::ChatPane::Primary
+                };
+                if self.pane(target_pane).paused {
+                    self.unpause_log(target_pane, cx);
+                }
+                let list_state = &self.pane(target_pane).list_state;
+                if list_state.is_following_tail() {
+                    list_state.scroll_by(px(-1.));
+                }
+                let lands_at_top = ix <= list_state.logical_scroll_top().item_ix;
+                list_state.scroll_to_reveal_item(ix);
+                let pin_headroom = if target_pane == tabs::ChatPane::Primary {
+                    self.pin_overlay_height.get()
+                } else {
+                    px(0.)
+                };
                 if pin_headroom > px(0.) {
                     if lands_at_top {
-                        self.list_state.scroll_by(-pin_headroom - px(4.));
-                    } else if let Some(bounds) = self.list_state.bounds_for_item(ix) {
-                        let covered =
-                            self.list_state.viewport_bounds().top() + pin_headroom + px(4.)
-                                - bounds.top();
+                        list_state.scroll_by(-pin_headroom - px(4.));
+                    } else if let Some(bounds) = list_state.bounds_for_item(ix) {
+                        let covered = list_state.viewport_bounds().top() + pin_headroom + px(4.)
+                            - bounds.top();
                         if covered > px(0.) {
-                            self.list_state.scroll_by(-covered);
+                            list_state.scroll_by(-covered);
                         }
                     }
                 }
@@ -1324,7 +1483,7 @@ impl ChatView {
                 });
                 self.jump_note = None;
                 self.schedule_flash_tick(cx);
-                self.refresh_log(cx);
+                self.refresh_log_pane(target_pane, cx);
                 cx.notify();
             }
             None => {
@@ -1473,6 +1632,7 @@ impl Render for ChatView {
         let link_preview_overlay = self.render_link_preview(window, cx);
         let thread_panel_overlay = self.render_thread_panel(window, cx);
         let row_menu_overlay = self.render_row_menu(window, cx);
+        let filter_popup_overlay = self.render_filter_popup(window, cx);
 
         let layout_grid = self.render_layout_grid(cx);
 
@@ -1499,6 +1659,11 @@ impl Render for ChatView {
             // keystroke reaches this bubble listener instead.
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _window, cx| {
                 let ks = &ev.keystroke;
+                if ks.key == "escape" && this.filter_popup.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 // Bare Ctrl/Cmd+F only — Ctrl+Shift/Alt+F are other chords
                 // and must not be swallowed.
                 if ks.key == "f"
@@ -1520,6 +1685,7 @@ impl Render for ChatView {
             .children(link_preview_overlay)
             .children(thread_panel_overlay)
             .children(row_menu_overlay)
+            .children(filter_popup_overlay)
     }
 }
 

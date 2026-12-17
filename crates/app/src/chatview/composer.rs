@@ -5,7 +5,7 @@ use gpui::{App, Context, Entity, MouseButton, SharedString, Window, div, img, px
 use gpui_component::button::ButtonVariants;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 
 use super::ChatView;
 use super::types::*;
@@ -1122,13 +1122,98 @@ impl ChatView {
     /// under the chat, not stretched across the whole window. The send-target
     /// toggle and the emote-picker button live *inside* the input box
     /// (prefix/suffix), so there's no button row to misalign.
+    /// Compact composer controls for filtering the single chat pane and
+    /// toggling split chat.
+    pub(super) fn render_chat_pane_controls(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let single_panel = self.config.layout.columns.len() == 1
+            && self.config.layout.columns[0].panels.len() == 1;
+        let filter_active = self.config.chat_filter.is_active();
+        let split_active = self.has_split_chat();
+        let filter_tip = SharedString::from(match self.config.chat_filter.summary() {
+            Some(s) => format!("Chat filters: {s}"),
+            None => "Chat filters".to_string(),
+        });
+        let split_tip = if split_active {
+            "Close split chat"
+        } else {
+            "Split chat"
+        };
+        h_flex()
+            .flex_none()
+            .gap_0p5()
+            .items_center()
+            .when(single_panel, |row| {
+                row.child(
+                    div()
+                        .id("composer-chat-filter")
+                        .debug_selector(|| "composer-chat-filter".to_string())
+                        .px_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .text_color(if filter_active {
+                            gpui::Hsla::from(gpui::rgb(render::accent()))
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .hover(|s| s.bg(cx.theme().secondary))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(filter_tip.clone()).build(window, cx)
+                        })
+                        .child(Icon::new(IconName::Settings2).size(px(14.)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                this.open_filter_popup(
+                                    crate::tabs::ChatPane::Primary,
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("composer-split-chat")
+                    .debug_selector(|| "composer-split-chat".to_string())
+                    .px_1p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .text_color(if split_active {
+                        gpui::Hsla::from(gpui::rgb(render::accent()))
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .hover(|s| s.bg(cx.theme().secondary))
+                    .tooltip(move |window, cx| Tooltip::new(split_tip).build(window, cx))
+                    .child(Icon::new(IconName::PanelRight).size(px(14.)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_split_chat(cx);
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_composer(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.config.read_only() {
-            return div()
+            return h_flex()
+                .w_full()
                 .px_3()
                 .py_2()
+                .justify_between()
+                .items_center()
                 .text_color(cx.theme().muted_foreground)
                 .child("This tab is read-only")
+                .child(self.render_chat_pane_controls(cx))
                 .into_any_element();
         }
         // Tab completion. A single-line `Input` binds Tab to its
@@ -1257,7 +1342,9 @@ impl ChatView {
                             ))
                             .capture_action(cx.listener(
                                 |this, _: &gpui_component::input::Escape, _, cx| {
-                                    if this.popup.take().is_some() {
+                                    if this.popup.take().is_some()
+                                        || this.filter_popup.take().is_some()
+                                    {
                                         cx.stop_propagation();
                                         cx.notify();
                                     }
@@ -1286,6 +1373,7 @@ impl ChatView {
                             )
                         },
                     )
+                    .child(self.render_chat_pane_controls(cx))
                     .children(self.render_input_popup(cx)),
             )
             .into_any_element()
