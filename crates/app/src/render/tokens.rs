@@ -121,8 +121,12 @@ const BASELINE_FONT: f32 = 18.0;
 const EMOTE_HEIGHT: f32 = 26.0;
 const PLATFORM_ICON_SIZE: f32 = 16.0;
 const BADGE_SIZE: f32 = 18.0;
-const GIF_HEIGHT: f32 = 80.0;
-const GIF_MAX_WIDTH: f32 = 160.0;
+/// A GIF in a chat line, on its own line under the name (Twitch-web style).
+const GIF_HEIGHT: f32 = 120.0;
+const GIF_MAX_WIDTH: f32 = 240.0;
+/// A GIF in a compact preview (reply bar / thread lines).
+const GIF_PREVIEW_HEIGHT: f32 = 80.0;
+const GIF_PREVIEW_MAX_WIDTH: f32 = 160.0;
 
 /// Extra leading added to the line box on top of the font's ascent + descent, as
 /// a fraction of the font size. The row body applies the resulting line height to
@@ -326,16 +330,28 @@ pub(super) fn source_badge(
         .into_any_element()
 }
 
-pub(super) fn gif_image(id: impl Into<gpui::ElementId>, url: &str) -> impl IntoElement {
+/// A full-width, zero-height flex item: inside a `flex_wrap` row it forces the
+/// following tokens onto a new line.
+fn line_break() -> gpui::AnyElement {
+    div().w_full().h_0().into_any_element()
+}
+
+pub(super) fn gif_image(
+    id: impl Into<gpui::ElementId>,
+    url: &str,
+    height: f32,
+    max_width: f32,
+) -> impl IntoElement {
     // Reserve the full box before loading so the virtualized row keeps its height.
     div()
         .flex()
         .flex_none()
-        .w(px(GIF_MAX_WIDTH))
-        .h(px(GIF_HEIGHT))
+        .w(px(max_width))
+        .h(px(height))
+        .my_0p5()
         .items_center()
-        .justify_center()
-        .child(animated_img(id, url.to_string(), px(GIF_HEIGHT)).max_w(px(GIF_MAX_WIDTH)))
+        .justify_start()
+        .child(animated_img(id, url.to_string(), px(height)).max_w(px(max_width)))
 }
 
 /// Cancels an inherited strikethrough on a row-embedded control: a struck
@@ -1380,7 +1396,23 @@ pub(super) fn push_message_elements(
         .flatten();
 
     let mut emote_index = 0usize;
+    // GIFs sit on their own line under the name (Twitch-web style): a
+    // full-width, zero-height break before and after each one forces the
+    // row's flex-wrap onto a new line. `after_gif` defers the trailing break
+    // until real content follows, so a GIF-only message adds no empty line.
+    let mut after_gif = false;
     for (el_idx, element) in elements.iter().enumerate() {
+        if let MessageElement::Text { text, .. } = element
+            && text.trim().is_empty()
+            && (after_gif || matches!(elements.get(el_idx + 1), Some(MessageElement::Gif(_))))
+        {
+            // Whitespace hugging a GIF would just dangle on the GIF's line.
+            first_text = false;
+            continue;
+        }
+        if std::mem::take(&mut after_gif) && !matches!(element, MessageElement::Gif(_)) {
+            tokens.push(line_break());
+        }
         match element {
             MessageElement::Text { text, color } => {
                 let shown = if first_text {
@@ -1471,10 +1503,17 @@ pub(super) fn push_message_elements(
                 tokens.push(wrap.child(child).into_any_element());
             }
             MessageElement::Gif(gif) => {
+                tokens.push(line_break());
+                after_gif = true;
                 let ord = *ordinal;
                 *ordinal += 1;
                 let caption = SharedString::from(format!("{}\nGIPHY GIF", gif.text));
-                let image = gif_image(ctx.ids.emote(emote_index), &gif.url);
+                let image = gif_image(
+                    ctx.ids.emote(emote_index),
+                    &gif.url,
+                    GIF_HEIGHT,
+                    GIF_MAX_WIDTH,
+                );
                 let child: gpui::AnyElement = match ctx.selection {
                     Some(selection) => SelectableImage::new(
                         ctx.ids.token(ord),
@@ -1619,6 +1658,8 @@ pub(super) fn inline_tokens(
                         .child(gif_image(
                             (seed.0, seed.1.wrapping_add(emote_index)),
                             &gif.url,
+                            GIF_PREVIEW_HEIGHT,
+                            GIF_PREVIEW_MAX_WIDTH,
                         ))
                         .into_any_element(),
                 );
