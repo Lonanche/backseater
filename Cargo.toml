@@ -16,7 +16,7 @@ exclude = ["vendor/piratetok-live-rs"]
 
 [workspace.package]
 edition = "2024"
-version = "0.9.6"
+version = "0.9.9"
 license = "MIT"
 rust-version = "1.100"
 

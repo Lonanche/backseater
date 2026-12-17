@@ -3,6 +3,17 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v0.9.9
+
+**TL;DR:** Built-in OBS chat overlays — any tab can now host its own local browser-source overlay with independent platform/bot filters, auto-fade, and live appearance controls.
+
+### New
+
+- **Per-tab OBS chat overlays:** Right-click any tab and open **Overlay settings** to host a local browser-source overlay (`127.0.0.1:38280`) while Backseater is running, with a one-click **Copy OBS URL** button and browser preview.
+- **Dual-PC LAN support:** Turn on **Allow LAN access** in **Settings → Overlay Server** to connect OBS from a second PC on your local network, with configurable port.
+- **Independent overlay filters:** Choose which platforms (Twitch, Kick, YouTube, TikTok) appear on the overlay, hide bots (bot badges + customizable bot username list), hide `!commands`, and optionally hide events — without affecting your in-app chat filters.
+- **Live styling & message lifetime:** Set a max message cap, auto-fade delay, newest-messages-on-top order, OS font picker, font size, emote scale, text/background colors & opacity, badges/platform icons, text outline, and custom CSS — all updating live in OBS with instant delete/ban/timeout sync.
+
 ## v0.9.6
 
 **TL;DR:** Simplified tab settings by removing duplicate chat filter controls so all chat filters live in one place.
