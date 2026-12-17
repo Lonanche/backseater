@@ -212,6 +212,8 @@ impl ChatView {
     }
 
     pub(super) fn render_events_panel(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        /// How far past a one-sub summary to look for its single recipient row.
+        const SINGLE_GIFT_LOOKAHEAD: u64 = 32;
         let font_size = self.font_size;
         let hide_msgs = self.config.hide_sub_messages;
         let collapse = self.config.collapse_gift_subs;
@@ -232,6 +234,20 @@ impl ChatView {
                 };
                 let Some(ev) = model.event_at(seq) else {
                     return div().into_any_element();
+                };
+                // A one-sub "batch" (Twitch sends "gifted 1 sub" + its single
+                // "gifted a sub to Y") reads like a plain gift: show the
+                // recipient's row in the summary's place, not a collapsible
+                // summary hiding one name. Its child follows it closely in the
+                // buffer, so a short forward look suffices.
+                let ev = if collapse && ev.details.gift_count == Some(1) && ev.has_grouped_children
+                {
+                    (seq + 1..seq + 1 + SINGLE_GIFT_LOOKAHEAD)
+                        .filter_map(|s| model.event_at(s))
+                        .find(|e| e.group == Some(seq))
+                        .unwrap_or(ev)
+                } else {
+                    ev
                 };
                 // A mass-gift summary can reveal its recipients: the ones sent
                 // inline on the announcement (Kick) plus the collapsed

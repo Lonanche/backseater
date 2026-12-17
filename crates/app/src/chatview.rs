@@ -820,6 +820,22 @@ impl ChatView {
                 // Filter-passing events append to this view's events panel.
                 // Looked up by stable sequence number: `None` means a burst
                 // already trimmed it past MAX_EVENTS — nothing to show.
+                // A one-sub batch's recipient replaces its summary's text in the
+                // panel (see `render_events_panel`), so re-measure that row.
+                let single_gift_summary = {
+                    let channel = self.channel.read(cx);
+                    channel.event_at(*seq).and_then(|ev| ev.group).filter(|&g| {
+                        channel
+                            .event_at(g)
+                            .is_some_and(|s| s.details.gift_count == Some(1))
+                    })
+                };
+                if let Some(g) = single_gift_summary
+                    && let Some(ix) = self.events_shown.iter().rposition(|&s| s == g)
+                {
+                    self.events_list_state.remeasure_items(ix..ix + 1);
+                    cx.notify();
+                }
                 let (sound, passes) = {
                     let channel = self.channel.read(cx);
                     match channel.event_at(*seq) {
