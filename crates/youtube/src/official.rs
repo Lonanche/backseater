@@ -722,7 +722,7 @@ fn message(
         .then_some(crate::builder::MEMBER_NAME_COLOR);
     let elements = bks_core::mentionize(bks_core::linkify(vec![MessageElement::Text {
         text: text.to_string(),
-        color,
+        color: None,
     }]));
     Some(Message {
         id: id.to_string(),
@@ -933,6 +933,23 @@ mod tests {
             panic!("expected events");
         };
         assert!(matches!(&events[1], ChatEvent::Notice(n) if n == "Mod hid Spammer from the chat"));
+    }
+
+    #[test]
+    fn sponsor_messages_color_author_but_not_body_text() {
+        let mut item = text_item("LCC.2", "@Member", "hello", "2026-11-11T12:00:00Z");
+        item.author_details.as_mut().unwrap().is_chat_sponsor = Some(true);
+        let Converted::Events(events) = convert("@chan", &item, false, None) else {
+            panic!("expected a message");
+        };
+        let ChatEvent::Message(msg) = &events[0] else {
+            panic!("expected a message");
+        };
+        assert_eq!(msg.author.color, Some(crate::builder::MEMBER_NAME_COLOR));
+        assert!(matches!(
+            msg.elements.as_slice(),
+            [MessageElement::Text { text, color: None }] if text == "hello"
+        ));
     }
 
     #[test]

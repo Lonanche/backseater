@@ -79,7 +79,7 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
     let color = author_color(r, &badges);
     let author = build_author(r, author_name, color, badges);
 
-    let mut elements = parse_message_runs(&r["message"], color);
+    let mut elements = parse_message_runs(&r["message"]);
     elements = bks_core::mentionize(bks_core::linkify(elements));
     let raw_text = elements_to_text(&elements);
     let timestamp = parse_timestamp_usec(&str_field(r, "timestampUsec"));
@@ -104,15 +104,19 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
     }))
 }
 
-/// The name color for a renderer's author: YouTube's explicit `authorNameTextColor`,
-/// else the member green when the author carries a membership badge.
+/// The name color for a text-message renderer's author: YouTube's explicit
+/// `authorNameTextColor`, else the member green when the author carries a
+/// membership badge.
 fn author_color(r: &Value, badges: &[AuthorBadge]) -> Option<Color> {
-    author_name_color(r).or_else(|| {
-        badges
-            .iter()
-            .any(|b| b.membership)
-            .then_some(MEMBER_NAME_COLOR)
-    })
+    author_name_color(r).or_else(|| member_color(badges))
+}
+
+/// Member green when the author carries a membership badge.
+fn member_color(badges: &[AuthorBadge]) -> Option<Color> {
+    badges
+        .iter()
+        .any(|b| b.membership)
+        .then_some(MEMBER_NAME_COLOR)
 }
 
 /// Builds an [`Author`] from any live-chat renderer that carries the standard
@@ -150,9 +154,11 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     let timestamp = parse_timestamp_usec(&str_field(r, "timestampUsec"));
     let compact = format!("sent {amount}");
 
-    // The donor's comment, if any, as a chat line under the header. Super Chats
-    // color their name via `authorNameTextColor` (Super Chat tiers have their
-    // own name colors) like a normal message; reuse the same author/element path.
+    // The donor's comment, if any, as a chat line under the header.
+    // `liveChatPaidMessageRenderer.authorNameTextColor` is YouTube's banner
+    // contrast foreground (black `0xb3000000` on cyan/yellow tiers, white on
+    // dark tiers), not a personal username color, so `attached_message` ignores
+    // it and leaves body text uncolored for the active theme.
     let message = if with_body {
         attached_message(r, &author_name, timestamp)
     } else {
@@ -179,9 +185,8 @@ fn attached_message(
     timestamp: chrono::DateTime<chrono::Utc>,
 ) -> Option<Arc<Message>> {
     let badges = author_badges(r);
-    let color = author_color(r, &badges);
-    let elements =
-        bks_core::mentionize(bks_core::linkify(parse_message_runs(&r["message"], color)));
+    let color = member_color(&badges);
+    let elements = bks_core::mentionize(bks_core::linkify(parse_message_runs(&r["message"])));
     if elements.is_empty() {
         return None;
     }
@@ -294,9 +299,10 @@ fn gift_event(r: &Value) -> ParsedItem {
 }
 
 /// Parses a `message`-style value (`{runs:[…]}` or `{simpleText}`) into rendered
-/// elements: text runs stay text; `emoji` runs with a thumbnail become inline
-/// emotes (custom/channel emoji); standard-unicode emoji fall back to their text.
-fn parse_message_runs(value: &Value, text_color: Option<Color>) -> Vec<MessageElement> {
+/// elements: text runs stay uncolored text; `emoji` runs with a thumbnail become
+/// inline emotes (custom/channel emoji); standard-unicode emoji fall back to
+/// their text.
+fn parse_message_runs(value: &Value) -> Vec<MessageElement> {
     let mut elements = Vec::new();
     let mut text_buf = String::new();
 
@@ -304,7 +310,7 @@ fn parse_message_runs(value: &Value, text_color: Option<Color>) -> Vec<MessageEl
         if !buf.is_empty() {
             elements.push(MessageElement::Text {
                 text: std::mem::take(buf),
-                color: text_color,
+                color: None,
             });
         }
     };
@@ -312,7 +318,7 @@ fn parse_message_runs(value: &Value, text_color: Option<Color>) -> Vec<MessageEl
     if let Some(simple) = value.get("simpleText").and_then(Value::as_str) {
         elements.push(MessageElement::Text {
             text: simple.to_string(),
-            color: text_color,
+            color: None,
         });
         return elements;
     }
@@ -898,6 +904,33 @@ mod tests {
     }
 
     #[test]
+    fn super_chat_ignores_banner_text_color_for_body_and_author() {
+        // $5 cyan Super Chats send dark `authorNameTextColor` (0xB3000000) for
+        // YouTube's bright solid header; Backseater renders on its own dark/light
+        // theme so neither body text nor author color should inherit black.
+        let item = serde_json::json!({
+            "liveChatPaidMessageRenderer": {
+                "id": "sc-dark",
+                "authorName": { "simpleText": "Carol" },
+                "authorNameTextColor": 0xB300_0000_u32,
+                "purchaseAmountText": { "simpleText": "$5.00" },
+                "message": { "runs": [{ "text": "great stream" }] }
+            }
+        });
+        match build_item("chan", &item) {
+            ParsedItem::Event { message, .. } => {
+                let msg = message.expect("super chat body should attach a message");
+                assert_eq!(msg.author.color, None);
+                assert!(matches!(
+                    msg.elements.as_slice(),
+                    [MessageElement::Text { text, color: None }] if text == "great stream"
+                ));
+            }
+            _ => panic!("expected event"),
+        }
+    }
+
+    #[test]
     fn member_badge_sets_name_color_and_badge() {
         let item = serde_json::json!({
             "liveChatTextMessageRenderer": {
@@ -916,6 +949,10 @@ mod tests {
         match build_item("chan", &item) {
             ParsedItem::Message(msg) => {
                 assert_eq!(msg.author.color, Some(MEMBER_NAME_COLOR));
+                assert!(matches!(
+                    msg.elements.as_slice(),
+                    [MessageElement::Text { text, color: None }] if text == "yo"
+                ));
                 assert_eq!(msg.author.badges.len(), 1);
                 assert_eq!(msg.author.badges[0].url, "https://x/badge.png");
                 assert_eq!(
@@ -942,6 +979,10 @@ mod tests {
         match build_item("chan", &item) {
             ParsedItem::Message(msg) => {
                 assert_eq!(msg.author.color, Some(Color::rgb(33, 150, 243)));
+                assert!(matches!(
+                    msg.elements.as_slice(),
+                    [MessageElement::Text { text, color: None }] if text == "hi"
+                ));
             }
             _ => panic!("expected message"),
         }
