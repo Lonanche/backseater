@@ -180,11 +180,15 @@ pub(crate) fn render_event_with_palette(
     let content_el = if let Some(don) = donation {
         let donor = actor.unwrap_or("Anonymous");
         let accent_color = accent.unwrap_or_else(|| don.provider.accent_color());
+        let pill_h = (scale.line - 2.0).max(17.0);
+        let pill_font = scale.font;
+        let test_h = (scale.icon * 0.92).round().max(13.0).min(pill_h);
+        let test_font = (scale.small * 0.82).max(9.0);
         h_flex()
             .flex_1()
             .min_w_0()
             .flex_wrap()
-            .items_center()
+            .items_start()
             .gap_1p5()
             .line_height(px(scale.line))
             .child(
@@ -194,34 +198,46 @@ pub(crate) fn render_event_with_palette(
             )
             .child(div().text_color(rgb(p.timestamp)).child("donated"))
             .child(
-                div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(rgb(blend(accent_color, bg, 0.78)))
-                    .border_1()
-                    .border_color(rgb(blend(accent_color, bg, 0.35)))
-                    .text_size(px((scale.font * 0.88).max(11.0)))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(accent_color))
-                    .child(SharedString::from(don.amount.clone())),
+                image_line_box(scale, pill_h).child(
+                    div()
+                        .h(px(pill_h))
+                        .px_1p5()
+                        .pb(px(1.0))
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .bg(rgb(blend(accent_color, bg, 0.78)))
+                        .border_1()
+                        .border_color(rgb(blend(accent_color, bg, 0.35)))
+                        .text_size(px(pill_font))
+                        .line_height(px(pill_font))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(accent_color))
+                        .child(SharedString::from(don.amount.clone())),
+                ),
             )
             .child(
                 div()
-                    .text_size(px(scale.small))
                     .text_color(rgb(p.timestamp))
                     .child(SharedString::from(format!("via {}", don.provider.label()))),
             )
             .when(don.is_test, |r| {
                 r.child(
-                    div()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(chrome_hover)
-                        .text_size(px((scale.small * 0.82).max(9.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.timestamp))
-                        .child("TEST"),
+                    image_line_box(scale, test_h).child(
+                        div()
+                            .h(px(test_h))
+                            .px_1()
+                            .pb(px(1.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .bg(chrome_hover)
+                            .text_size(px(test_font))
+                            .line_height(px(test_font))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.timestamp))
+                            .child("TEST"),
+                    ),
                 )
             })
             .into_any_element()
@@ -242,6 +258,7 @@ pub(crate) fn render_event_with_palette(
         .min_w_0()
         .items_start()
         .gap_2()
+        .line_height(px(scale.line))
         .when_some(time, |row, time| {
             row.child(
                 line_box(scale)
@@ -258,7 +275,6 @@ pub(crate) fn render_event_with_palette(
         .child(content_el);
 
     let donation_msg = donation.and_then(|d| d.message.as_deref());
-    let donation_accent = donation.map(|d| accent.unwrap_or_else(|| d.provider.accent_color()));
 
     v_flex()
         .w_full()
@@ -276,17 +292,13 @@ pub(crate) fn render_event_with_palette(
         .text_size(px(scale.font))
         .child(header)
         .when_some(donation_msg, |col, msg_text| {
-            let bar = donation_accent.unwrap_or(fg);
             col.child(
                 div()
                     .w_full()
                     .min_w_0()
                     .mt_1()
-                    .pl_2()
                     .pr_2()
                     .py_0p5()
-                    .border_l_2()
-                    .border_color(rgb(bar))
                     .text_size(px((scale.font * 0.94).max(12.0)))
                     .line_height(px(scale.line))
                     .child(SharedString::from(msg_text.to_string())),
@@ -316,6 +328,8 @@ fn event_kind_color(kind: EventKind) -> u32 {
         EventKind::Reward => 0x4a90e2,
         EventKind::WatchStreak => 0xffb340,
         EventKind::Announcement => 0x9147ff,
+        EventKind::Unlock => 0xf59e0b,
+        EventKind::Modiversary => 0x00ad03,
         EventKind::Other => 0x8a919e,
     }
 }
@@ -364,19 +378,28 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
     content = if let Some(provider) = ev.details.donation_provider {
         let donor = ev.details.actor.as_deref().unwrap_or("Anonymous");
         let amount = ev.details.donation_amount.as_deref().unwrap_or_default();
-        let amount_pill = div()
-            .ml_1p5()
-            .px_1p5()
-            .rounded_sm()
-            .bg(rgb(blend(accent, p.chat_bg, 0.82)))
-            .border_1()
-            .border_color(rgb(blend(accent, p.chat_bg, 0.40)))
-            .text_size(px((scale.font * 0.86).max(11.0)))
-            .font_weight(FontWeight::BOLD)
-            .text_color(rgb(accent))
-            .child(SharedString::from(amount.to_string()));
+        let pill_h = (scale.line - 2.0).max(17.0);
+        let pill_font = scale.font;
+        let test_h = (scale.icon * 0.92).round().max(13.0).min(pill_h);
+        let test_font = (scale.small * 0.80).max(9.0);
+        let amount_pill = image_line_box(scale, pill_h).ml_1p5().child(
+            div()
+                .h(px(pill_h))
+                .px_1p5()
+                .pb(px(1.0))
+                .rounded_sm()
+                .flex()
+                .items_center()
+                .bg(rgb(blend(accent, p.chat_bg, 0.82)))
+                .border_1()
+                .border_color(rgb(blend(accent, p.chat_bg, 0.40)))
+                .text_size(px(pill_font))
+                .line_height(px(pill_font))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(accent))
+                .child(SharedString::from(amount.to_string())),
+        );
         content
-            .items_center()
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -386,21 +409,26 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
             .child(
                 div()
                     .ml_1p5()
-                    .text_size(px(scale.small))
                     .text_color(rgb(p.timestamp))
                     .child(SharedString::from(provider.label())),
             )
             .when(ev.details.is_test, |r| {
                 r.child(
-                    div()
-                        .ml_1()
-                        .px_1()
-                        .rounded_sm()
-                        .bg(chrome_hover)
-                        .text_size(px((scale.small * 0.80).max(9.0)))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(p.timestamp))
-                        .child("TEST"),
+                    image_line_box(scale, test_h).ml_1().child(
+                        div()
+                            .h(px(test_h))
+                            .px_1()
+                            .pb(px(1.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .bg(chrome_hover)
+                            .text_size(px(test_font))
+                            .line_height(px(test_font))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.timestamp))
+                            .child("TEST"),
+                    ),
                 )
             })
     } else {
@@ -484,8 +512,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 .min_w_0()
                 .mt_1()
                 .mb_1()
-                .pl_2()
-                .pr_2()
+                .px_2()
                 .py_1()
                 .rounded_sm()
                 .border_l_2()
@@ -504,10 +531,12 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
                 .min_w_0()
                 .mt_1()
                 .mb_1()
-                .pr_2()
+                .px_2()
                 .py_1()
                 .rounded_sm()
-                .bg(rgb(blend(accent, p.chat_bg, 0.94)))
+                .border_l_2()
+                .border_color(rgb(accent))
+                .bg(rgb(blend(accent, p.chat_bg, 0.92)))
                 .child(event_message_line(
                     msg,
                     ev.cosmetics,
@@ -533,6 +562,7 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         .gap_1p5()
         .py_0p5()
         .text_size(px(scale.font))
+        .line_height(px(scale.line))
         .child(
             image_line_box(scale, dot)
                 .flex_none()
@@ -542,7 +572,6 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
             row.child(
                 line_box(scale)
                     .flex_none()
-                    .text_size(px(scale.small))
                     .text_color(rgb(p.timestamp))
                     .child(time),
             )
@@ -590,26 +619,27 @@ fn event_message_line(
         author_badge_elements(msg, cosmetics, &ids, scale).1
     };
 
-    let name_display = if msg.is_action {
-        format!("{} ", msg.author.chat_name(msg.platform))
-    } else {
-        format!("{}:", msg.author.chat_name(msg.platform))
-    };
-    let name_click = mention_click.map(|cb| NameClickAction::Mention {
-        cb: cb.clone(),
-        login: SharedString::from(msg.author.login.clone()),
-    });
-
     let mut tokens: Vec<gpui::AnyElement> = Vec::new();
-    tokens.push(name_token(
-        &ctx,
-        &mut ordinal,
-        name_display,
-        name_color,
-        resolved_paint(cosmetics),
-        name_click,
-        None,
-    ));
+    if !compact {
+        let name_display = if msg.is_action {
+            format!("{} ", msg.author.chat_name(msg.platform))
+        } else {
+            format!("{}:", msg.author.chat_name(msg.platform))
+        };
+        let name_click = mention_click.map(|cb| NameClickAction::Mention {
+            cb: cb.clone(),
+            login: SharedString::from(msg.author.login.clone()),
+        });
+        tokens.push(name_token(
+            &ctx,
+            &mut ordinal,
+            name_display,
+            name_color,
+            resolved_paint(cosmetics),
+            name_click,
+            None,
+        ));
+    }
 
     let el_handlers = ElementHandlers {
         mention_click: mention_click.map(|cb| MentionClickAction::Callback(cb.clone())),

@@ -144,13 +144,16 @@ static FONT_DESCENT: AtomicU32 = AtomicU32::new(252);
 static FONT_CAP_HEIGHT: AtomicU32 = AtomicU32::new(700);
 
 /// Publishes the active font's vertical metrics (per-em ratios) for row layout.
+/// `gpui`'s `FontMetrics::descent` is negative on Windows (DirectWrite), while
+/// shaped line layouts report positive descent — take `.abs()` so `FONT_DESCENT`
+/// never saturates to `0` when stored as `u32`.
 /// A missing cap height (not every font carries one) falls back to a typical
 /// 0.7 em.
 pub fn set_font_metrics(ascent: f32, descent: f32, cap_height: f32) {
     let store =
         |slot: &AtomicU32, v: f32| slot.store((v * 1000.0).round() as u32, Ordering::Relaxed);
-    store(&FONT_ASCENT, ascent);
-    store(&FONT_DESCENT, descent);
+    store(&FONT_ASCENT, ascent.abs());
+    store(&FONT_DESCENT, descent.abs());
     store(
         &FONT_CAP_HEIGHT,
         if cap_height > 0.0 { cap_height } else { 0.7 },
@@ -260,8 +263,8 @@ pub(super) fn donation_provider_badge(
 ) -> gpui::Div {
     let slot = px(crate::assets::platform_icon_slot_width(scale.icon));
     let accent = provider.accent_color();
-    let badge_h = (scale.icon * 0.92).round().max(13.0);
-    let badge_font = (scale.small * 0.78).round().max(8.5);
+    let badge_h = (scale.icon * 1.12).round().max(15.0).min(scale.line - 2.0);
+    let badge_font = (scale.font * 0.68).round().max(10.0);
     image_line_box(scale, badge_h)
         .w(slot)
         .justify_center()
@@ -269,6 +272,7 @@ pub(super) fn donation_provider_badge(
             div()
                 .h(px(badge_h))
                 .px(px(3.0))
+                .pb(px(1.0))
                 .rounded_sm()
                 .flex()
                 .items_center()
@@ -277,6 +281,7 @@ pub(super) fn donation_provider_badge(
                 .border_1()
                 .border_color(rgb(blend(accent, p.chat_bg, 0.35)))
                 .text_size(px(badge_font))
+                .line_height(px(badge_font))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(accent))
                 .child(SharedString::from(provider.short_tag())),

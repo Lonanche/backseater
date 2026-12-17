@@ -38,13 +38,17 @@ pub enum EventKind {
     /// A moderator announcement (Twitch `/announce`): the chatter's message
     /// decorated with a highlight color (carried in [`EventDetails::accent`]).
     Announcement,
+    /// Chests, drops, and emote unlocks (e.g. Twitch treasure chests / reward gifts).
+    Unlock,
+    /// A Twitch moderator anniversary (`modiversary` USERNOTICE).
+    Modiversary,
     /// Anything else (rituals, bits-badge tiers, ...).
     Other,
 }
 
 impl EventKind {
     /// Every kind, for building a default "all enabled" checklist.
-    pub const ALL: [EventKind; 9] = [
+    pub const ALL: [EventKind; 11] = [
         EventKind::Sub,
         EventKind::Gift,
         EventKind::Raid,
@@ -53,6 +57,8 @@ impl EventKind {
         EventKind::Reward,
         EventKind::WatchStreak,
         EventKind::Announcement,
+        EventKind::Unlock,
+        EventKind::Modiversary,
         EventKind::Other,
     ];
 
@@ -67,6 +73,8 @@ impl EventKind {
             EventKind::Reward => "Channel points",
             EventKind::WatchStreak => "Watch streaks",
             EventKind::Announcement => "Announcements",
+            EventKind::Unlock => "Chests / Unlocks",
+            EventKind::Modiversary => "Mod anniversaries",
             EventKind::Other => "Other",
         }
     }

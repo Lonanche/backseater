@@ -239,11 +239,13 @@ impl SettingsView {
             )
             .child(
                 h_flex()
+                    .w_full()
                     .items_start()
                     .gap_2()
                     .px_1()
                     .child(
                         gpui_component::Icon::new(IconName::Info)
+                            .flex_none()
                             .size(px(13.))
                             .mt(px(1.))
                             .text_color(cx.theme().muted_foreground),
@@ -251,6 +253,7 @@ impl SettingsView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child(
@@ -677,7 +680,7 @@ impl SettingsView {
                         "Enable the Events panel and use StreamElements' Test Tip or the Test button below to verify.",
                     ),
                 ],
-                "Your StreamElements JWT grants full account access. Never reveal it on stream — Backseater encrypts it in Windows Credential Manager and locks the reveal eye while Streamer Mode is active.",
+                "Your StreamElements JWT grants full access to your StreamElements account (not PayPal or bank accounts). Never reveal it on stream — Backseater encrypts it in Windows Credential Manager and locks the reveal eye while Streamer Mode is active.",
                 "Open StreamElements Channels",
             ),
         };

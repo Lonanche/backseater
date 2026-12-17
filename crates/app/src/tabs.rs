@@ -35,6 +35,8 @@ macro_rules! event_toggles {
             pub reward: bool,
             pub watch_streak: bool,
             pub announcement: bool,
+            pub unlock: bool,
+            pub modiversary: bool,
             pub other: bool,
         }
 
@@ -49,6 +51,8 @@ macro_rules! event_toggles {
                     reward: $default,
                     watch_streak: $default,
                     announcement: $default,
+                    unlock: $default,
+                    modiversary: $default,
                     other: $default,
                 }
             }
@@ -66,6 +70,8 @@ macro_rules! event_toggles {
                     EventKind::Reward => self.reward,
                     EventKind::WatchStreak => self.watch_streak,
                     EventKind::Announcement => self.announcement,
+                    EventKind::Unlock => self.unlock,
+                    EventKind::Modiversary => self.modiversary,
                     EventKind::Other => self.other,
                 }
             }
@@ -81,6 +87,8 @@ macro_rules! event_toggles {
                     EventKind::Reward => &mut self.reward,
                     EventKind::WatchStreak => &mut self.watch_streak,
                     EventKind::Announcement => &mut self.announcement,
+                    EventKind::Unlock => &mut self.unlock,
+                    EventKind::Modiversary => &mut self.modiversary,
                     EventKind::Other => &mut self.other,
                 }
             }

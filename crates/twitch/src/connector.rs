@@ -240,18 +240,30 @@ fn usernotice_event_inner(
         {
             text = formatted;
         }
-    } else if un.event_id() == "modiversary" {
-        // Unlike most USERNOTICEs, the modiversary system text omits the name.
-        // tmi also drops the sender for this unknown event type.
-        if let Some((login, name, _)) = milestone_sender {
+    } else if matches!(un.event(), tmi::msg::user_notice::Event::Unknown) {
+        // For USERNOTICE types tmi doesn't have a dedicated variant for (like
+        // `modiversary`, treasure chests, or emote unlocks), tmi drops the
+        // sender and Twitch's `system-msg` often omits the username. Pull it
+        // from the raw IRC tags so the event is never shown nameless.
+        if details.actor.is_none()
+            && let Some((login, name, _)) = milestone_sender
+        {
             let name = if name.is_empty() {
                 login.to_string()
             } else {
                 tmi::maybe_unescape(name).into_owned()
             };
-            details.actor = Some(name.clone());
-            details.compact = Some(text.trim().to_string());
-            text = format!("{name} {}", text.trim());
+            if !name.is_empty() {
+                let trimmed = text.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                let starts_with_name = lower.starts_with(&name.to_ascii_lowercase())
+                    || (!login.is_empty() && lower.starts_with(&login.to_ascii_lowercase()));
+                details.actor = Some(name.clone());
+                if !starts_with_name {
+                    details.compact = Some(trimmed.to_string());
+                    text = format!("{name} {trimmed}");
+                }
+            }
         }
     }
     Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
@@ -570,8 +582,15 @@ fn tier_suffix(plan: &str) -> &'static str {
 /// bits-badge tiers into `Bits`, and everything else into `Other`.
 fn usernotice_kind(un: &tmi::msg::UserNotice<'_>) -> EventKind {
     use tmi::msg::user_notice::Event;
-    if un.event_id() == "viewermilestone" {
+    let id = un.event_id();
+    if id == "viewermilestone" {
         return EventKind::WatchStreak;
+    }
+    if id == "modiversary" {
+        return EventKind::Modiversary;
+    }
+    if is_unlock_usernotice(id, un.system_message().as_deref()) {
+        return EventKind::Unlock;
     }
     match un.event() {
         Event::SubOrResub(_) => EventKind::Sub,
@@ -583,6 +602,23 @@ fn usernotice_kind(un: &tmi::msg::UserNotice<'_>) -> EventKind {
         Event::Announcement(_) => EventKind::Announcement,
         _ => EventKind::Other,
     }
+}
+
+/// Identifies chest / emote-unlock USERNOTICEs (e.g. Twitch treasure chests,
+/// `rewardgift`, or random emote unlocks) so they can be toggled independently
+/// in the Events panel filter.
+fn is_unlock_usernotice(event_id: &str, system_msg: Option<&str>) -> bool {
+    let id = event_id.to_ascii_lowercase();
+    if id == "rewardgift" || id.contains("chest") || id.contains("unlock") {
+        return true;
+    }
+    if let Some(msg) = system_msg {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("chest") || (lower.contains("unlocked") && lower.contains("emote")) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1026,7 +1062,7 @@ mod tests {
         let Some(ChatEvent::Event(ev)) = usernotice_event_raw(raw) else {
             panic!("expected a modiversary event");
         };
-        assert_eq!(ev.kind, EventKind::Other);
+        assert_eq!(ev.kind, EventKind::Modiversary);
         assert_eq!(ev.text, "ModViewer has been a moderator for 78 months!");
         assert_eq!(ev.details.actor.as_deref(), Some("ModViewer"));
         assert_eq!(
