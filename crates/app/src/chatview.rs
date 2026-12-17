@@ -712,10 +712,11 @@ impl ChatView {
                         && !*historical
                         && !self.pane(pane_kind).list_state.is_following_tail()
                         && !self.filters.is_hidden(m)
-                        && self
-                            .config
-                            .chat_filter(pane_kind)
-                            .matches_message(m, Self::author_extra_roles(m))
+                        && self.config.chat_filter(pane_kind).matches_message(
+                            m,
+                            Self::author_extra_roles(m),
+                            self.filters.is_mentioned(m),
+                        )
                     {
                         let unseen = &self.pane(pane_kind).unseen_messages;
                         unseen.set(unseen.get() + 1);
@@ -1118,6 +1119,16 @@ impl ChatView {
         self.mentions_panel.invalidate();
         self.mentions_list_state.reset(0);
         self.update_search_options(false, cx);
+        for &pane_kind in self.active_panes() {
+            if self.chat_filter(pane_kind).only_mentions {
+                if self.pane(pane_kind).paused {
+                    self.pane_mut(pane_kind).paused_needs_reset = true;
+                } else {
+                    self.resync_pane_to_model(pane_kind, cx);
+                }
+            }
+            self.refresh_log_pane(pane_kind, cx);
+        }
     }
 
     /// Updates the ignore list. The log filters every row against this at render
@@ -1492,11 +1503,19 @@ impl ChatView {
         match found {
             Some((ix, msg)) => {
                 let extra = Self::author_extra_roles(&msg);
+                let mentioned = self.filters.is_mentioned(&msg);
                 let target_pane = if !self.has_split_chat()
-                    || self.config.chat_filter.matches_message(&msg, extra)
+                    || self
+                        .config
+                        .chat_filter
+                        .matches_message(&msg, extra, mentioned)
                 {
                     tabs::ChatPane::Primary
-                } else if self.config.split_chat_filter.matches_message(&msg, extra) {
+                } else if self
+                    .config
+                    .split_chat_filter
+                    .matches_message(&msg, extra, mentioned)
+                {
                     tabs::ChatPane::Split
                 } else {
                     tabs::ChatPane::Primary

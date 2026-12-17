@@ -887,12 +887,18 @@ mod tests {
             serde_json::from_str(r#"{"name":"old","twitch_channel":"ch"}"#).unwrap();
         assert_eq!(legacy.chat_filter, bks_core::ChatFilter::default());
         assert_eq!(legacy.split_chat_filter, bks_core::ChatFilter::default());
+        assert!(!legacy.chat_filter.only_mentions);
+        assert!(!legacy.split_chat_filter.only_mentions);
+        assert!(!legacy.chat_filter.hide_bots);
+        assert!(!legacy.split_chat_filter.hide_bots);
 
         let mut cfg = TabConfig::empty();
         cfg.layout.set_enabled(PanelKind::SplitChat, true);
         cfg.chat_filter.hide_emote_only = true;
         cfg.split_chat_filter.only_moderators = true;
         cfg.split_chat_filter.only_vips = true;
+        cfg.split_chat_filter.only_mentions = true;
+        cfg.split_chat_filter.hide_bots = true;
         let saved = serde_json::to_string(&cfg).unwrap();
         let mut restored: TabConfig = serde_json::from_str(&saved).unwrap();
         restored.layout.sanitize();

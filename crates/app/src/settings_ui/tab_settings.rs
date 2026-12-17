@@ -280,7 +280,7 @@ impl SettingsView {
                     .py_2()
                     .text_size(px(13.))
                     .child(div().text_xs().text_color(muted_fg).child(
-                        "Show only messages from selected roles (leave all unchecked to show everyone).",
+                        "Show only matching messages (leave all unchecked to show all).",
                     ))
                     .child(
                         h_flex()
@@ -310,6 +310,12 @@ impl SettingsView {
                                 "Subscribers",
                                 filter.only_subscribers,
                                 |f, v| f.only_subscribers = v,
+                            ))
+                            .child(role_checkbox(
+                                "mentions",
+                                "Mentions (this chat)",
+                                filter.only_mentions,
+                                |f, v| f.only_mentions = v,
                             )),
                     ),
             )
@@ -326,6 +332,23 @@ impl SettingsView {
                         };
                         let mut next = tab.config.chat_filter(pane);
                         next.hide_emote_only = *val;
+                        app.set_chat_filter(ix, pane, next, cx);
+                    });
+                }),
+            ))
+            .child(card_divider())
+            .child(switch_row(
+                SharedString::from(format!("chat-filter-{pane_ix}-bots")),
+                "Hide bot messages",
+                Some("Hide messages from accounts with a bot badge (Twitch, Kick)."),
+                filter.hide_bots,
+                cx.listener(move |this, val: &bool, _, cx| {
+                    this.with_tab(cx, |app, ix, cx| {
+                        let Some(tab) = app.tabs.get(ix) else {
+                            return;
+                        };
+                        let mut next = tab.config.chat_filter(pane);
+                        next.hide_bots = *val;
                         app.set_chat_filter(ix, pane, next, cx);
                     });
                 }),

@@ -90,11 +90,20 @@ pub fn is_emote_only(msg: &Message) -> bool {
     has_emote
 }
 
+/// Returns `true` when the author carries a platform bot badge (`bot-badge` on
+/// Twitch, `bot` on Kick).
+pub fn is_bot_message(msg: &Message) -> bool {
+    msg.author.badges.iter().any(|badge| {
+        let set_id = badge.id.split('/').next().unwrap_or("");
+        matches!(set_id, "bot-badge" | "bot")
+    })
+}
+
 /// Per-pane message filter persisted in tab configuration.
 ///
-/// Role toggles (`only_*`) act as an allowlist (OR semantics when one or more
-/// are enabled). Content toggles (`hide_emote_only`, `hide_events`) act as
-/// additional exclusions.
+/// Allowlist toggles (`only_*`) act as a union (OR semantics when one or more
+/// are enabled). Content toggles (`hide_emote_only`, `hide_bots`, `hide_events`)
+/// act as additional exclusions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChatFilter {
@@ -102,14 +111,16 @@ pub struct ChatFilter {
     pub only_moderators: bool,
     pub only_vips: bool,
     pub only_subscribers: bool,
+    pub only_mentions: bool,
     pub hide_emote_only: bool,
+    pub hide_bots: bool,
     pub hide_events: bool,
 }
 
 impl ChatFilter {
     /// Whether any filter rule is currently enabled.
     pub fn is_active(&self) -> bool {
-        self.has_role_filter() || self.hide_emote_only || self.hide_events
+        self.has_include_filter() || self.hide_emote_only || self.hide_bots || self.hide_events
     }
 
     /// Whether at least one role allowlist toggle is enabled.
@@ -117,16 +128,33 @@ impl ChatFilter {
         self.only_broadcaster || self.only_moderators || self.only_vips || self.only_subscribers
     }
 
-    /// Whether `msg` passes this filter, given any out-of-band `extra_roles`.
-    pub fn matches_message(&self, msg: &Message, extra_roles: AuthorRoles) -> bool {
-        if self.has_role_filter() {
-            let roles = AuthorRoles::from_badges(&msg.author.badges).merge(extra_roles);
-            let allowed = (self.only_broadcaster && roles.broadcaster)
-                || (self.only_moderators && roles.moderator)
-                || (self.only_vips && roles.vip)
-                || (self.only_subscribers && roles.subscriber);
-            if !allowed {
-                return false;
+    /// Whether at least one allowlist toggle (`only_*`) is enabled.
+    pub fn has_include_filter(&self) -> bool {
+        self.has_role_filter() || self.only_mentions
+    }
+
+    /// Whether `msg` passes this filter, given any out-of-band `extra_roles` and
+    /// whether it matched this active chat's mention terms (`mentioned`).
+    pub fn matches_message(
+        &self,
+        msg: &Message,
+        extra_roles: AuthorRoles,
+        mentioned: bool,
+    ) -> bool {
+        if self.hide_bots && is_bot_message(msg) {
+            return false;
+        }
+        if self.has_include_filter() {
+            let mention_match = self.only_mentions && mentioned;
+            if !mention_match {
+                let roles = AuthorRoles::from_badges(&msg.author.badges).merge(extra_roles);
+                let role_match = (self.only_broadcaster && roles.broadcaster)
+                    || (self.only_moderators && roles.moderator)
+                    || (self.only_vips && roles.vip)
+                    || (self.only_subscribers && roles.subscriber);
+                if !role_match {
+                    return false;
+                }
             }
         }
         !(self.hide_emote_only && is_emote_only(msg))
@@ -143,24 +171,30 @@ impl ChatFilter {
             return None;
         }
         let mut parts = Vec::new();
-        let mut roles = Vec::new();
+        let mut included = Vec::new();
         if self.only_broadcaster {
-            roles.push("Broadcaster");
+            included.push("Broadcaster");
         }
         if self.only_moderators {
-            roles.push("Mods");
+            included.push("Mods");
         }
         if self.only_vips {
-            roles.push("VIPs");
+            included.push("VIPs");
         }
         if self.only_subscribers {
-            roles.push("Subs");
+            included.push("Subs");
         }
-        if !roles.is_empty() {
-            parts.push(roles.join(", "));
+        if self.only_mentions {
+            included.push("Mentions");
+        }
+        if !included.is_empty() {
+            parts.push(included.join(", "));
         }
         if self.hide_emote_only {
             parts.push("No emote-only".to_string());
+        }
+        if self.hide_bots {
+            parts.push("No bots".to_string());
         }
         if self.hide_events {
             parts.push("No events".to_string());
@@ -242,8 +276,8 @@ mod tests {
             vec![],
             vec![MessageElement::Emote(emote("Kappa"))],
         );
-        assert!(filter.matches_message(&plain, AuthorRoles::default()));
-        assert!(filter.matches_message(&emote_only, AuthorRoles::default()));
+        assert!(filter.matches_message(&plain, AuthorRoles::default(), false));
+        assert!(filter.matches_message(&emote_only, AuthorRoles::default(), false));
     }
 
     #[test]
@@ -265,7 +299,7 @@ mod tests {
         ] {
             let m = msg(Platform::Twitch, vec![badge(id)], vec![text("hi")]);
             assert!(
-                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                mod_vip_sub.matches_message(&m, AuthorRoles::default(), false),
                 "{id}"
             );
         }
@@ -274,23 +308,31 @@ mod tests {
             vec![badge("broadcaster/1")],
             vec![text("hi")],
         );
-        assert!(!mod_vip_sub.matches_message(&twitch_broadcaster, AuthorRoles::default()));
+        assert!(!mod_vip_sub.matches_message(&twitch_broadcaster, AuthorRoles::default(), false));
         let broadcaster_filter = ChatFilter {
             only_broadcaster: true,
             ..Default::default()
         };
-        assert!(broadcaster_filter.matches_message(&twitch_broadcaster, AuthorRoles::default()));
+        assert!(broadcaster_filter.matches_message(
+            &twitch_broadcaster,
+            AuthorRoles::default(),
+            false
+        ));
 
         // Kick badges (bare or `subscriber/months`)
         for id in ["moderator", "vip", "subscriber/5", "founder"] {
             let m = msg(Platform::Kick, vec![badge(id)], vec![text("hi")]);
             assert!(
-                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                mod_vip_sub.matches_message(&m, AuthorRoles::default(), false),
                 "{id}"
             );
         }
         let kick_broadcaster = msg(Platform::Kick, vec![badge("broadcaster")], vec![text("hi")]);
-        assert!(broadcaster_filter.matches_message(&kick_broadcaster, AuthorRoles::default()));
+        assert!(broadcaster_filter.matches_message(
+            &kick_broadcaster,
+            AuthorRoles::default(),
+            false
+        ));
 
         // YouTube member badge + out-of-band owner/moderator roles
         let yt_member = msg(
@@ -298,29 +340,31 @@ mod tests {
             vec![badge("member/Member (6 months)")],
             vec![text("hi")],
         );
-        assert!(mod_vip_sub.matches_message(&yt_member, AuthorRoles::default()));
+        assert!(mod_vip_sub.matches_message(&yt_member, AuthorRoles::default(), false));
         let yt_mod = msg(Platform::YouTube, vec![], vec![text("hi")]);
-        assert!(!mod_vip_sub.matches_message(&yt_mod, AuthorRoles::default()));
+        assert!(!mod_vip_sub.matches_message(&yt_mod, AuthorRoles::default(), false));
         assert!(mod_vip_sub.matches_message(
             &yt_mod,
             AuthorRoles {
                 moderator: true,
                 ..Default::default()
-            }
+            },
+            false
         ));
         assert!(broadcaster_filter.matches_message(
             &yt_mod,
             AuthorRoles {
                 broadcaster: true,
                 ..Default::default()
-            }
+            },
+            false
         ));
 
         // TikTok badges
         for id in ["moderator", "subscriber"] {
             let m = msg(Platform::TikTok, vec![badge(id)], vec![text("hi")]);
             assert!(
-                mod_vip_sub.matches_message(&m, AuthorRoles::default()),
+                mod_vip_sub.matches_message(&m, AuthorRoles::default(), false),
                 "{id}"
             );
         }
@@ -329,11 +373,15 @@ mod tests {
             vec![badge("broadcaster")],
             vec![text("hi")],
         );
-        assert!(broadcaster_filter.matches_message(&tiktok_broadcaster, AuthorRoles::default()));
+        assert!(broadcaster_filter.matches_message(
+            &tiktok_broadcaster,
+            AuthorRoles::default(),
+            false
+        ));
 
         // Regular viewer without matching role
         let pleb = msg(Platform::Twitch, vec![badge("turbo/1")], vec![text("hi")]);
-        assert!(!mod_vip_sub.matches_message(&pleb, AuthorRoles::default()));
+        assert!(!mod_vip_sub.matches_message(&pleb, AuthorRoles::default(), false));
     }
 
     #[test]
@@ -414,18 +462,100 @@ mod tests {
     }
 
     #[test]
+    fn mentions_filter_works_alone_with_roles_and_with_emote_exclusion() {
+        let pleb = msg(Platform::Twitch, vec![], vec![text("@streamer hi")]);
+        let mod_msg = msg(Platform::Twitch, vec![badge("moderator/1")], vec![text("hi")]);
+        let mention_emote = msg(
+            Platform::Twitch,
+            vec![],
+            vec![MessageElement::Emote(emote("Kappa"))],
+        );
+
+        let mentions_only = ChatFilter {
+            only_mentions: true,
+            ..Default::default()
+        };
+        assert!(mentions_only.is_active());
+        assert!(mentions_only.has_include_filter());
+        assert!(!mentions_only.has_role_filter());
+        assert!(mentions_only.matches_message(&pleb, AuthorRoles::default(), true));
+        assert!(!mentions_only.matches_message(&pleb, AuthorRoles::default(), false));
+        assert!(!mentions_only.matches_message(&mod_msg, AuthorRoles::default(), false));
+        assert_eq!(mentions_only.summary().as_deref(), Some("Mentions"));
+
+        let mods_or_mentions = ChatFilter {
+            only_moderators: true,
+            only_mentions: true,
+            hide_emote_only: true,
+            ..Default::default()
+        };
+        assert!(mods_or_mentions.matches_message(&pleb, AuthorRoles::default(), true));
+        assert!(mods_or_mentions.matches_message(&mod_msg, AuthorRoles::default(), false));
+        assert!(!mods_or_mentions.matches_message(&pleb, AuthorRoles::default(), false));
+        assert!(!mods_or_mentions.matches_message(&mention_emote, AuthorRoles::default(), true));
+        assert_eq!(
+            mods_or_mentions.summary().as_deref(),
+            Some("Mods, Mentions · No emote-only")
+        );
+    }
+
+    #[test]
+    fn bot_detection_and_hide_bots_cover_twitch_kick_and_mod_bots() {
+        let twitch_bot = msg(
+            Platform::Twitch,
+            vec![badge("moderator/1"), badge("bot-badge/1")],
+            vec![text("!commands")],
+        );
+        let kick_bot = msg(
+            Platform::Kick,
+            vec![badge("moderator"), badge("bot")],
+            vec![text("!uptime")],
+        );
+        let human_mod = msg(Platform::Twitch, vec![badge("moderator/1")], vec![text("hi")]);
+        let plain = msg(Platform::Twitch, vec![badge("turbo/1")], vec![text("hi")]);
+
+        assert!(is_bot_message(&twitch_bot));
+        assert!(is_bot_message(&kick_bot));
+        assert!(!is_bot_message(&human_mod));
+        assert!(!is_bot_message(&plain));
+
+        let hide_bots = ChatFilter {
+            hide_bots: true,
+            ..Default::default()
+        };
+        assert!(hide_bots.is_active());
+        assert!(!hide_bots.matches_message(&twitch_bot, AuthorRoles::default(), true));
+        assert!(!hide_bots.matches_message(&kick_bot, AuthorRoles::default(), false));
+        assert!(hide_bots.matches_message(&human_mod, AuthorRoles::default(), false));
+        assert!(hide_bots.matches_message(&plain, AuthorRoles::default(), false));
+
+        let mods_no_bots = ChatFilter {
+            only_moderators: true,
+            hide_bots: true,
+            ..Default::default()
+        };
+        assert!(!mods_no_bots.matches_message(&twitch_bot, AuthorRoles::default(), false));
+        assert!(!mods_no_bots.matches_message(&kick_bot, AuthorRoles::default(), false));
+        assert!(mods_no_bots.matches_message(&human_mod, AuthorRoles::default(), false));
+        assert!(!mods_no_bots.matches_message(&plain, AuthorRoles::default(), false));
+        assert_eq!(mods_no_bots.summary().as_deref(), Some("Mods · No bots"));
+    }
+
+    #[test]
     fn filter_summary_formats_active_rules() {
         let filter = ChatFilter {
             only_moderators: true,
             only_vips: true,
             only_subscribers: true,
+            only_mentions: true,
             hide_emote_only: true,
+            hide_bots: true,
             hide_events: true,
             only_broadcaster: false,
         };
         assert_eq!(
             filter.summary().as_deref(),
-            Some("Mods, VIPs, Subs · No emote-only · No events")
+            Some("Mods, VIPs, Subs, Mentions · No emote-only · No bots · No events")
         );
         assert!(!filter.allows_non_chat_row());
     }

@@ -1367,3 +1367,161 @@ fn gui_split_chat_close_clears_split_pane(cx: &mut TestAppContext) {
     assert!(app.cx.debug_bounds("chat-row-0-msg1").is_some());
     assert!(app.cx.debug_bounds("chat-row-1-msg1").is_none());
 }
+
+#[gpui::test]
+fn gui_split_chat_mentions_filter_shows_only_active_chat_mentions(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    let msg_with_text = |id: &str, badges: &[&str], text: &str| {
+        let mut msg = role_msg(id, badges, vec![text_el(text)]);
+        Arc::make_mut(&mut msg).raw_text = text.into();
+        msg
+    };
+
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_mentions(bks_core::MentionMatcher::new(["streamer".into()]), cx);
+            view.toggle_split_chat(cx);
+            view.set_chat_filter(
+                tabs::ChatPane::Split,
+                bks_core::ChatFilter {
+                    only_moderators: true,
+                    only_mentions: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+
+        let other_mention = msg_with_text("other-tab-mention", &[], "hey streamer from elsewhere");
+        let mention_store = app.view.read(cx).mention_store.clone();
+        mention_store.update(cx, |store, cx| {
+            store.push(
+                crate::mentions::MentionEntry {
+                    tab_id: 999,
+                    source: "other_channel".into(),
+                    view: app.view.downgrade(),
+                    msg: other_mention,
+                    sound: false,
+                },
+                cx,
+            );
+        });
+
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            for msg in [
+                msg_with_text("pleb", &[], "just chatting"),
+                msg_with_text("mention-here", &[], "hey streamer look"),
+                msg_with_text("mod-msg", &["moderator/1"], "keeping chat clean"),
+                msg_with_text("banana-msg", &[], "hey banana look"),
+            ] {
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(msg)),
+                    cx,
+                );
+            }
+        });
+    });
+    app.draw();
+
+    // Primary pane shows all messages from this chat, never another tab's mention.
+    for sel in [
+        "chat-row-0-pleb",
+        "chat-row-0-mention-here",
+        "chat-row-0-mod-msg",
+        "chat-row-0-banana-msg",
+    ] {
+        assert!(
+            app.cx.debug_bounds(sel).is_some(),
+            "primary pane missing {sel}"
+        );
+    }
+    assert!(app.cx.debug_bounds("chat-row-0-other-tab-mention").is_none());
+
+    // Split pane shows only mods OR active-chat mentions (excluding other tabs).
+    assert!(app.cx.debug_bounds("chat-row-1-mention-here").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-mod-msg").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-pleb").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-banana-msg").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-other-tab-mention").is_none());
+
+    // Restrict split pane to active-chat mentions alone: mod-msg is hidden.
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_chat_filter(
+                tabs::ChatPane::Split,
+                bks_core::ChatFilter {
+                    only_mentions: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-1-mention-here").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-mod-msg").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-banana-msg").is_none());
+
+    // Changing mention terms live re-measures panes filtered by `only_mentions`.
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_mentions(bks_core::MentionMatcher::new(["banana".into()]), cx);
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("chat-row-1-mention-here").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-banana-msg").is_some());
+}
+
+#[gpui::test]
+fn gui_split_chat_hide_bots_filters_twitch_and_kick_bot_badges(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.toggle_split_chat(cx);
+            view.set_chat_filter(
+                tabs::ChatPane::Split,
+                bks_core::ChatFilter {
+                    only_moderators: true,
+                    hide_bots: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+        });
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            let human_mod = role_msg("human-mod", &["moderator/1"], vec![text_el("hello")]);
+            let twitch_bot = role_msg(
+                "twitch-bot",
+                &["moderator/1", "bot-badge/1"],
+                vec![text_el("!commands")],
+            );
+            let mut kick_bot =
+                role_msg("kick-bot", &["moderator", "bot"], vec![text_el("!uptime")]);
+            Arc::make_mut(&mut kick_bot).platform = Platform::Kick;
+            for msg in [human_mod, twitch_bot, kick_bot] {
+                channel.push(
+                    crate::source_hub::DeliveredEvent::live(ChatEvent::Message(msg)),
+                    cx,
+                );
+            }
+        });
+    });
+    app.draw();
+
+    for sel in [
+        "chat-row-0-human-mod",
+        "chat-row-0-twitch-bot",
+        "chat-row-0-kick-bot",
+    ] {
+        assert!(
+            app.cx.debug_bounds(sel).is_some(),
+            "primary pane missing {sel}"
+        );
+    }
+    assert!(app.cx.debug_bounds("chat-row-1-human-mod").is_some());
+    assert!(app.cx.debug_bounds("chat-row-1-twitch-bot").is_none());
+    assert!(app.cx.debug_bounds("chat-row-1-kick-bot").is_none());
+}

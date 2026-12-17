@@ -334,21 +334,30 @@ impl RowFilterCache {
         if let Some(&flags) = self.entries.get(&key) {
             return flags;
         }
-        let hidden = this.filters.is_hidden(msg)
-            || !this
-                .chat_filter(pane)
-                .matches_message(msg, ChatView::author_extra_roles(msg));
-        let flags = if hidden {
+        let flags = if this.filters.is_hidden(msg) {
             CachedFilterFlags {
                 hidden: true,
                 mentioned: false,
                 suppressed: false,
             }
         } else {
-            CachedFilterFlags {
-                hidden: false,
-                mentioned: this.filters.is_mentioned(msg),
-                suppressed: this.filters.is_suppressed(msg),
+            let mentioned = this.filters.is_mentioned(msg);
+            if !this.chat_filter(pane).matches_message(
+                msg,
+                ChatView::author_extra_roles(msg),
+                mentioned,
+            ) {
+                CachedFilterFlags {
+                    hidden: true,
+                    mentioned: false,
+                    suppressed: false,
+                }
+            } else {
+                CachedFilterFlags {
+                    hidden: false,
+                    mentioned,
+                    suppressed: this.filters.is_suppressed(msg),
+                }
             }
         };
         self.entries.insert(key, flags);

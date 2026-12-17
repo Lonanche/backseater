@@ -678,13 +678,13 @@ impl ChatView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from("Show only from")),
+                            .child(SharedString::from("Show only")),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from("Leave all unchecked for everyone")),
+                            .child(SharedString::from("Leave all unchecked to show all")),
                     ),
             )
             .child(
@@ -716,6 +716,14 @@ impl ChatView {
                         |f, v| {
                             f.only_subscribers = v;
                         },
+                    ))
+                    .child(checkbox(
+                        "mentions",
+                        "Mentions (this chat)",
+                        filter.only_mentions,
+                        |f, v| {
+                            f.only_mentions = v;
+                        },
                     )),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border))
@@ -735,6 +743,14 @@ impl ChatView {
                         filter.hide_emote_only,
                         |f, v| {
                             f.hide_emote_only = v;
+                        },
+                    ))
+                    .child(checkbox(
+                        "bots",
+                        "Bot messages",
+                        filter.hide_bots,
+                        |f, v| {
+                            f.hide_bots = v;
                         },
                     ))
                     .child(checkbox(

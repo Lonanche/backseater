@@ -19,7 +19,7 @@ mod text;
 mod time;
 
 pub use bounded::{BoundedMap, BoundedSet};
-pub use chat_filter::{AuthorRoles, ChatFilter, is_emote_only};
+pub use chat_filter::{AuthorRoles, ChatFilter, is_bot_message, is_emote_only};
 pub use emote::{Emote, EmoteTooltip};
 pub use ignore::IgnoreList;
 pub use links::{linkify, mentionize};
