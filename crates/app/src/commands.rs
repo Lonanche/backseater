@@ -621,10 +621,9 @@ pub enum ImplicitTarget {
 /// (`implicit_target`, `supported_on`, `twitch_scopes_for_template`) goes
 /// through it so they can't gate the same command differently.
 fn def_for(name: &str) -> Option<&'static CommandDef> {
-    let name = name.to_lowercase();
-    COMMANDS
-        .iter()
-        .find(|c| c.name == name || c.aliases.contains(&name.as_str()))
+    COMMANDS.iter().find(|c| {
+        c.name.eq_ignore_ascii_case(name) || c.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+    })
 }
 
 /// What a mod-button template does on YouTube when that differs from its

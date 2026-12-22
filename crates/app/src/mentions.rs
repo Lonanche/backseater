@@ -4,7 +4,7 @@
 //! Each row carries a "#channel" tag; clicking a row emits [`ActivateTab`],
 //! which the app maps back to the source tab and selects it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use bks_core::Message;
 use gpui::prelude::*;
@@ -42,6 +42,9 @@ pub struct MentionEntry {
 #[derive(Default)]
 pub struct MentionStore {
     entries: VecDeque<(u64, MentionEntry)>,
+    /// Non-empty message ids currently retained in `entries`, nested by
+    /// platform so `push` deduplicates in O(1) with a borrowed `&str` lookup.
+    seen_ids: HashMap<bks_core::Platform, HashSet<String>>,
     next_seq: u64,
     generation: u64,
 }
@@ -66,9 +69,9 @@ impl MentionStore {
         // row, can't be deduped, so it always passes.)
         if !entry.msg.id.is_empty()
             && self
-                .entries
-                .iter()
-                .any(|(_, e)| e.msg.platform == entry.msg.platform && e.msg.id == entry.msg.id)
+                .seen_ids
+                .get(&entry.msg.platform)
+                .is_some_and(|ids| ids.contains(entry.msg.id.as_str()))
         {
             return;
         }
@@ -82,11 +85,21 @@ impl MentionStore {
         let body = format!("{}: {}", entry.msg.author.display_name, entry.msg.raw_text);
         let title = format!("Mention in #{}", entry.source);
         crate::toast::notify(crate::settings::ToastKind::Mention, &title, &body);
+        if !entry.msg.id.is_empty() {
+            self.seen_ids
+                .entry(entry.msg.platform)
+                .or_default()
+                .insert(entry.msg.id.clone());
+        }
         self.entries.push_back((self.next_seq, entry));
         self.next_seq += 1;
         self.generation += 1;
-        if self.entries.len() > MAX_MENTIONS {
-            self.entries.pop_front();
+        if self.entries.len() > MAX_MENTIONS
+            && let Some((_, dropped)) = self.entries.pop_front()
+            && !dropped.msg.id.is_empty()
+            && let Some(ids) = self.seen_ids.get_mut(&dropped.msg.platform)
+        {
+            ids.remove(dropped.msg.id.as_str());
         }
         cx.notify();
     }
@@ -110,7 +123,16 @@ impl MentionStore {
     /// Drops a closed tab's mentions so the feed doesn't offer dead jumps.
     pub fn remove_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let before = self.entries.len();
-        self.entries.retain(|(_, e)| e.tab_id != tab_id);
+        self.entries.retain(|(_, e)| {
+            let keep = e.tab_id != tab_id;
+            if !keep
+                && !e.msg.id.is_empty()
+                && let Some(ids) = self.seen_ids.get_mut(&e.msg.platform)
+            {
+                ids.remove(e.msg.id.as_str());
+            }
+            keep
+        });
         if self.entries.len() != before {
             self.generation += 1;
             cx.notify();

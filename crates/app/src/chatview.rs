@@ -134,7 +134,7 @@ pub(crate) struct ChatView {
     input: Entity<InputState>,
     /// The last placeholder pushed onto the input ("Send a message to …"), so
     /// render only calls `set_placeholder` (which notifies) on a real change.
-    input_placeholder: String,
+    input_placeholder: std::borrow::Cow<'static, str>,
     /// The shared connection handle (send/moderation), cloned from the model.
     controller: Controller,
     config: TabConfig,
@@ -168,6 +168,10 @@ pub(crate) struct ChatView {
     /// Mass-gift summary rows (by event seq) the user expanded in the events
     /// panel to see the recipient list. Session-only, per view.
     expanded_gifts: std::collections::HashSet<u64>,
+    /// Cached joined recipient strings for expanded mass-gift summary rows
+    /// (keyed by summary event seq), invalidated when new children arrive,
+    /// events trim/group, or collapse settings change.
+    expanded_gift_names: std::cell::RefCell<HashMap<u64, String>>,
     /// Per-platform status-bar viewer-count animation: when a fresh count lands,
     /// the shown number counts up/down to it (Twitch-style) instead of snapping.
     /// Presentation-only, so it lives on the view (popouts animate their own).
@@ -218,6 +222,13 @@ pub(crate) struct ChatView {
     /// the pointer position at grab time, so each move applies a delta. `None`
     /// when not resizing.
     layout_drag: Option<LayoutDrag>,
+    /// Whether an active or recent divider drag mutated layout shares that have
+    /// not yet been emitted via [`LayoutChanged`].
+    layout_drag_dirty: bool,
+    /// Debounced [`LayoutChanged`] emitter for divider drags (cancelled and
+    /// flushed immediately on drag-end, or fires after a short pause if the
+    /// pointer releases outside the window).
+    layout_drag_emit: Option<gpui::Task<()>>,
     /// The layout grid's last-prepainted bounds (written by a measuring `canvas`
     /// inside it), so divider drags can convert pointer deltas to share
     /// fractions of the real panel area.
@@ -246,6 +257,10 @@ pub(crate) struct ChatView {
     /// next render snaps the corresponding list to its newest row. `Thread` for
     /// the panel, `Reply` for the composer's chain — cleared once applied.
     scroll_to_newest: ScrollToNewest,
+    /// Bounded retry counter per [`ScrollTarget`] (`[Panel, ReplyChain]`) so
+    /// [`open_at_bottom`](Self::open_at_bottom) cannot spin `cx.notify()` if a
+    /// scroll container remains 0-height.
+    scroll_to_newest_attempts: [u8; 2],
     /// Whether the emote picker panel is open (toggled by its input-bar button).
     picker_open: bool,
     #[cfg(test)]
@@ -451,7 +466,7 @@ impl ChatView {
             panes: [primary, split],
             view_rows_generation,
             input,
-            input_placeholder: String::new(),
+            input_placeholder: std::borrow::Cow::Borrowed(""),
             controller,
             config,
             font_size,
@@ -463,6 +478,7 @@ impl ChatView {
             filter_generation: 0,
             dismissed_pins: std::collections::HashSet::new(),
             expanded_gifts: std::collections::HashSet::new(),
+            expanded_gift_names: std::cell::RefCell::new(HashMap::new()),
             viewer_anims: HashMap::new(),
             viewer_anim_tick_pending: false,
             usercard: child_window::ChildWindowSlot::default(),
@@ -479,6 +495,8 @@ impl ChatView {
             thread_cache: std::cell::RefCell::new(None),
             mentions_panel: filtered::FilteredMessages::default(),
             layout_drag: None,
+            layout_drag_dirty: false,
+            layout_drag_emit: None,
             grid_bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
             events_list_state,
             events_shown,
@@ -488,6 +506,7 @@ impl ChatView {
             thread_scroll: gpui::ScrollHandle::new(),
             reply_chain_scroll: gpui::ScrollHandle::new(),
             scroll_to_newest: ScrollToNewest::default(),
+            scroll_to_newest_attempts: [0, 0],
             picker_open: false,
             #[cfg(test)]
             picker_refresh_count: 0,
@@ -691,6 +710,7 @@ impl ChatView {
                             // new row — re-measure the old last row so the band's
                             // height can't linger in the cache.
                             if *index > 0 {
+                                let today = self.pane(pane_kind).log_view.read(cx).today;
                                 let stale_band = self
                                     .channel
                                     .read(cx)
@@ -699,7 +719,7 @@ impl ChatView {
                                     .take(*index)
                                     .rev()
                                     .find_map(log::row_date)
-                                    .is_some_and(|d| d < chrono::Local::now().date_naive());
+                                    .is_some_and(|d| d < today);
                                 if stale_band {
                                     self.pane(pane_kind)
                                         .list_state
@@ -822,14 +842,19 @@ impl ChatView {
                 // already trimmed it past MAX_EVENTS — nothing to show.
                 // A one-sub batch's recipient replaces its summary's text in the
                 // panel (see `render_events_panel`), so re-measure that row.
-                let single_gift_summary = {
+                let (grouped_parent, single_gift_summary) = {
                     let channel = self.channel.read(cx);
-                    channel.event_at(*seq).and_then(|ev| ev.group).filter(|&g| {
+                    let parent = channel.event_at(*seq).and_then(|ev| ev.group);
+                    let single = parent.filter(|&g| {
                         channel
                             .event_at(g)
                             .is_some_and(|s| s.details.gift_count == Some(1))
-                    })
+                    });
+                    (parent, single)
                 };
+                if let Some(parent_seq) = grouped_parent {
+                    self.expanded_gift_names.borrow_mut().remove(&parent_seq);
+                }
                 if let Some(g) = single_gift_summary
                     && let Some(ix) = self.events_shown.iter().rposition(|&s| s == g)
                 {
@@ -876,6 +901,7 @@ impl ChatView {
                 if !self.config.collapse_gift_subs || seqs.is_empty() {
                     return;
                 }
+                self.expanded_gift_names.borrow_mut().clear();
                 // Remove retroactively-grouped child rows from `events_shown`
                 // in reverse index order so earlier splice indices stay valid.
                 let mut removed = false;
@@ -897,6 +923,7 @@ impl ChatView {
                     self.events_list_state.splice(0..1, 0);
                 }
                 self.expanded_gifts.retain(|&seq| seq >= base);
+                self.expanded_gift_names.borrow_mut().clear();
             }
             ChannelEvent::RowsChanged(change) => {
                 self.queue_row_remeasure(change.clone(), cx);
@@ -1083,6 +1110,8 @@ impl ChatView {
                 .unwrap_or(bks_core::Platform::Twitch);
         }
         *self.thread_cache.borrow_mut() = None;
+        self.expanded_gifts.clear();
+        self.expanded_gift_names.borrow_mut().clear();
         self._channel_sub = cx.subscribe(&channel, Self::on_channel_event);
         self.channel_key = key;
         self.channel = channel;
@@ -1276,12 +1305,14 @@ impl ChatView {
 
     /// The latest live status for `platform`, for the tab strip's hover tooltip.
     /// `None` until the first poll for that platform lands.
+    #[allow(dead_code)]
     pub(crate) fn live_status(&self, platform: bks_core::Platform, cx: &App) -> Option<LiveInfo> {
         self.channel.read(cx).live_status.get(&platform).cloned()
     }
 
     /// The latest concurrent viewer count for `platform` (status bar + tooltip),
     /// `None` until a count lands or while offline.
+    #[allow(dead_code)]
     pub(crate) fn viewer_count(&self, platform: bks_core::Platform, cx: &App) -> Option<u64> {
         self.channel.read(cx).viewer_counts.get(&platform).copied()
     }
@@ -1429,6 +1460,28 @@ impl ChatView {
         self.update_search_options(false, cx);
     }
 
+    /// Lightweight re-measure for live divider drags: only re-measures active
+    /// virtualized lists in place without resetting scroll/follow state,
+    /// invalidating filtered caches, unpausing hover-paused panes, or touching
+    /// child windows like Search/UserCard/ViewerList.
+    pub(super) fn remeasure_panels_only(&self, cx: &mut Context<Self>) {
+        for &pane in self.active_panes() {
+            self.pane(pane).list_state.remeasure();
+        }
+        if self.config.layout.contains(tabs::PanelKind::Events) {
+            self.events_list_state.remeasure();
+        }
+        if self.config.layout.contains(tabs::PanelKind::Mentions) {
+            if self.config.mentions_all_tabs {
+                self.mentions_feed.remeasure();
+            } else {
+                self.mentions_list_state.remeasure();
+            }
+        }
+        self.refresh_log(cx);
+        cx.notify();
+    }
+
     /// Re-measures every row after a preference changes its layout.
     pub(crate) fn remeasure(&mut self, cx: &mut Context<Self>) {
         self.refresh_panel_styles(cx);
@@ -1446,7 +1499,6 @@ impl ChatView {
         if let Some(card) = self.usercard.view() {
             card.update(cx, |_, cx| cx.notify());
         }
-        self.update_search_options(true, cx);
         self.refresh_log(cx);
         cx.notify();
     }
@@ -1478,6 +1530,7 @@ impl ChatView {
         self.config.events_only = events_only;
         self.config.hide_sub_messages = hide_sub_messages;
         self.config.collapse_gift_subs = collapse_gift_subs;
+        self.expanded_gift_names.borrow_mut().clear();
         self.rebuild_events_shown(cx);
         // "Events only" adds/removes rows from the main log: re-measure.
         self.remeasure(cx);
@@ -1733,11 +1786,14 @@ impl Render for ChatView {
         // message to Twitch + Kick"), guarded so the (notifying) setter only
         // runs on a real change (send-target cycle, login flip).
         let placeholder = self.composer_placeholder();
-        if placeholder != self.input_placeholder {
-            self.input_placeholder = placeholder.clone();
-            self.input.update(cx, |state, cx| {
-                state.set_placeholder(placeholder, window, cx)
-            });
+        if placeholder.as_ref() != self.input_placeholder.as_ref() {
+            let next: SharedString = match &placeholder {
+                std::borrow::Cow::Borrowed(s) => SharedString::new_static(s),
+                std::borrow::Cow::Owned(s) => SharedString::from(s.clone()),
+            };
+            self.input_placeholder = placeholder;
+            self.input
+                .update(cx, |state, cx| state.set_placeholder(next, window, cx));
         }
 
         let emote_popup_overlay = self.render_emote_popup(window, cx);

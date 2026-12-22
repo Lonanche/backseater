@@ -137,10 +137,12 @@ async fn cached<T: Clone, F: std::future::Future<Output = T>>(
     cache_cell(cache, key).get_or_init(fetch).await.clone()
 }
 
-/// A shared pending cell coalesces the same user across channels. The permit
-/// covers the entire resolution, including paint/badge lookups. Transient
-/// HTTP/GraphQL errors return `Err(())` so `OnceCell::get_or_try_init` leaves
-/// the slot uncached for retry on the next sighting.
+/// A shared pending cell coalesces the same user across channels. Global
+/// `FETCHES` permits are acquired ONLY around actual HTTP calls (never while
+/// awaiting another task's `OnceCell`), so waiting chatters never hold permits
+/// idle. Transient HTTP/GraphQL errors return `Err(())` so
+/// `OnceCell::get_or_try_init` leaves the slot uncached for retry on the next
+/// sighting.
 pub async fn resolve(twitch_id: &str) -> Cosmetics {
     if !enabled() || twitch_id.is_empty() {
         return Cosmetics::default();
@@ -149,14 +151,16 @@ pub async fn resolve(twitch_id: &str) -> Cosmetics {
     let cache = USERS.get_or_init(|| Mutex::new(TimedCache::new(4096)));
     cache_cell(cache, twitch_id)
         .get_or_try_init(|| async {
-            let _permit = FETCHES.acquire().await.map_err(|_| ())?;
-            // Disabling while queued cancels initialization, so re-enabling can retry.
-            if !enabled() {
-                return Err(());
-            }
-            let style = fetch_user_style(twitch_id).await.map_err(|err| {
-                tracing::debug!("7tv user style lookup failed for {twitch_id}: {err:#}");
-            })?;
+            let style = {
+                let _permit = FETCHES.acquire().await.map_err(|_| ())?;
+                // Disabling while queued cancels initialization, so re-enabling can retry.
+                if !enabled() {
+                    return Err(());
+                }
+                fetch_user_style(twitch_id).await.map_err(|err| {
+                    tracing::debug!("7tv user style lookup failed for {twitch_id}: {err:#}");
+                })?
+            };
             resolve_style_cosmetics(style).await
         })
         .await
@@ -166,6 +170,13 @@ pub async fn resolve(twitch_id: &str) -> Cosmetics {
 
 async fn resolve_style_cosmetics(style: UserStyle) -> Result<Cosmetics, ()> {
     resolve_style_cosmetics_with(paint_cache(), badge_cache(), style, |ids| async move {
+        let _permit = FETCHES
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("7tv cosmetics semaphore closed"))?;
+        if !enabled() {
+            anyhow::bail!("7tv cosmetics disabled");
+        }
         let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
         fetch_cosmetics_batch(&refs).await
     })
@@ -318,7 +329,7 @@ where
 
 /// The GraphQL cosmetics query: supports resolving 1 or more cosmetic ObjectIDs
 /// (`[paint_id, badge_id]`) in a single request.
-const COSMETICS_QUERY: &str = r#"query($id:[ObjectID!]){cosmetics(list:$id){paints{id name color function angle repeat stops{at color}gradients{function angle repeat stops{at color}}}badges{id name tooltip host{url files{name format}}}}}"#;
+const COSMETICS_QUERY: &str = r#"query($id:[ObjectID!]){cosmetics(list:$id){paints{id name color function angle stops{at color}gradients{function angle stops{at color}}}badges{id name tooltip host{url files{name format}}}}}"#;
 
 async fn fetch_cosmetics_batch(ids: &[&str]) -> anyhow::Result<GqlCosmetics> {
     let body = serde_json::json!({
@@ -428,28 +439,28 @@ fn parse_paint(raw: RawPaint) -> Option<NamePaint> {
     // legacy top-level fields.
     let (function, angle, stops) = match raw.gradients.into_iter().next() {
         Some(g) if !g.stops.is_empty() => (g.function, g.angle, g.stops),
-        _ => (raw.function.clone(), raw.angle, raw.stops),
+        _ => (raw.function, raw.angle, raw.stops),
     };
-    let function = function.unwrap_or_default().to_ascii_uppercase();
+    let function = function.as_deref().unwrap_or("");
     let parsed_stops = parse_stops(&stops);
 
-    let kind = match function.as_str() {
-        "LINEAR_GRADIENT" if !parsed_stops.is_empty() => PaintKind::Linear {
+    let kind = if function.eq_ignore_ascii_case("LINEAR_GRADIENT") && !parsed_stops.is_empty() {
+        PaintKind::Linear {
             angle: angle as f32,
             stops: parsed_stops,
-        },
-        "RADIAL_GRADIENT" if !parsed_stops.is_empty() => PaintKind::Radial {
-            stops: parsed_stops,
-        },
-        _ => {
-            // URL/solid/unknown: use the flat color if present, else the first
-            // gradient stop's color, else give up.
-            let color = raw
-                .color
-                .map(rgba_to_rgb)
-                .or_else(|| parsed_stops.first().map(|s| s.color))?;
-            PaintKind::Solid(color)
         }
+    } else if function.eq_ignore_ascii_case("RADIAL_GRADIENT") && !parsed_stops.is_empty() {
+        PaintKind::Radial {
+            stops: parsed_stops,
+        }
+    } else {
+        // URL/solid/unknown: use the flat color if present, else the first
+        // gradient stop's color, else give up.
+        let color = raw
+            .color
+            .map(rgba_to_rgb)
+            .or_else(|| parsed_stops.first().map(|s| s.color))?;
+        PaintKind::Solid(color)
     };
     Some(NamePaint {
         name: raw.name,

@@ -170,9 +170,26 @@ pub(super) fn row_date(row: &Row) -> Option<chrono::NaiveDate> {
 }
 
 /// The divider band's label ("Wednesday, July 16, 2026") — one formatter so the
-/// leading dividers and the trailing band can never drift apart.
-fn day_label(date: chrono::NaiveDate) -> String {
-    date.format("%A, %B %-d, %Y").to_string()
+/// leading dividers and the trailing band can never drift apart. Cached per
+/// `NaiveDate` so visible day dividers reuse a `SharedString` without
+/// re-formatting on every frame.
+fn day_label(date: chrono::NaiveDate) -> SharedString {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<chrono::NaiveDate, SharedString>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(label) = cache.get(&date) {
+            return label.clone();
+        }
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        let label = SharedString::from(date.format("%A, %B %-d, %Y").to_string());
+        cache.insert(date, label.clone());
+        label
+    })
 }
 
 /// The day-divider label for the row at `ix`, when it's the first row of a new
@@ -189,7 +206,7 @@ fn day_divider_label(
     ix: usize,
     row: &Row,
     today: chrono::NaiveDate,
-) -> Option<String> {
+) -> Option<SharedString> {
     let date = row_date(row)?;
     let prev = model.rows.iter().take(ix).rev().find_map(row_date);
     is_new_day(prev, date, today).then(|| day_label(date))
@@ -228,7 +245,7 @@ pub(super) fn trailing_day_label(
     model: &ChannelModel,
     item_count: usize,
     today: chrono::NaiveDate,
-) -> Option<String> {
+) -> Option<SharedString> {
     let last = model
         .rows
         .iter()
@@ -370,7 +387,7 @@ pub(super) struct LogView {
     pane: crate::tabs::ChatPane,
     /// The local date this view was created — the reference "today" for the
     /// trailing new-day band (see [`trailing_day_label`]).
-    today: chrono::NaiveDate,
+    pub(super) today: chrono::NaiveDate,
     /// Per-row filter evaluation cache, keyed by message pointer + timestamp and
     /// invalidated whenever `ChatView::filter_generation` changes.
     filter_cache: std::rc::Rc<std::cell::RefCell<RowFilterCache>>,
@@ -517,7 +534,7 @@ impl Render for LogView {
             // A divider-only stand-in for rows that render nothing themselves:
             // without it, hiding the day's first (or last) row would hide the
             // day band(s).
-            let divider_only = |divider: &Option<String>, trailing: &Option<String>| {
+            let divider_only = |divider: &Option<SharedString>, trailing: &Option<SharedString>| {
                 if divider.is_none() && trailing.is_none() {
                     return div().into_any_element();
                 }
@@ -545,10 +562,11 @@ impl Render for LogView {
             // a fading translucent overlay strength in [0,1], applied over the
             // row's base tint in the wrapper below.
             let mut flash: Option<f32> = None;
-            // Set (to the message id) on rows that must track pointer hover for
-            // the "On hover" mod-button mode; the wrapper below then carries an
-            // `on_hover` listener that shows/hides the strip via the view.
-            let mut hover_track: Option<SharedString> = None;
+            // Set (to the message id + stable hover element key) on rows that
+            // must track pointer hover for the "On hover" mod-button mode; the
+            // wrapper below then carries an `on_hover` listener that shows/hides
+            // the strip via the view.
+            let mut hover_track: Option<(SharedString, u64)> = None;
             // Message rows open the message menu on right-click.
             let mut row_menu: Option<(Platform, SharedString)> = None;
             let mut row_debug_id: Option<String> = None;
@@ -598,7 +616,23 @@ impl Render for LogView {
                             crate::settings::ModButtonMode::Always => true,
                             crate::settings::ModButtonMode::Hover => {
                                 can_moderate && {
-                                    hover_track = Some(msg_id.clone());
+                                    let hover_key = {
+                                        use std::hash::{Hash, Hasher};
+                                        let mut h =
+                                            std::collections::hash_map::DefaultHasher::new();
+                                        if msg.id.is_empty() {
+                                            (
+                                                pane_ix,
+                                                msg.platform,
+                                                std::sync::Arc::as_ptr(msg) as usize,
+                                            )
+                                                .hash(&mut h);
+                                        } else {
+                                            (pane_ix, msg.platform, msg.id.as_str()).hash(&mut h);
+                                        }
+                                        h.finish()
+                                    };
+                                    hover_track = Some((msg_id.clone(), hover_key));
                                     this.pane(pane).hover_strip_row.as_deref()
                                         == Some(msg.id.as_str())
                                 }
@@ -854,10 +888,10 @@ impl Render for LogView {
             // Leaving one row and entering another fires leave-then-enter in
             // hitbox order; the guards keep the pair from clobbering each other.
             match hover_track {
-                Some(msg_id) => {
+                Some((msg_id, hover_key)) => {
                     let entity = render_entity.clone();
                     wrapper
-                        .id(("mod-hover", pane_ix * 1_000_000 + ix))
+                        .id(("mod-hover", hover_key))
                         .on_hover(move |hovered, _window, cx| {
                             entity.update(cx, |this, cx| {
                                 let cur = this.pane(pane).hover_strip_row.as_deref();
@@ -919,8 +953,11 @@ impl Render for LogView {
                     host_down.update(cx, |this, cx| {
                         this.pane(pane).focus.focus(window, cx);
                     });
+                    let had_selection = sel_down.has_selection();
                     sel_down.start(ev.position);
-                    cx.notify();
+                    if had_selection {
+                        cx.notify();
+                    }
                 }),
             )
             .on_mouse_move(
@@ -1173,5 +1210,17 @@ mod tests {
         // A backlog reaching into yesterday gets a header; today's chat doesn't.
         assert!(is_new_day(None, d(15), d(16)));
         assert!(!is_new_day(None, d(16), d(16)));
+    }
+
+    #[test]
+    fn day_label_caches_formatted_shared_string_per_date() {
+        // Use a >23-byte date label so SharedString uses heap storage and
+        // pointer equality proves cache reuse rather than inline stack SSO.
+        let long_date = NaiveDate::from_ymd_opt(2026, 9, 16).unwrap();
+        let a = super::day_label(long_date);
+        let b = super::day_label(long_date);
+        assert_eq!(a.as_ref(), "Wednesday, September 16, 2026");
+        assert_eq!(a, b);
+        assert_eq!(a.as_ptr(), b.as_ptr());
     }
 }

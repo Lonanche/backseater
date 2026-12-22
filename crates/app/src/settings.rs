@@ -896,11 +896,6 @@ pub fn chat_modes_placement() -> ChatModesPlacement {
     snapshot().chat_modes_placement
 }
 
-/// Whether message timestamps show in the chat log (persisted, process-wide).
-pub fn show_timestamps_chat() -> bool {
-    snapshot().show_timestamps_chat
-}
-
 /// Whether timestamps show on the events panel's rows (persisted, process-wide).
 pub fn show_timestamps_events() -> bool {
     snapshot().show_timestamps_events

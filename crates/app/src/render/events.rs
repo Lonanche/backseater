@@ -13,13 +13,13 @@ use super::tokens::{
     ElementHandlers, HIGHLIGHT_INSET, MentionClick, MentionClickAction, NameClickAction, RenderCtx,
     RowIds, Scale, author_badge_elements, donation_provider_badge, format_local_hhmm,
     image_line_box, inline_link, line_box, name_token, platform_badge, push_message_elements,
-    resolved_paint, source_badge, split_words, stable_id,
+    resolved_paint, source_badge, split_words_iter, stable_id,
 };
 
 /// Extracts the clickable name from an event word, or `None` if the word isn't
 /// a name to open a usercard for. A word is clickable when it's an `@mention` or
 /// when it (stripped of surrounding punctuation) equals the event's `actor`.
-fn event_name_login(word: &str, actor: Option<&str>) -> Option<String> {
+fn event_name_login<'a>(word: &'a str, actor: Option<&str>) -> Option<&'a str> {
     let core = word
         .trim_matches(|c: char| !(c.is_alphanumeric() || c == '_'))
         .trim_start_matches('@');
@@ -28,7 +28,7 @@ fn event_name_login(word: &str, actor: Option<&str>) -> Option<String> {
     }
     let is_mention = word.trim_start().starts_with('@');
     let is_actor = actor.is_some_and(|a| a.eq_ignore_ascii_case(core));
-    (is_mention || is_actor).then(|| core.to_string())
+    (is_mention || is_actor).then_some(core)
 }
 
 /// Fast-path check matching `bks_core::linkify`'s trigger prefixes so plain
@@ -47,25 +47,27 @@ fn push_event_words(
     mention_click: Option<&MentionClick>,
     p: Palette,
 ) {
-    for word in split_words(text) {
+    for word in split_words_iter(text) {
         let base = div().when(muted, |d| d.text_color(rgb(p.timestamp)));
-        let token = match (mention_click, event_name_login(word, actor)) {
-            (Some(cb), Some(login)) => {
-                let cb = cb.clone();
-                base.id(("event-name", row_id.wrapping_add(tokens.len() as u64)))
-                    .when(muted, |d| d.text_color(rgb(p.link)))
-                    .cursor_pointer()
-                    .hover(|s| s.underline())
-                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        cb(&login, window, cx);
-                    })
+        let token =
+            match mention_click.and_then(|cb| event_name_login(word, actor).map(|l| (cb, l))) {
+                Some((cb, login)) => {
+                    let cb = cb.clone();
+                    let login = login.to_string();
+                    base.id(("event-name", row_id.wrapping_add(tokens.len() as u64)))
+                        .when(muted, |d| d.text_color(rgb(p.link)))
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                            cb(&login, window, cx);
+                        })
+                        .child(SharedString::from(word.to_string()))
+                        .into_any_element()
+                }
+                None => base
                     .child(SharedString::from(word.to_string()))
-                    .into_any_element()
-            }
-            _ => base
-                .child(SharedString::from(word.to_string()))
-                .into_any_element(),
-        };
+                    .into_any_element(),
+            };
         tokens.push(token);
     }
 }
@@ -269,8 +271,7 @@ pub(crate) fn render_event_with_palette(
         })
         .child(badge.mr_1())
         .children(
-            source
-                .map(|_| source_badge(shared_source.as_deref(), &format!("ev-{row_id}"), scale, p)),
+            source.map(|_| source_badge(shared_source.as_ref(), ("ev-source", row_id), scale, p)),
         )
         .child(content_el);
 
@@ -591,9 +592,10 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
             .mr_1(),
         )
         .children(
-            ev.details.source.as_ref().map(|_| {
-                source_badge(shared_source.as_deref(), &format!("evc-{row_id}"), scale, p)
-            }),
+            ev.details
+                .source
+                .as_ref()
+                .map(|_| source_badge(shared_source.as_ref(), ("evc-source", row_id), scale, p)),
         )
         .child(body)
 }
@@ -629,13 +631,12 @@ fn event_message_line(
         author_badge_elements(msg, cosmetics, &ids, scale).1
     };
 
-    let mut tokens: Vec<gpui::AnyElement> = Vec::new();
+    let mut tokens: Vec<gpui::AnyElement> = Vec::with_capacity(msg.elements.len() + 2);
     if !compact {
-        let name_display = if msg.is_action {
-            format!("{} ", msg.author.chat_name(msg.platform))
-        } else {
-            format!("{}:", msg.author.chat_name(msg.platform))
-        };
+        let chat_name = msg.author.chat_name(msg.platform);
+        let mut name_display = String::with_capacity(chat_name.len() + 1);
+        name_display.push_str(&chat_name);
+        name_display.push(if msg.is_action { ' ' } else { ':' });
         let name_click = mention_click.map(|cb| NameClickAction::Mention {
             cb: cb.clone(),
             login: SharedString::from(msg.author.login.clone()),
@@ -689,17 +690,14 @@ mod tests {
 
     #[test]
     fn event_name_login_matches_actor_and_mentions() {
+        assert_eq!(event_name_login("alice", Some("alice")), Some("alice"));
         assert_eq!(
-            event_name_login("alice", Some("alice")).as_deref(),
-            Some("alice")
-        );
-        assert_eq!(
-            event_name_login("Alice", Some("alice")).as_deref(),
+            event_name_login("Alice", Some("alice")),
             Some("Alice"),
             "case-insensitive actor match keeps the display casing"
         );
-        assert_eq!(event_name_login("@bob", None).as_deref(), Some("bob"));
-        assert_eq!(event_name_login("@bob,", None).as_deref(), Some("bob"));
+        assert_eq!(event_name_login("@bob", None), Some("bob"));
+        assert_eq!(event_name_login("@bob,", None), Some("bob"));
         assert_eq!(event_name_login("redeemed", Some("alice")), None);
         assert_eq!(event_name_login("(500", Some("alice")), None);
         assert_eq!(event_name_login("·", None), None);

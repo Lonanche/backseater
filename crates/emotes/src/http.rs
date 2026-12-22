@@ -34,13 +34,23 @@ const MAX_CACHE_ENTRIES: usize = 512;
 /// Upper bound on tracked per-URL invalidation epochs so long sessions stay bounded.
 const MAX_EPOCH_ENTRIES: usize = 1024;
 
-/// Payload stored atomically per URL: the emote list plus optional 7TV
-/// channel metadata so emotes and EventAPI metadata share one TTL, one capacity
-/// cap, and one invalidation epoch (preventing split-brain cache hits).
-#[derive(Clone, Default)]
+/// Payload stored atomically per URL: the shared `Arc`-interned emote slice
+/// plus optional 7TV channel metadata so cache hits and coalesced waiters are
+/// O(1) refcount bumps instead of deep-cloning thousands of `Emote`s, and
+/// emotes + EventAPI metadata share one TTL, capacity cap, and invalidation epoch.
+#[derive(Clone)]
 pub(crate) struct CachedPayload {
-    pub(crate) emotes: Vec<Emote>,
+    pub(crate) emotes: Arc<[Arc<Emote>]>,
     pub(crate) meta: Option<SeventvChannelMeta>,
+}
+
+impl Default for CachedPayload {
+    fn default() -> Self {
+        Self {
+            emotes: Arc::from([]),
+            meta: None,
+        }
+    }
 }
 
 /// A cached fetch: the payload plus when it was stored (for TTL).
@@ -150,7 +160,7 @@ pub(crate) fn cache_get_payload(url: &str) -> Option<CachedPayload> {
 
 /// Returns the cached emotes for `url` if still within [`CACHE_TTL`].
 #[cfg(test)]
-pub(crate) fn cache_get(url: &str) -> Option<Vec<Emote>> {
+pub(crate) fn cache_get(url: &str) -> Option<Arc<[Arc<Emote>]>> {
     cache_get_payload(url).map(|p| p.emotes)
 }
 
@@ -166,7 +176,7 @@ pub(crate) fn cache_put(url: &str, emotes: &[Emote]) {
     cache_put_payload(
         url,
         CachedPayload {
-            emotes: emotes.to_vec(),
+            emotes: emotes.iter().cloned().map(Arc::new).collect(),
             meta: None,
         },
     );
@@ -249,11 +259,11 @@ where
             }
             let epoch = cache_epoch(url);
             let payload = match fetch().await? {
-                FetchOutcome::NotFound => CachedPayload {
-                    emotes: Vec::new(),
-                    meta: None,
+                FetchOutcome::NotFound => CachedPayload::default(),
+                FetchOutcome::Loaded { emotes, meta } => CachedPayload {
+                    emotes: emotes.into_iter().map(Arc::new).collect(),
+                    meta,
                 },
-                FetchOutcome::Loaded { emotes, meta } => CachedPayload { emotes, meta },
             };
             cache_put_if_epoch(url, &payload, epoch);
             Ok(payload)
@@ -267,16 +277,23 @@ where
 /// requests for the same `url`, else GET `url`, optionally treat a 404 as an
 /// empty set (`not_found_is_empty` — a channel with no account on the provider),
 /// parse the JSON body, `map` it to emotes, and cache the result (an empty set
-/// caches too, so a 404 isn't retried).
-pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
+/// caches too, so a 404 isn't retried). Returns an `Arc<[Arc<Emote>]>` so hits
+/// and coalesced waiters are O(1) refcount bumps.
+pub(crate) async fn fetch_cached_shared<Resp: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     not_found_is_empty: bool,
     map: impl FnOnce(Resp) -> Vec<Emote>,
-) -> anyhow::Result<Vec<Emote>> {
+) -> anyhow::Result<Arc<[Arc<Emote>]>> {
     let payload =
         fetch_cached_payload(client, url, not_found_is_empty, |body| (map(body), None)).await?;
     Ok(payload.emotes)
+}
+
+/// Convenience wrapper cloning emotes out of [`fetch_cached_shared`] for
+/// callers that require owned `Vec<Emote>`.
+pub(crate) fn clone_emotes(shared: &[Arc<Emote>]) -> Vec<Emote> {
+    shared.iter().map(|e| (**e).clone()).collect()
 }
 
 /// Same as [`fetch_cached`], but also caches and returns optional
@@ -546,7 +563,7 @@ mod tests {
         let t2 = t0 + Duration::from_secs(2);
 
         let payload = |id: &str, url: &str| CachedPayload {
-            emotes: vec![test_emote(id)],
+            emotes: Arc::from([Arc::new(test_emote(id))]),
             meta: Some(SeventvChannelMeta {
                 emote_set_id: Some(format!("set_{id}")),
                 emote_set_name: Some(format!("Set {id}")),

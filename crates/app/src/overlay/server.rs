@@ -207,8 +207,32 @@ async fn controller_loop(
     }
 }
 
+const LAN_IP_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+struct CachedLanIp {
+    at: std::time::Instant,
+    ip: Option<IpAddr>,
+}
+
 /// Detects the machine's primary LAN IPv4/IPv6 address without sending network traffic.
+/// Results are cached briefly so UI render paths avoid repeated UDP socket syscalls.
 pub fn detect_lan_ip() -> Option<IpAddr> {
+    static CACHE: OnceLock<std::sync::Mutex<Option<CachedLanIp>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if let Some(cached) = *guard
+        && now.saturating_duration_since(cached.at) < LAN_IP_CACHE_TTL
+    {
+        return cached.ip;
+    }
+    let ip = probe_lan_ip();
+    *guard = Some(CachedLanIp { at: now, ip });
+    ip
+}
+
+fn probe_lan_ip() -> Option<IpAddr> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
@@ -219,52 +243,128 @@ pub fn detect_lan_ip() -> Option<IpAddr> {
     }
 }
 
+/// Replays already-read HTTP upgrade bytes to `tokio_tungstenite` before
+/// delegating all subsequent I/O directly to the underlying `TcpStream`,
+/// eliminating both the 16 KiB `peek` buffer and its 5ms sleep-poll loop.
+struct PrefixedStream {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: TcpStream,
+}
+
+impl PrefixedStream {
+    fn new(prefix: Vec<u8>, inner: TcpStream) -> Self {
+        Self {
+            prefix,
+            pos: 0,
+            inner,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for PrefixedStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.pos < self.prefix.len() {
+            let remaining = &self.prefix[self.pos..];
+            let to_copy = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..to_copy]);
+            self.pos += to_copy;
+            if self.pos == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.pos = 0;
+            }
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for PrefixedStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 async fn handle_connection(
-    stream: TcpStream,
+    mut stream: TcpStream,
     cfg: ServerConfig,
     hub: Arc<OverlayHub>,
     shutdown: watch::Receiver<bool>,
 ) {
-    match peek_is_websocket(&stream).await {
-        Ok(Some(true)) => handle_websocket(stream, cfg, hub, shutdown).await,
-        Ok(Some(false)) => handle_http(stream, cfg, hub).await,
-        Ok(None) | Err(_) => {}
+    let Some((buf, header_end)) = read_http_head(&mut stream).await else {
+        return;
+    };
+    if is_websocket_upgrade(&buf[..header_end]) {
+        handle_websocket(PrefixedStream::new(buf, stream), cfg, hub, shutdown).await;
+    } else {
+        let raw = String::from_utf8_lossy(&buf[..header_end]);
+        handle_http(stream, &raw, cfg, hub).await;
     }
 }
 
-async fn peek_is_websocket(stream: &TcpStream) -> std::io::Result<Option<bool>> {
-    let mut buf = vec![0u8; MAX_HEADER_BYTES];
+fn is_websocket_upgrade(header_bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(header_bytes);
+    text.lines().any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+        })
+    })
+}
+
+/// Event-driven single-pass HTTP header reader (small 1 KiB stack scratch,
+/// growing only as needed up to [`MAX_HEADER_BYTES`], no sleep-polling).
+/// Returns `(all_bytes_read, header_end_index)` once `\r\n\r\n` arrives.
+async fn read_http_head(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
     let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Ok(None);
+        if remaining.is_zero() || buf.len() >= MAX_HEADER_BYTES {
+            return None;
         }
-        let Ok(res) = tokio::time::timeout(remaining, stream.peek(&mut buf)).await else {
-            return Ok(None);
-        };
-        let n = res?;
+        let n = tokio::time::timeout(remaining, stream.read(&mut tmp))
+            .await
+            .ok()?
+            .ok()?;
         if n == 0 {
-            return Ok(None);
+            return None;
         }
-        let slice = &buf[..n];
-        if slice.windows(4).any(|w| w == b"\r\n\r\n") || n == MAX_HEADER_BYTES {
-            let text = String::from_utf8_lossy(slice);
-            let is_ws = text.lines().any(|line| {
-                line.split_once(':').is_some_and(|(k, v)| {
-                    k.trim().eq_ignore_ascii_case("upgrade")
-                        && v.trim().eq_ignore_ascii_case("websocket")
-                })
-            });
-            return Ok(Some(is_ws));
+        let scan_start = buf.len().saturating_sub(3);
+        let take = n.min(MAX_HEADER_BYTES - buf.len());
+        buf.extend_from_slice(&tmp[..take]);
+        if let Some(rel) = buf[scan_start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let header_end = scan_start + rel + 4;
+            return Some((buf, header_end));
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
 #[allow(clippy::result_large_err)]
 async fn handle_websocket(
-    stream: TcpStream,
+    stream: PrefixedStream,
     cfg: ServerConfig,
     hub: Arc<OverlayHub>,
     mut shutdown: watch::Receiver<bool>,
@@ -377,10 +477,7 @@ fn ws_error(status: StatusCode, body: &str) -> ErrorResponse {
         .expect("valid error response")
 }
 
-async fn handle_http(mut stream: TcpStream, cfg: ServerConfig, hub: Arc<OverlayHub>) {
-    let Some(raw) = read_http_headers(&mut stream).await else {
-        return;
-    };
+async fn handle_http(mut stream: TcpStream, raw: &str, cfg: ServerConfig, hub: Arc<OverlayHub>) {
     let mut lines = raw.lines();
     let Some(request_line) = lines.next() else {
         return;
@@ -480,31 +577,6 @@ async fn handle_http(mut stream: TcpStream, cfg: ServerConfig, hub: Arc<OverlayH
         false,
     )
     .await;
-}
-
-async fn read_http_headers(stream: &mut TcpStream) -> Option<String> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-    let deadline = tokio::time::Instant::now() + HEADER_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || buf.len() >= MAX_HEADER_BYTES {
-            return None;
-        }
-        let n = tokio::time::timeout(remaining, stream.read(&mut tmp))
-            .await
-            .ok()?
-            .ok()?;
-        if n == 0 {
-            break;
-        }
-        let take = n.min(MAX_HEADER_BYTES - buf.len());
-        buf.extend_from_slice(&tmp[..take]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-    }
-    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 async fn write_response(

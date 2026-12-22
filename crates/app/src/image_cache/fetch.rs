@@ -19,7 +19,7 @@ use gpui::{ImageCacheError, RenderImage};
 use super::decode::{
     MAX_IMAGE_BYTES, decode_frames, decode_poster, decode_semaphore, poster_decode_semaphore,
 };
-use super::disk::{read_cached_bytes, touch, write_cache_file_atomic};
+use super::disk::{maybe_prune_after_write, read_cached_bytes, touch, write_cache_file_atomic};
 
 /// Max concurrent image downloads. Opening the picker renders hundreds of emotes
 /// at once; without a cap every uncached one fires an HTTP GET simultaneously and
@@ -128,7 +128,7 @@ async fn fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     read_response_bytes(resp).await
 }
 
-async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Vec<u8>> {
+async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Arc<Vec<u8>>> {
     if let Some(path) = cache.clone() {
         let url_owned = url.to_string();
         let disk_hit = tokio::task::spawn_blocking(move || -> Option<Vec<u8>> {
@@ -151,19 +151,23 @@ async fn read_image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<V
         .ok()
         .flatten();
         if let Some(bytes) = disk_hit {
-            return Ok(bytes);
+            return Ok(Arc::new(bytes));
         }
     }
-    let bytes = fetch_bytes(url).await?;
+    let bytes = Arc::new(fetch_bytes(url).await?);
     if let Some(path) = cache {
-        let bytes_for_disk = bytes.clone();
+        let bytes_for_disk = Arc::clone(&bytes);
         let url_owned = url.to_string();
-        if let Ok(Err(err)) =
-            tokio::task::spawn_blocking(move || write_cache_file_atomic(&path, &bytes_for_disk))
-                .await
-        {
-            tracing::warn!("image: disk write failed for {url_owned}: {err:#}");
-        }
+        // Write to disk detached in parallel with decode (sharing the Arc buffer
+        // without cloning up to 8 MiB of compressed bytes).
+        tokio::task::spawn_blocking(move || {
+            match write_cache_file_atomic(&path, &bytes_for_disk) {
+                Ok(()) => maybe_prune_after_write(bytes_for_disk.len() as u64),
+                Err(err) => {
+                    tracing::warn!("image: disk write failed for {url_owned}: {err:#}");
+                }
+            }
+        });
     }
     Ok(bytes)
 }
@@ -188,7 +192,6 @@ async fn image_bytes(url: &str, cache: Option<PathBuf>) -> anyhow::Result<Arc<Ve
             let task: ByteFuture = async move {
                 read_image_bytes(&url, cache)
                     .await
-                    .map(Arc::new)
                     .map_err(|err| Arc::<str>::from(format!("{err:#}")))
             }
             .boxed();

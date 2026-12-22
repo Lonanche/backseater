@@ -11,10 +11,11 @@ mod broadcast;
 mod emotes;
 mod moderation;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 
 use anyhow::{Context, anyhow};
+use bks_core::BoundedMap;
 use serde::Deserialize;
 
 pub use activities::{
@@ -36,11 +37,11 @@ pub struct Helix {
     access_token: String,
     /// The logged-in user's id — the `moderator_id` for moderation calls.
     pub(super) moderator_id: String,
-    /// Resolved login → numeric id, cached because ids never change and every
-    /// moderation/pin action re-resolves the (fixed) broadcaster login — without
-    /// this each action paid an extra `/users` round trip. Sync mutex: never
-    /// held across an await.
-    user_ids: std::sync::Mutex<HashMap<String, String>>,
+    /// Resolved login → numeric id, cached (FIFO-bounded) because ids never
+    /// change and every moderation/pin action re-resolves the (fixed)
+    /// broadcaster login — without this each action paid an extra `/users`
+    /// round trip. Sync mutex: never held across an await.
+    user_ids: std::sync::Mutex<BoundedMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +111,8 @@ pub struct Chatters {
     pub chatters: Vec<Chatter>,
 }
 
+const MAX_USER_ID_CACHE: usize = 4096;
+
 impl Helix {
     pub fn new(client_id: String, access_token: String, moderator_id: String) -> Self {
         Self {
@@ -117,7 +120,7 @@ impl Helix {
             client_id,
             access_token,
             moderator_id,
-            user_ids: std::sync::Mutex::new(HashMap::new()),
+            user_ids: std::sync::Mutex::new(BoundedMap::new(MAX_USER_ID_CACHE)),
         }
     }
 

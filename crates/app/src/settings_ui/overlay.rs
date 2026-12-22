@@ -734,7 +734,7 @@ impl SettingsView {
 
     pub(super) fn overlay_server_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let srv = &self.settings.overlay_server;
-        let detected_ip = crate::overlay::detect_lan_ip();
+        let detected_ip = self.detected_lan_ip;
         let status_text = match &self.overlay_status {
             crate::overlay::ServerStatus::Stopped => {
                 "Stopped — starts automatically when any tab enables its overlay.".to_string()

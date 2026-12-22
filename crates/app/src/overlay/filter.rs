@@ -3,35 +3,85 @@
 //! Overlay filtering is intentionally simple and completely independent from the
 //! tab's own chat filters, ignore lists, and mention settings.
 
+use std::collections::HashSet;
+
 use bks_core::{Message, Platform, is_bot_message};
 
-use crate::tabs::OverlayConfig;
+use crate::tabs::{OverlayConfig, OverlayPlatforms};
 
-/// Returns `true` if `msg` passes the overlay's platform, bot, and `!command` filters.
-pub fn allows_message(msg: &Message, cfg: &OverlayConfig) -> bool {
-    if !cfg.platforms.enabled(msg.platform) {
-        return false;
+/// Pre-compiled overlay filter with `bot_names` normalized into a `HashSet`
+/// so per-message checks run in O(1) without trimming/scanning on every line.
+#[derive(Clone, Debug)]
+pub struct OverlayFilter {
+    platforms: OverlayPlatforms,
+    hide_bots: bool,
+    bot_names: HashSet<String>,
+    hide_commands: bool,
+    hide_events: bool,
+}
+
+impl OverlayFilter {
+    pub fn from_config(cfg: &OverlayConfig) -> Self {
+        let bot_names = cfg
+            .bot_names
+            .iter()
+            .map(|entry| entry.trim())
+            .filter(|bot| !bot.is_empty())
+            .map(|bot| bot.to_ascii_lowercase())
+            .collect();
+        Self {
+            platforms: cfg.platforms,
+            hide_bots: cfg.hide_bots,
+            bot_names,
+            hide_commands: cfg.hide_commands,
+            hide_events: cfg.hide_events,
+        }
     }
-    if cfg.hide_bots {
-        if is_bot_message(msg) {
+
+    /// Returns `true` if `msg` passes the overlay's platform, bot, and `!command` filters.
+    pub fn allows_message(&self, msg: &Message) -> bool {
+        if !self.platforms.enabled(msg.platform) {
             return false;
         }
-        if !cfg.bot_names.is_empty() {
-            let matches_bot = cfg.bot_names.iter().any(|entry| {
-                let bot = entry.trim();
-                !bot.is_empty()
-                    && (msg.author.login.eq_ignore_ascii_case(bot)
-                        || msg.author.display_name.eq_ignore_ascii_case(bot))
-            });
-            if matches_bot {
+        if self.hide_bots {
+            if is_bot_message(msg) {
+                return false;
+            }
+            if !self.bot_names.is_empty()
+                && (contains_ascii_ci(&self.bot_names, &msg.author.login)
+                    || contains_ascii_ci(&self.bot_names, &msg.author.display_name))
+            {
                 return false;
             }
         }
+        !(self.hide_commands && msg.raw_text.trim_start().starts_with('!'))
     }
-    !(cfg.hide_commands && msg.raw_text.trim_start().starts_with('!'))
+
+    /// Returns `true` if public channel events (subs, gifts, raids, donations) are shown for `platform`.
+    pub fn allows_event(&self, platform: Platform) -> bool {
+        !self.hide_events && self.platforms.enabled(platform)
+    }
+}
+
+fn contains_ascii_ci(set: &HashSet<String>, value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        set.contains(&value.to_ascii_lowercase())
+    } else {
+        set.contains(value)
+    }
+}
+
+/// Returns `true` if `msg` passes the overlay's platform, bot, and `!command` filters.
+#[allow(dead_code)]
+pub fn allows_message(msg: &Message, cfg: &OverlayConfig) -> bool {
+    OverlayFilter::from_config(cfg).allows_message(msg)
 }
 
 /// Returns `true` if public channel events (subs, gifts, raids, donations) are shown for `platform`.
+#[allow(dead_code)]
 pub fn allows_event(platform: Platform, cfg: &OverlayConfig) -> bool {
     !cfg.hide_events && cfg.platforms.enabled(platform)
 }

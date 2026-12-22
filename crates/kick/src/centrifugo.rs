@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{WebSocketStream, tungstenite::Message as WsMessage};
@@ -111,7 +112,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             .await?;
         loop {
             let reply = match session.next_reply_until(None).await? {
-                Reply::Value(v) => v,
+                Reply::Message(msg) => msg,
                 Reply::ServerPing => {
                     session.send_server_pong().await?;
                     continue;
@@ -125,15 +126,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
                 Reply::Timeout => unreachable!("no caller deadline"),
             };
-            if reply_id(&reply) != Some(id) {
+            if reply.id != Some(id) {
                 continue;
             }
-            if let Some(error) = reply.get("error") {
+            if let Some(error) = reply.error {
                 anyhow::bail!("Kick realtime refused the connection: {error}");
             }
-            let connect = reply.get("connect").cloned().unwrap_or_default();
+            let connect = reply.connect.unwrap_or_default();
             if fixed_silence.is_none()
-                && let Some(ping_secs) = connect.get("ping").and_then(Value::as_u64)
+                && let Some(ping_secs) = connect.ping
                 && ping_secs > 0
             {
                 // Allow 2 missed server pings + 10s grace, never below SILENCE.
@@ -142,11 +143,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 session.silence = negotiated.max(SILENCE);
                 session.silence_deadline = tokio::time::Instant::now() + session.silence;
             }
-            let expires = connect.get("expires").and_then(Value::as_bool) == Some(true);
-            let ttl = connect
-                .get("ttl")
-                .and_then(Value::as_u64)
-                .filter(|_| expires);
+            let ttl = connect.ttl.filter(|_| connect.expires);
             return Ok((session, Connected { ttl }));
         }
     }
@@ -189,7 +186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     ) -> anyhow::Result<MultiEvent> {
         loop {
             match self.next_reply_until(deadline).await? {
-                Reply::Value(message) => match self.handle_multi(message)? {
+                Reply::Message(message) => match self.handle_multi(*message)? {
                     MultiInternal::Frame(frame) => return Ok(MultiEvent::Frame(frame)),
                     MultiInternal::Subscribed(ch) => return Ok(MultiEvent::Subscribed(ch)),
                     MultiInternal::Unsubscribed(ch) => return Ok(MultiEvent::Unsubscribed(ch)),
@@ -206,14 +203,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
     }
 
-    fn handle_multi(&mut self, message: Value) -> anyhow::Result<MultiInternal> {
-        if let Some(id) = reply_id(&message) {
+    fn handle_multi(&mut self, message: CentrifugoMessage) -> anyhow::Result<MultiInternal> {
+        if let Some(id) = message.id {
             let channel = self.subscribing.remove(&id);
             let was_refresh = self.refreshing == Some(id);
             if was_refresh {
                 self.refreshing = None;
             }
-            if let Some(error) = message.get("error") {
+            if let Some(error) = message.error {
                 match channel {
                     Some(channel) => {
                         return Ok(MultiInternal::SubscribeFailed {
@@ -229,49 +226,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 }
             } else if let Some(channel) = channel {
                 return Ok(MultiInternal::Subscribed(channel));
-            } else if was_refresh && let Some(refresh) = message.get("refresh") {
-                let expires = refresh.get("expires").and_then(Value::as_bool) == Some(true);
-                if let Some(ttl) = refresh
-                    .get("ttl")
-                    .and_then(Value::as_u64)
-                    .filter(|_| expires)
-                {
-                    self.refreshed_ttl = Some(Duration::from_secs(ttl));
-                }
+            } else if was_refresh
+                && let Some(refresh) = message.refresh
+                && let Some(ttl) = refresh.ttl.filter(|_| refresh.expires)
+            {
+                self.refreshed_ttl = Some(Duration::from_secs(ttl));
             }
             return Ok(MultiInternal::None);
         }
-        let Some(push) = message.get("push") else {
+        let Some(push) = message.push else {
             return Ok(MultiInternal::None);
         };
-        if let Some(disconnect) = push.get("disconnect") {
+        if let Some(disconnect) = push.disconnect {
             anyhow::bail!("Kick realtime disconnected: {disconnect}");
         }
-        let channel = push
-            .get("channel")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if push.get("unsub").is_some() {
-            if let Some(ch) = channel {
+        if push.unsub.is_some() {
+            if let Some(ch) = push.channel {
                 return Ok(MultiInternal::Unsubscribed(ch));
             }
             return Ok(MultiInternal::None);
         }
-        let Some(data) = push.get("pub").and_then(|p| p.get("data")) else {
+        let Some(data) = push.publication.and_then(|p| p.data) else {
             return Ok(MultiInternal::None);
         };
-        let Some(event) = data.get("event").and_then(Value::as_str) else {
+        let Some(event) = data.event else {
             return Ok(MultiInternal::None);
         };
-        let data = match data.get("data") {
-            Some(Value::String(data)) => data.clone(),
-            Some(data) => data.to_string(),
-            None => String::new(),
-        };
+        let payload = data.data.map_or_else(String::new, |field| field.0);
         Ok(MultiInternal::Frame(PusherFrame {
-            event: event.to_owned(),
-            channel,
-            data,
+            event,
+            channel: push.channel,
+            data: payload,
         }))
     }
 
@@ -317,13 +302,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     ) -> anyhow::Result<Reply> {
         loop {
             if let Some(line) = self.lines.pop_front() {
-                let Ok(value) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                if value.as_object().is_some_and(|o| o.is_empty()) {
-                    return Ok(Reply::ServerPing);
+                if let Some(reply) = parse_reply_line(&line) {
+                    return Ok(reply);
                 }
-                return Ok(Reply::Value(value));
+                continue;
             }
             // Any frame counts, pings included: a quiet chat can go minutes
             // without an event while the socket is healthy.
@@ -342,11 +324,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 return Ok(Reply::Closed);
             };
             match frame.context("Kick realtime websocket error")? {
-                WsMessage::Text(text) => self.lines.extend(
-                    text.split('\n')
-                        .filter(|line| !line.trim().is_empty())
-                        .map(str::to_owned),
-                ),
+                WsMessage::Text(text) => {
+                    if !text.contains('\n') {
+                        if let Some(reply) = parse_reply_line(&text) {
+                            return Ok(reply);
+                        }
+                    } else {
+                        self.lines.extend(
+                            text.split('\n')
+                                .filter(|line| !line.trim().is_empty())
+                                .map(str::to_owned),
+                        );
+                    }
+                }
                 WsMessage::Ping(data) => return Ok(Reply::WsPing(data)),
                 WsMessage::Close(Some(close)) => {
                     anyhow::bail!("Kick realtime closed ({}): {}", close.code, close.reason);
@@ -383,11 +373,148 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 }
 
 enum Reply {
-    Value(Value),
+    Message(Box<CentrifugoMessage>),
     ServerPing,
     WsPing(tokio_tungstenite::tungstenite::Bytes),
     Closed,
     Timeout,
+}
+
+#[derive(Deserialize)]
+struct CentrifugoMessage {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    error: Option<Value>,
+    #[serde(default)]
+    connect: Option<ConnectReply>,
+    #[serde(default)]
+    refresh: Option<RefreshReply>,
+    #[serde(default)]
+    push: Option<PushMessage>,
+}
+
+#[derive(Default, Deserialize)]
+struct ConnectReply {
+    #[serde(default)]
+    ping: Option<u64>,
+    #[serde(default)]
+    expires: bool,
+    #[serde(default)]
+    ttl: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RefreshReply {
+    #[serde(default)]
+    expires: bool,
+    #[serde(default)]
+    ttl: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct PushMessage {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    disconnect: Option<Value>,
+    #[serde(default)]
+    unsub: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "pub")]
+    publication: Option<PubEnvelope>,
+}
+
+#[derive(Deserialize)]
+struct PubEnvelope {
+    #[serde(default)]
+    data: Option<PubData>,
+}
+
+#[derive(Deserialize)]
+struct PubData {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    data: Option<EventPayloadField>,
+}
+
+/// Deserializes `pub.data.data` directly into a `String` without building a
+/// `serde_json::Value` DOM on the hot string-payload path, falling back to
+/// serializing inline JSON values only for non-string events.
+struct EventPayloadField(String);
+
+impl<'de> Deserialize<'de> for EventPayloadField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PayloadVisitor;
+        impl<'de> serde::de::Visitor<'de> for PayloadVisitor {
+            type Value = EventPayloadField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON string or JSON value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let v = Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(EventPayloadField(v.to_string()))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let v = Value::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(EventPayloadField(v.to_string()))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v.to_string()))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v.to_string()))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v.to_string()))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(EventPayloadField(v.to_string()))
+            }
+        }
+        deserializer.deserialize_any(PayloadVisitor)
+    }
+}
+
+fn is_empty_json_object(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && trimmed[1..trimmed.len() - 1].trim().is_empty()
+}
+
+fn parse_reply_line(line: &str) -> Option<Reply> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if is_empty_json_object(trimmed) {
+        return Some(Reply::ServerPing);
+    }
+    serde_json::from_str::<CentrifugoMessage>(trimmed)
+        .ok()
+        .map(|msg| Reply::Message(Box::new(msg)))
 }
 
 async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
@@ -395,10 +522,6 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
-}
-
-fn reply_id(message: &Value) -> Option<u64> {
-    message.get("id").and_then(Value::as_u64)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Shared row geometry, badge/emote/name/word/link token builders, and
 //! optional-selection rendering helpers used by message, event, and notice rows.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -297,14 +298,13 @@ pub(super) fn donation_provider_badge(
 /// twitch.tv's. Hovering names the channel. Before the lookup resolves (or if it
 /// failed) a neutral dot holds the slot so the row still reads as relayed.
 pub(super) fn source_badge(
-    source: Option<&bks_twitch::SharedSource>,
-    row_id: &str,
+    source: Option<&Arc<bks_twitch::SharedSource>>,
+    id: impl Into<gpui::ElementId>,
     scale: Scale,
     p: Palette,
 ) -> gpui::AnyElement {
     let size = px(scale.badge);
     let icon_url = source.map_or("", |s| s.icon_url.as_str());
-    let name = source.map_or("", |s| s.name.as_str());
     let icon = if icon_url.is_empty() {
         div()
             .size(size)
@@ -317,15 +317,19 @@ pub(super) fn source_badge(
             .rounded_full()
             .into_any_element()
     };
-    let tip = SharedString::from(if name.is_empty() {
-        "Sent from another channel (shared chat)".to_string()
-    } else {
-        format!("Sent from {name}'s chat")
-    });
+    let source_for_tip = source.cloned();
     image_line_box(scale, scale.badge)
-        .id(SharedString::from(format!("{row_id}-source")))
+        .id(id)
         .mr_1()
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            let tip = match source_for_tip.as_deref().map(|s| s.name.as_str()) {
+                Some(name) if !name.is_empty() => {
+                    SharedString::from(format!("Sent from {name}'s chat"))
+                }
+                _ => SharedString::new_static("Sent from another channel (shared chat)"),
+            };
+            Tooltip::new(tip).build(window, cx)
+        })
         .child(icon)
         .into_any_element()
 }
@@ -445,6 +449,7 @@ const KIND_EMOTE: usize = 2 << (usize::BITS - 4);
 const KIND_PIN: usize = 3 << (usize::BITS - 4);
 const KIND_REPLY: usize = 4 << (usize::BITS - 4);
 const KIND_MOD: usize = 5 << (usize::BITS - 4);
+const KIND_SOURCE: usize = 6 << (usize::BITS - 4);
 
 impl RowIds {
     pub(super) fn new(base: impl Into<SharedString>) -> Self {
@@ -477,6 +482,10 @@ impl RowIds {
 
     pub(super) fn reply(&self) -> (SharedString, usize) {
         self.keyed(KIND_REPLY, 0)
+    }
+
+    pub(super) fn source(&self) -> (SharedString, usize) {
+        self.keyed(KIND_SOURCE, 0)
     }
 
     /// Stable hover id for a link within this row — keyed by the row's stable
@@ -765,16 +774,25 @@ pub(super) fn resolved_paint(cosmetics: Option<&bks_emotes::Cosmetics>) -> Optio
     cosmetics.and_then(|c| c.paint.as_ref())
 }
 
+/// Prepend the resolved badge unless its ID is already in `badges`, preserving
+/// `Arc<Badge>` handles so tooltip closures clone only a refcount on render.
+fn resolved_badge_arcs<'a>(
+    badges: &'a [Arc<Badge>],
+    cosmetics: Option<&'a bks_emotes::Cosmetics>,
+) -> impl Iterator<Item = &'a Arc<Badge>> {
+    cosmetics
+        .and_then(|c| c.badge.as_ref())
+        .filter(|badge| !badges.iter().any(|existing| existing.id == badge.id))
+        .into_iter()
+        .chain(badges.iter())
+}
+
 /// Prepend the resolved badge unless its ID is already in `badges`.
 pub(super) fn resolved_badges_slice<'a>(
     badges: &'a [Arc<Badge>],
     cosmetics: Option<&'a bks_emotes::Cosmetics>,
 ) -> impl Iterator<Item = &'a Badge> {
-    cosmetics
-        .and_then(|c| c.badge.as_deref())
-        .filter(|badge| !badges.iter().any(|existing| existing.id == badge.id))
-        .into_iter()
-        .chain(badges.iter().map(Arc::as_ref))
+    resolved_badge_arcs(badges, cosmetics).map(Arc::as_ref)
 }
 
 #[cfg(test)]
@@ -821,28 +839,21 @@ pub(super) fn author_badge_elements(
             .unwrap_or_default()
     });
     let badge_slice: &[Arc<Badge>] = relayed_badges.as_deref().unwrap_or(&msg.author.badges);
-    let author_badges = resolved_badges_slice(badge_slice, cosmetics)
+    let author_badges = resolved_badge_arcs(badge_slice, cosmetics)
         .enumerate()
         .map(|(i, badge)| {
             let image = animated_img(ids.badge(i), badge.url.clone(), px(scale.badge));
-            let tip = badge.title.clone().map(|title| {
-                (
-                    SharedString::from(badge.url.clone()),
-                    SharedString::from(title),
-                )
-            });
+            let tip_badge = badge.title.is_some().then(|| Arc::clone(badge));
             image_line_box(scale, scale.badge)
                 .id(ids.badge(i))
                 .mr_1()
-                .when_some(tip, |b, (url, title)| {
+                .when_some(tip_badge, |b, badge| {
                     b.tooltip(move |window, cx| {
-                        image_tooltip(
-                            url.clone(),
-                            title.clone(),
-                            TOOLTIP_BADGE_PREVIEW_HEIGHT,
-                            window,
-                            cx,
-                        )
+                        let title = SharedString::from(
+                            badge.title.as_deref().unwrap_or_default().to_owned(),
+                        );
+                        let url = SharedString::from(badge.url.clone());
+                        image_tooltip(url, title, TOOLTIP_BADGE_PREVIEW_HEIGHT, window, cx)
                     })
                 })
                 .child(image)
@@ -943,8 +954,8 @@ fn push_text_words_styled(
     color: Option<u32>,
     italic: bool,
 ) {
-    for chunk in split_words(text) {
-        if chunk.trim_end().chars().count() > LONG_WORD_CHARS {
+    for chunk in split_words_iter(text) {
+        if chunk.len() > LONG_WORD_CHARS && chunk.trim_end().chars().count() > LONG_WORD_CHARS {
             for piece in break_long_word(chunk) {
                 tokens.push(text_token_styled(
                     ctx, ordinal, piece, color, false, italic, false,
@@ -981,7 +992,7 @@ fn push_run(
     if seventv_link_click.is_none() && link_hover.is_none() {
         return push_text_words_styled(tokens, ctx, ordinal, text, color, italic);
     }
-    for chunk in split_words(text) {
+    for chunk in split_words_iter(text) {
         let word = chunk.trim_end();
         let trailing = &chunk[word.len()..];
 
@@ -1019,7 +1030,7 @@ fn push_run(
                     false,
                 ));
             }
-        } else if chunk.chars().count() > LONG_WORD_CHARS {
+        } else if chunk.len() > LONG_WORD_CHARS && chunk.chars().count() > LONG_WORD_CHARS {
             for piece in break_long_word(chunk) {
                 tokens.push(text_token_styled(
                     ctx, ordinal, piece, color, false, italic, false,
@@ -1080,33 +1091,64 @@ fn seventv_link_token(
 /// Hard-splits an over-long, space-less word into chunks of at most
 /// [`LONG_WORD_CHARS`] characters (on char boundaries).
 pub(super) fn break_long_word(word: &str) -> Vec<String> {
-    let chars: Vec<char> = word.chars().collect();
-    chars
-        .chunks(LONG_WORD_CHARS)
-        .map(|c| c.iter().collect())
-        .collect()
+    let mut pieces = Vec::new();
+    let mut start = 0usize;
+    let mut count = 0usize;
+    for (idx, _) in word.char_indices() {
+        if count == LONG_WORD_CHARS {
+            pieces.push(word[start..idx].to_string());
+            start = idx;
+            count = 0;
+        }
+        count += 1;
+    }
+    if start < word.len() {
+        pieces.push(word[start..].to_string());
+    }
+    pieces
+}
+
+/// Zero-allocation iterator yielding chunks of a word plus its trailing whitespace.
+pub(super) struct SplitWords<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for SplitWords<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.text.len() {
+            return None;
+        }
+        let start = self.pos;
+        let mut seen_word = false;
+        let mut prev_space = false;
+        for (rel, c) in self.text[start..].char_indices() {
+            let space = c.is_whitespace();
+            if !space && prev_space && seen_word {
+                let end = start + rel;
+                self.pos = end;
+                return Some(&self.text[start..end]);
+            }
+            seen_word |= !space;
+            prev_space = space;
+        }
+        self.pos = self.text.len();
+        Some(&self.text[start..])
+    }
+}
+
+/// Iterates over chunks of `text`, each a word plus its trailing whitespace,
+/// without allocating an intermediate `Vec`.
+pub(super) fn split_words_iter(text: &str) -> SplitWords<'_> {
+    SplitWords { text, pos: 0 }
 }
 
 /// Splits `text` into chunks, each a word plus its trailing whitespace.
+#[cfg(test)]
 pub(super) fn split_words(text: &str) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut seen_word = false;
-    let mut prev_space = false;
-    for (i, c) in text.char_indices() {
-        let space = c.is_whitespace();
-        if !space && prev_space && seen_word {
-            chunks.push(&text[start..i]);
-            start = i;
-            seen_word = false;
-        }
-        seen_word |= !space;
-        prev_space = space;
-    }
-    if start < text.len() {
-        chunks.push(&text[start..]);
-    }
-    chunks
+    split_words_iter(text).collect()
 }
 
 /// The author-name token. Renders solid, gradient (7TV per-character highlights
@@ -1133,7 +1175,7 @@ pub(super) fn name_token(
         Some(NamePaint {
             kind: PaintKind::Solid(c),
             ..
-        }) => paint_name_solid(ctx, ordinal, &text, *c),
+        }) => paint_name_solid(ctx, ordinal, text, *c),
         Some(NamePaint {
             kind: PaintKind::Linear { stops, .. },
             ..
@@ -1141,7 +1183,7 @@ pub(super) fn name_token(
         | Some(NamePaint {
             kind: PaintKind::Radial { stops },
             ..
-        }) => paint_name_gradient(ctx, ordinal, &text, stops, color),
+        }) => paint_name_gradient(ctx, ordinal, text, stops, color),
         None => {
             let ord = *ordinal;
             *ordinal += 1;
@@ -1199,16 +1241,19 @@ pub(super) fn name_token(
     wrapper.child(inner).into_any_element()
 }
 
-fn paint_name_solid(ctx: &RenderCtx, ordinal: &mut usize, text: &str, _c: u32) -> gpui::AnyElement {
+fn paint_name_solid(
+    ctx: &RenderCtx,
+    ordinal: &mut usize,
+    text: String,
+    _c: u32,
+) -> gpui::AnyElement {
     let ord = *ordinal;
     *ordinal += 1;
     match ctx.selection {
-        Some(selection) => {
-            SelectableText::new(ctx.ids.token(ord), ord, text.to_string(), selection.clone())
-                .starts_row(true)
-                .into_any_element()
-        }
-        None => StyledText::new(text.to_string()).into_any_element(),
+        Some(selection) => SelectableText::new(ctx.ids.token(ord), ord, text, selection.clone())
+            .starts_row(true)
+            .into_any_element(),
+        None => StyledText::new(text).into_any_element(),
     }
 }
 
@@ -1218,15 +1263,16 @@ fn paint_name_solid(ctx: &RenderCtx, ordinal: &mut usize, text: &str, _c: u32) -
 fn paint_name_gradient(
     ctx: &RenderCtx,
     ordinal: &mut usize,
-    text: &str,
+    text: String,
     stops: &[PaintStop],
     fallback: u32,
 ) -> gpui::AnyElement {
     let ord = *ordinal;
     *ordinal += 1;
+    let text = SharedString::from(text);
     let char_count = text.chars().count();
     let last = char_count.saturating_sub(1).max(1) as f32;
-    let highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = text
+    let highlights = text
         .char_indices()
         .enumerate()
         .map(|(i, (byte_start, ch))| {
@@ -1239,16 +1285,15 @@ fn paint_name_gradient(
                     ..Default::default()
                 },
             )
-        })
-        .collect();
+        });
     match ctx.selection {
         Some(selection) => {
-            SelectableText::new(ctx.ids.token(ord), ord, text.to_string(), selection.clone())
+            SelectableText::new(ctx.ids.token(ord), ord, text.clone(), selection.clone())
                 .starts_row(true)
                 .with_highlights(highlights)
                 .into_any_element()
         }
-        None => StyledText::new(text.to_string())
+        None => StyledText::new(text.clone())
             .with_highlights(highlights)
             .into_any_element(),
     }
@@ -1265,18 +1310,19 @@ fn push_link(
     on_hover: Option<&LinkHoverAction>,
     preview_hover: Option<&LinkPreviewHoverAction>,
 ) {
-    let pieces = if text.chars().count() > LONG_WORD_CHARS {
+    let pieces = if text.len() > LONG_WORD_CHARS && text.chars().count() > LONG_WORD_CHARS {
         break_long_word(text)
     } else {
         vec![text.to_string()]
     };
     let link_id = ctx.ids.link_hover_id(url);
+    let url_shared = SharedString::from(url.to_string());
     for piece in pieces {
         let ord = *ordinal;
         *ordinal += 1;
-        let url_owned = url.to_string();
+        let url_owned = url_shared.clone();
         let preview_hover = preview_hover.cloned();
-        let preview_url = url_owned.clone();
+        let preview_url = preview_hover.as_ref().map(|_| url_shared.clone());
 
         match ctx.selection {
             Some(selection) => {
@@ -1298,9 +1344,9 @@ fn push_link(
                             {
                                 cb.invoke(cx);
                             }
-                            if let Some(cb) = &preview_hover {
+                            if let (Some(cb), Some(preview_url)) = (&preview_hover, &preview_url) {
                                 cb.invoke(
-                                    &preview_url,
+                                    preview_url,
                                     *entered,
                                     window.mouse_position(),
                                     window,
@@ -1310,7 +1356,7 @@ fn push_link(
                         })
                         .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                             if !sel.has_selection() {
-                                confirm_open_url(url_owned.clone(), window, cx);
+                                confirm_open_url(url_owned.to_string(), window, cx);
                             }
                         })
                         .child(token)
@@ -1325,9 +1371,9 @@ fn push_link(
                     .hover(|s| s.underline())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        confirm_open_url(url_owned.clone(), window, cx);
+                        confirm_open_url(url_owned.to_string(), window, cx);
                     });
-                if let Some(cb) = preview_hover {
+                if let (Some(cb), Some(preview_url)) = (preview_hover, preview_url) {
                     el = el.on_hover(move |entered, window, cx| {
                         cb.invoke(&preview_url, *entered, window.mouse_position(), window, cx);
                     });
@@ -1341,9 +1387,9 @@ fn push_link(
 /// Removes a leading `@<author>` reply mention (and the space after it) from a
 /// reply's first text run, so it isn't shown twice alongside the "replying to"
 /// line.
-pub(super) fn strip_reply_prefix(text: &str, author: Option<&str>) -> String {
+pub(super) fn strip_reply_prefix<'a>(text: &'a str, author: Option<&str>) -> &'a str {
     let Some(author) = author else {
-        return text.to_string();
+        return text;
     };
     let rest = text.strip_prefix('@').unwrap_or(text);
     if rest.len() >= author.len()
@@ -1352,10 +1398,10 @@ pub(super) fn strip_reply_prefix(text: &str, author: Option<&str>) -> String {
     {
         let after = &rest[author.len()..];
         if after.is_empty() || after.starts_with(char::is_whitespace) {
-            return after.trim_start().to_string();
+            return after.trim_start();
         }
     }
-    text.to_string()
+    text
 }
 
 /// Renders a message's element stream (`Text`, `Emote`, `Gif`, `Mention`, `Link`)
@@ -1415,15 +1461,15 @@ pub(super) fn push_message_elements(
         }
         match element {
             MessageElement::Text { text, color } => {
-                let shown = if first_text {
+                let shown: Cow<'_, str> = if first_text {
                     let stripped = strip_reply_prefix(text, reply_prefix);
                     if trim_reply_gap {
-                        stripped.trim_start().to_string()
+                        Cow::Borrowed(stripped.trim_start())
                     } else {
-                        stripped
+                        Cow::Borrowed(stripped)
                     }
                 } else {
-                    text.clone()
+                    Cow::Borrowed(text.as_str())
                 };
                 first_text = false;
                 if shown.is_empty() {
@@ -1457,16 +1503,15 @@ pub(super) fn push_message_elements(
                     emote.url.clone(),
                     px(emote_height),
                 );
-                let tip_url = SharedString::from(emote.url.clone());
-                let tip_text = SharedString::from(emote_tooltip_text(emote));
+                let tip_emote = Arc::clone(emote);
                 emote_index += 1;
                 let mut wrap = div()
                     .id(ctx.ids.emote(ord))
                     .mx_px()
                     .tooltip(move |window, cx| {
                         image_tooltip(
-                            tip_url.clone(),
-                            tip_text.clone(),
+                            SharedString::from(tip_emote.url.clone()),
+                            SharedString::from(emote_tooltip_text(&tip_emote)),
                             TOOLTIP_PREVIEW_HEIGHT,
                             window,
                             cx,
@@ -1507,7 +1552,7 @@ pub(super) fn push_message_elements(
                 after_gif = true;
                 let ord = *ordinal;
                 *ordinal += 1;
-                let caption = SharedString::from(format!("{}\nGIPHY GIF", gif.text));
+                let gif_text = SharedString::from(gif.text.clone());
                 let image = gif_image(
                     ctx.ids.emote(emote_index),
                     &gif.url,
@@ -1518,7 +1563,7 @@ pub(super) fn push_message_elements(
                     Some(selection) => SelectableImage::new(
                         ctx.ids.token(ord),
                         ord,
-                        gif.text.clone(),
+                        gif_text.clone(),
                         selection.clone(),
                         image,
                     )
@@ -1529,7 +1574,10 @@ pub(super) fn push_message_elements(
                     div()
                         .id(ctx.ids.emote(ord))
                         .mx_px()
-                        .tooltip(move |window, cx| Tooltip::new(caption.clone()).build(window, cx))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(SharedString::from(format!("{gif_text}\nGIPHY GIF")))
+                                .build(window, cx)
+                        })
                         .child(child)
                         .into_any_element(),
                 );
@@ -1627,7 +1675,7 @@ pub(super) fn inline_tokens(
     for element in message {
         match element {
             MessageElement::Text { text, .. } => {
-                for word in split_words(text) {
+                for word in split_words_iter(text) {
                     if word.trim().is_empty() {
                         continue;
                     }
@@ -1708,30 +1756,65 @@ pub(super) fn reply_line_tokens(
         if *truncated {
             return;
         }
-        let mut taken = String::new();
-        for ch in s.chars() {
-            if *remaining == 0 {
-                *truncated = true;
+        let mut count = 0usize;
+        let mut cut = s.len();
+        let mut hit_limit = false;
+        for (byte_idx, _) in s.char_indices() {
+            if count == *remaining {
+                cut = byte_idx;
+                hit_limit = true;
                 break;
             }
-            taken.push(ch);
-            *remaining -= 1;
+            count += 1;
         }
-        if *truncated {
-            let trimmed = taken.trim_end();
-            taken = format!("{trimmed}…");
-        }
-        for word in split_words(&taken) {
-            if word.trim().is_empty() {
-                continue;
+        *remaining -= count;
+        let slice = &s[..cut];
+        if hit_limit {
+            *truncated = true;
+            let trimmed = slice.trim_end();
+            let mut pushed_any = false;
+            let mut prev_non_empty: Option<&str> = None;
+            for word in split_words_iter(trimmed) {
+                if word.trim().is_empty() {
+                    continue;
+                }
+                if let Some(prev) = prev_non_empty.replace(word) {
+                    let mut token = div()
+                        .flex_none()
+                        .child(SharedString::from(prev.to_string()));
+                    if prev.ends_with(char::is_whitespace) {
+                        token = token.mr(px(-WORD_TIGHTEN));
+                    }
+                    tokens.push(token.into_any_element());
+                }
+                pushed_any = true;
             }
-            let mut token = div()
-                .flex_none()
-                .child(SharedString::from(word.to_string()));
-            if word.ends_with(char::is_whitespace) {
-                token = token.mr(px(-WORD_TIGHTEN));
+            if let Some(last) = prev_non_empty {
+                let mut label = String::with_capacity(last.len() + '…'.len_utf8());
+                label.push_str(last);
+                label.push('…');
+                tokens.push(
+                    div()
+                        .flex_none()
+                        .child(SharedString::from(label))
+                        .into_any_element(),
+                );
+            } else if !pushed_any {
+                tokens.push(div().flex_none().child("…").into_any_element());
             }
-            tokens.push(token.into_any_element());
+        } else {
+            for word in split_words_iter(slice) {
+                if word.trim().is_empty() {
+                    continue;
+                }
+                let mut token = div()
+                    .flex_none()
+                    .child(SharedString::from(word.to_string()));
+                if word.ends_with(char::is_whitespace) {
+                    token = token.mr(px(-WORD_TIGHTEN));
+                }
+                tokens.push(token.into_any_element());
+            }
         }
     };
 

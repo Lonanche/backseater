@@ -270,6 +270,39 @@ impl WsKeepalive {
         tokio::time::sleep_until(self.deadline).await;
     }
 
+    /// Creates a reusable [`tokio::time::Sleep`] armed to [`Self::deadline`]
+    /// for use with [`Self::wait_pinned`].
+    pub fn sleep(&self) -> tokio::time::Sleep {
+        tokio::time::sleep_until(self.deadline)
+    }
+
+    /// Re-arms a caller-pinned [`tokio::time::Sleep`] to [`Self::deadline`]
+    /// when its current deadline differs.
+    pub fn reset_sleep(&self, sleep: std::pin::Pin<&mut tokio::time::Sleep>) {
+        if sleep.deadline() != self.deadline {
+            sleep.reset(self.deadline);
+        }
+    }
+
+    /// Cancel-safe wait reusing a caller-pinned [`tokio::time::Sleep`].
+    ///
+    /// During bursts of incoming traffic where [`Self::on_activity`] keeps
+    /// pushing [`Self::deadline`] forward, the pinned sleep stays untouched in
+    /// Tokio's timer wheel (zero per-message timer churn) and only re-arms when
+    /// the prior deadline fires or [`Self::deadline`] moves earlier.
+    pub async fn wait_pinned(&self, mut sleep: std::pin::Pin<&mut tokio::time::Sleep>) {
+        loop {
+            if sleep.deadline() > self.deadline {
+                sleep.as_mut().reset(self.deadline);
+            }
+            sleep.as_mut().await;
+            if Instant::now() >= self.deadline {
+                return;
+            }
+            sleep.as_mut().reset(self.deadline);
+        }
+    }
+
     /// Records incoming peer activity, clearing any pending ping state and
     /// re-arming the idle/silence deadline from `Instant::now()`.
     pub fn on_activity(&mut self) {
@@ -564,26 +597,37 @@ mod tests {
         assert!(sleep_or_closed(&tx, Duration::from_secs(60)).await);
     }
 
+    fn assert_jittered_secs(actual: Duration, base_secs: u64) {
+        let base_ms = u128::from(base_secs) * 1000;
+        let min_ms = base_ms * 3 / 4;
+        let max_ms = base_ms * 5 / 4;
+        let ms = actual.as_millis();
+        assert!(
+            (min_ms..=max_ms).contains(&ms),
+            "delay {actual:?} outside ±25% of {base_secs}s"
+        );
+    }
+
     #[test]
     fn outage_tracker_default_policy_reports_first_failure_and_resets_after_healthy() {
         let mut tracker = OutageTracker::default();
 
-        // First failure: delay 2s, shown to user.
+        // First failure: delay ~2s (±25%), shown to user.
         let d0 = tracker.on_disconnect(Duration::from_secs(5), true);
         assert_eq!(d0.attempt, 0);
-        assert_eq!(d0.delay, Duration::from_secs(2));
+        assert_jittered_secs(d0.delay, 2);
         assert_eq!(d0.report, ErrorReport::ShowUser);
 
-        // Second failure in same outage: delay 4s, log only.
+        // Second failure in same outage: delay ~4s (±25%), log only.
         let d1 = tracker.on_disconnect(Duration::from_secs(1), true);
         assert_eq!(d1.attempt, 1);
-        assert_eq!(d1.delay, Duration::from_secs(4));
+        assert_jittered_secs(d1.delay, 4);
         assert_eq!(d1.report, ErrorReport::LogOnly);
 
         // Healthy session resets backoff and user-reporting for next outage.
         let d_healthy = tracker.on_disconnect(DEFAULT_HEALTHY_THRESHOLD, true);
         assert_eq!(d_healthy.attempt, 0);
-        assert_eq!(d_healthy.delay, Duration::from_secs(2));
+        assert_jittered_secs(d_healthy.delay, 2);
         assert_eq!(d_healthy.report, ErrorReport::ShowUser);
     }
 
@@ -595,25 +639,44 @@ mod tests {
         // Drop right after a healthy connection: resets backoff, logged silently.
         let d0 = tracker.on_disconnect(Duration::from_secs(120), true);
         assert_eq!(d0.attempt, 0);
-        assert_eq!(d0.delay, Duration::from_secs(2));
+        assert_jittered_secs(d0.delay, 2);
         assert_eq!(d0.report, ErrorReport::LogOnly);
 
         // Reconnect immediately fails (< 60s): first unhealthy failure shows user.
         let d1 = tracker.on_disconnect(Duration::from_secs(2), true);
         assert_eq!(d1.attempt, 1);
-        assert_eq!(d1.delay, Duration::from_secs(4));
+        assert_jittered_secs(d1.delay, 4);
         assert_eq!(d1.report, ErrorReport::ShowUser);
 
         // Subsequent failure in same outage logs only.
         let d2 = tracker.on_disconnect(Duration::from_secs(2), true);
         assert_eq!(d2.attempt, 2);
-        assert_eq!(d2.delay, Duration::from_secs(8));
+        assert_jittered_secs(d2.delay, 8);
         assert_eq!(d2.report, ErrorReport::LogOnly);
 
         // Clean disconnect never reports user error.
         tracker.reset();
         let clean = tracker.on_disconnect(Duration::from_secs(1), false);
         assert_eq!(clean.report, ErrorReport::LogOnly);
+    }
+
+    #[tokio::test]
+    async fn ws_keepalive_wait_pinned_rearms_after_activity_and_shorter_idle() {
+        let mut ka = WsKeepalive::new(Duration::from_millis(40), Duration::from_millis(20));
+        let sleep = ka.sleep();
+        tokio::pin!(sleep);
+
+        // Activity pushes deadline forward without resetting the pinned sleep early.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ka.on_activity();
+        let start = Instant::now();
+        ka.wait_pinned(sleep.as_mut()).await;
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        // Transition to pong-grace (shorter deadline) fires cleanly.
+        assert_eq!(ka.on_timeout(), KeepaliveAction::SendPing);
+        ka.wait_pinned(sleep.as_mut()).await;
+        assert_eq!(ka.on_timeout(), KeepaliveAction::TimedOut);
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub use registry::{EmoteMap, EmoteRegistry};
 pub use seventv::{SeventvChannelMeta, SeventvProvider};
 pub use seventv_api::fetch_emote;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bks_core::Emote;
 
@@ -38,4 +40,25 @@ pub trait EmoteProvider: Send + Sync {
 
     /// Emotes specific to one channel, addressed by the platform's channel id.
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>>;
+
+    /// Shared `Arc`-backed global emote listing used by [`EmoteRegistry`] so
+    /// cached hits and coalesced waiters avoid deep-cloning every `Emote`.
+    async fn load_global_shared(&self) -> anyhow::Result<Arc<[Arc<Emote>]>> {
+        Ok(self
+            .load_global()
+            .await?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
+
+    /// Shared `Arc`-backed channel emote listing used by [`EmoteRegistry`].
+    async fn load_channel_shared(&self, channel_id: &str) -> anyhow::Result<Arc<[Arc<Emote>]>> {
+        Ok(self
+            .load_channel(channel_id)
+            .await?
+            .into_iter()
+            .map(Arc::new)
+            .collect())
+    }
 }

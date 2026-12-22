@@ -3,6 +3,7 @@
 //! button strips, inline link-preview cards, and reply/thread previews.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bks_core::{Message, MessageElement, Platform, ReplyParent};
 use gpui::prelude::*;
@@ -441,7 +442,7 @@ fn render_message_core(
                     platform: msg.platform,
                     msg_id: base_id,
                 },
-                snapshot.map(|s| s.settings.mod_buttons.as_slice()),
+                snapshot.map(|s| &s.settings),
                 p,
                 chrome_hover,
             )
@@ -464,7 +465,7 @@ fn render_message_core(
                 &ms.platforms,
                 ms.row_moderated,
                 ModAction::Callback(ms.click),
-                snapshot.map(|s| s.settings.mod_buttons.as_slice()),
+                snapshot.map(|s| &s.settings),
                 p,
                 chrome_hover,
             )
@@ -486,12 +487,11 @@ fn render_message_core(
         )
     };
 
-    let mut tokens: Vec<gpui::AnyElement> = Vec::new();
-    let name_display = if msg.is_action {
-        format!("{} ", msg.author.chat_name(msg.platform))
-    } else {
-        format!("{}:", msg.author.chat_name(msg.platform))
-    };
+    let mut tokens: Vec<gpui::AnyElement> = Vec::with_capacity(msg.elements.len() + 2);
+    let chat_name = msg.author.chat_name(msg.platform);
+    let mut name_display = String::with_capacity(chat_name.len() + 1);
+    name_display.push_str(&chat_name);
+    name_display.push(if msg.is_action { ' ' } else { ':' });
     tokens.push(name_token(
         &ctx,
         ordinal,
@@ -534,7 +534,7 @@ fn render_message_core(
         .children(
             msg.source
                 .as_ref()
-                .map(|_| source_badge(shared_source.as_deref(), &msg.id, scale, p)),
+                .map(|_| source_badge(shared_source.as_ref(), ids.source(), scale, p)),
         )
         .children(author_badges)
         .children(tokens);
@@ -656,7 +656,14 @@ fn render_message_core(
                 msg.id.hash(&mut h);
                 h.finish()
             };
-            col.child(reply_line(reply, scale, p, thread_action.clone(), id_seed))
+            col.child(reply_line(
+                reply,
+                msg.platform,
+                scale,
+                p,
+                thread_action.clone(),
+                id_seed,
+            ))
         })
         .child(body)
         .children(inline_preview)
@@ -757,9 +764,10 @@ pub(crate) fn inline_preview_card_with_palette(
         .into_any_element()
 }
 
-/// A row's left-side moderation-button strip. Uses hoisted `mod_buttons`,
+/// A row's left-side moderation-button strip. Uses hoisted `RuntimeSnapshot`,
 /// `Palette`, and `chrome_hover` when supplied via [`RenderSnapshot`], so hot
-/// row loops acquire zero global `RwLock`s.
+/// row loops acquire zero global `RwLock`s and format button tooltips lazily on
+/// hover.
 #[allow(clippy::too_many_arguments)]
 fn mod_button_strip(
     msg: &Message,
@@ -768,24 +776,22 @@ fn mod_button_strip(
     platforms: &[Platform],
     row_moderated: bool,
     action: ModAction,
-    hoisted_buttons: Option<&[crate::settings::ModButton]>,
+    hoisted_settings: Option<&Arc<crate::settings::RuntimeSnapshot>>,
     p: Palette,
     chrome_hover: gpui::Hsla,
 ) -> gpui::AnyElement {
-    let owned_list;
-    let list: &[crate::settings::ModButton] = match hoisted_buttons {
-        Some(slice) => slice,
-        None => {
-            owned_list = crate::settings::mod_buttons();
-            owned_list.as_slice()
-        }
+    let settings = match hoisted_settings {
+        Some(snap) => Arc::clone(snap),
+        None => crate::settings::snapshot(),
     };
     let echo = msg.id.starts_with("echo-");
-    let buttons: Vec<gpui::AnyElement> = list
+    let buttons: Vec<gpui::AnyElement> = settings
+        .mod_buttons
         .iter()
-        .filter(|b| b.platform.is_none_or(|plat| platforms.contains(&plat)))
         .enumerate()
-        .map(|(i, b)| {
+        .filter(|(_, b)| b.platform.is_none_or(|plat| platforms.contains(&plat)))
+        .enumerate()
+        .map(|(visible_idx, (raw_idx, b))| {
             let real = row_moderated
                 && b.platform.is_none_or(|plat| plat == msg.platform)
                 && crate::commands::supported_on(&b.command, msg.platform)
@@ -795,7 +801,9 @@ fn mod_button_strip(
                         crate::commands::twitch_scopes_for_template(&b.command),
                     ));
             mod_button_chip(
-                ids.mod_button(i),
+                ids.mod_button(visible_idx),
+                &settings,
+                raw_idx,
                 b,
                 msg.platform,
                 scale,
@@ -825,6 +833,8 @@ fn mod_button_size(scale: Scale) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn mod_button_chip(
     id: (SharedString, usize),
+    settings: &Arc<crate::settings::RuntimeSnapshot>,
+    raw_idx: usize,
     button: &crate::settings::ModButton,
     platform: Platform,
     scale: Scale,
@@ -834,19 +844,6 @@ fn mod_button_chip(
     chrome_hover: gpui::Hsla,
 ) -> gpui::AnyElement {
     let size = mod_button_size(scale);
-    let command = SharedString::from(button.command.clone());
-    let name = if button.name.is_empty() {
-        button.command.clone()
-    } else {
-        button.name.clone()
-    };
-    let note = (platform == Platform::YouTube)
-        .then(|| crate::commands::youtube_note(&button.command))
-        .flatten();
-    let tip = SharedString::from(match note {
-        Some(note) => format!("{name}\n{note}"),
-        None => name,
-    });
     let face = match crate::assets::mod_icon_path(&button.icon) {
         Some(path) => gpui::svg()
             .path(path)
@@ -875,13 +872,30 @@ fn mod_button_chip(
     if ghost {
         return base.invisible().into_any_element();
     }
+    let settings_for_tip = Arc::clone(settings);
+    let settings_for_click = Arc::clone(settings);
     base.cursor_pointer()
         .text_color(rgb(p.timestamp))
         .hover(move |s| s.bg(chrome_hover).text_color(rgb(p.default_name)))
-        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            let button = &settings_for_tip.mod_buttons[raw_idx];
+            let name = if button.name.is_empty() {
+                button.command.as_str()
+            } else {
+                button.name.as_str()
+            };
+            let note = (platform == Platform::YouTube)
+                .then(|| crate::commands::youtube_note(&button.command))
+                .flatten();
+            let tip: SharedString = match note {
+                Some(note) => format!("{name}\n{note}").into(),
+                None => SharedString::from(name.to_owned()),
+            };
+            Tooltip::new(tip).build(window, cx)
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
-            cb.invoke(&command, window, cx);
+            cb.invoke(&settings_for_click.mod_buttons[raw_idx].command, window, cx);
         })
         .into_any_element()
 }
@@ -930,12 +944,22 @@ fn hover_action(
 /// Longest reply-parent body shown inline before it's truncated with an ellipsis.
 const REPLY_PREVIEW_CHARS: usize = 80;
 
+/// Truncates `s` to at most `max_chars` scalar values in a single pass,
+/// returning the prefix slice and whether truncation occurred.
+fn truncate_chars(s: &str, max_chars: usize) -> (&str, bool) {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (&s[..byte_idx], true),
+        None => (s, false),
+    }
+}
+
 /// The muted "↪ replying to @name: text" line shown above a reply. Renders
 /// inline emotes when the parent carried parsed emote elements (Kick native
 /// `[emote:id:name]` emotes and resolved 3rd-party emotes), falling back to a
 /// plain truncated string otherwise.
 fn reply_line(
     reply: &ReplyParent,
+    platform: Platform,
     scale: Scale,
     p: Palette,
     thread_click: Option<ThreadAction>,
@@ -944,7 +968,7 @@ fn reply_line(
     let parsed_fallback;
     let elements: &[MessageElement] = if !reply.elements.is_empty() {
         &reply.elements
-    } else if reply.text.contains("[emote:") {
+    } else if platform == Platform::Kick && reply.text.contains("[emote:") {
         parsed_fallback = bks_kick::parse_content(&reply.text, None);
         &parsed_fallback
     } else {
@@ -974,15 +998,27 @@ fn reply_line(
                 ("reply-line-emote", id_seed),
             ))
     } else {
-        let mut preview: String = reply.text.chars().take(REPLY_PREVIEW_CHARS).collect();
-        if reply.text.chars().count() > REPLY_PREVIEW_CHARS {
-            preview.push('…');
+        const PREFIX: &str = "↪ replying to @";
+        const SEP: &str = ": ";
+        let (preview, truncated) = truncate_chars(&reply.text, REPLY_PREVIEW_CHARS);
+        let mut text = String::with_capacity(
+            PREFIX.len()
+                + reply.author.len()
+                + SEP.len()
+                + preview.len()
+                + usize::from(truncated) * '…'.len_utf8(),
+        );
+        text.push_str(PREFIX);
+        text.push_str(&reply.author);
+        text.push_str(SEP);
+        text.push_str(preview);
+        if truncated {
+            text.push('…');
         }
-        let text = SharedString::from(format!("↪ replying to @{}: {preview}", reply.author));
         div()
             .text_size(px(scale.small))
             .text_color(rgb(p.reply))
-            .child(text)
+            .child(SharedString::from(text))
     };
 
     match thread_click {

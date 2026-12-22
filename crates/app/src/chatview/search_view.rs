@@ -117,7 +117,8 @@ impl Render for SearchView {
         {
             self.rebuild(cx);
         }
-        let body = self.search_body(cx);
+        let snap = render::RenderSnapshot::capture();
+        let body = self.search_body(snap, cx);
         div()
             .size_full()
             .p_4()
@@ -178,7 +179,11 @@ impl ChatView {
 }
 
 impl SearchView {
-    fn search_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn search_body(
+        &mut self,
+        snap: render::RenderSnapshot,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         if self.block_generation != crate::session::twitch_block_generation() {
             self.rebuild(cx);
         }
@@ -207,6 +212,8 @@ impl SearchView {
                 .into_any_element()
         } else {
             let font_size = self.font_size;
+            let chat_bg = snap.palette.chat_bg;
+            let row_hover = snap.row_hover;
             let view = cx.entity();
             let search_list =
                 gpui::list(self.list.clone(), move |ix, _window, cx: &mut gpui::App| {
@@ -230,9 +237,11 @@ impl SearchView {
                             struck,
                             cosmetics: model.cosmetics_for(msg.platform, &msg.author.user_id),
                             mentioned,
-                            hide_timestamp: !crate::settings::show_timestamps_chat(),
+                            hide_timestamp: !snap.settings.show_timestamps_chat,
                             suppressed,
                             suspicious,
+                            palette: Some(snap.palette),
+                            snapshot: Some(&snap),
                             ..Default::default()
                         },
                         font_size,
@@ -251,7 +260,7 @@ impl SearchView {
                         .px(px(6.0))
                         .rounded_sm()
                         .cursor_pointer()
-                        .hover(|s| s.bg(render::row_hover()))
+                        .hover(move |s| s.bg(row_hover))
                         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                             let _ = entity.update(cx, |this, cx| {
                                 this.jump_to_message(msg.platform, &msg.id, cx);
@@ -280,7 +289,7 @@ impl SearchView {
                 .flex_1()
                 .min_h_0()
                 .rounded_md()
-                .bg(gpui::rgb(render::chat_bg()))
+                .bg(gpui::rgb(chat_bg))
                 .py_1()
                 .text_size(px(font_size))
                 .child(

@@ -2,6 +2,7 @@
 //! Channel Points custom reward redemptions.
 
 use anyhow::{Context, anyhow};
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 
 use super::{HELIX, Helix, HelixDataResponse, ensure_ok};
@@ -263,51 +264,58 @@ impl Helix {
             unreachable!();
         }
         let rewards: HelixDataResponse<HelixCustomReward> = rewards_resp.json().await?;
-        let mut all = Vec::new();
-        for reward in rewards.data {
-            let resp = self
-                .send_get_with_ratelimit_retry(
-                    &format!("{HELIX}/channel_points/custom_rewards/redemptions"),
-                    &[
-                        ("broadcaster_id", broadcaster_id),
-                        ("reward_id", &reward.id),
-                        ("status", "UNFULFILLED"),
-                        ("first", "50"),
-                    ],
-                    "fetching pending redemptions",
-                )
-                .await;
-            let Ok(resp) = resp else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(parsed) = resp.json::<HelixDataResponse<HelixRedemption>>().await else {
-                continue;
-            };
-            for r in parsed.data {
-                all.push(CustomRewardRedemption {
-                    id: r.id,
-                    reward_id: reward.id.clone(),
-                    reward_title: if r.reward.title.is_empty() {
-                        reward.title.clone()
-                    } else {
-                        r.reward.title
-                    },
-                    reward_cost: if r.reward.cost == 0 {
-                        reward.cost
-                    } else {
-                        r.reward.cost
-                    },
-                    user_login: r.user_login,
-                    user_name: r.user_name,
-                    user_input: r.user_input,
-                    status: r.status,
-                    redeemed_at: r.redeemed_at,
-                });
-            }
-        }
+        const MAX_CONCURRENT_REWARD_FETCHES: usize = 6;
+        let per_reward: Vec<Vec<CustomRewardRedemption>> = stream::iter(rewards.data)
+            .map(|reward| async move {
+                let resp = self
+                    .send_get_with_ratelimit_retry(
+                        &format!("{HELIX}/channel_points/custom_rewards/redemptions"),
+                        &[
+                            ("broadcaster_id", broadcaster_id),
+                            ("reward_id", &reward.id),
+                            ("status", "UNFULFILLED"),
+                            ("first", "50"),
+                        ],
+                        "fetching pending redemptions",
+                    )
+                    .await;
+                let Ok(resp) = resp else {
+                    return Vec::new();
+                };
+                if !resp.status().is_success() {
+                    return Vec::new();
+                }
+                let Ok(parsed) = resp.json::<HelixDataResponse<HelixRedemption>>().await else {
+                    return Vec::new();
+                };
+                parsed
+                    .data
+                    .into_iter()
+                    .map(|r| CustomRewardRedemption {
+                        id: r.id,
+                        reward_id: reward.id.clone(),
+                        reward_title: if r.reward.title.is_empty() {
+                            reward.title.clone()
+                        } else {
+                            r.reward.title
+                        },
+                        reward_cost: if r.reward.cost == 0 {
+                            reward.cost
+                        } else {
+                            r.reward.cost
+                        },
+                        user_login: r.user_login,
+                        user_name: r.user_name,
+                        user_input: r.user_input,
+                        status: r.status,
+                        redeemed_at: r.redeemed_at,
+                    })
+                    .collect()
+            })
+            .buffer_unordered(MAX_CONCURRENT_REWARD_FETCHES)
+            .collect()
+            .await;
+        let mut all: Vec<CustomRewardRedemption> = per_reward.into_iter().flatten().collect();
         all.sort_by(|a, b| b.redeemed_at.cmp(&a.redeemed_at));
         Ok(all)
     }

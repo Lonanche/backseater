@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use futures::FutureExt;
 use gpui::{
     App, AppContext, Asset, Entity, ImageCache, ImageCacheError, ImgResourceLoader, RenderImage,
-    Resource, Window, hash,
+    Resource, WeakEntity, Window, hash,
 };
 
 /// Soft limit: images still used by a window are retained even above this budget.
@@ -227,6 +227,7 @@ impl Entry {
 /// An [`ImageCache`] with a decoded-memory budget, age-based eviction, and a
 /// persistent on-disk byte cache. Visible images are exempt from eviction.
 pub struct LruImageCache {
+    weak: WeakEntity<Self>,
     entries: HashMap<u64, Entry>,
     decoded_bytes: usize,
     budget: usize,
@@ -251,31 +252,54 @@ impl LruImageCache {
         cx.set_global(GlobalImageCache(cache));
     }
 
+    #[cfg(test)]
+    pub(crate) fn install_for_test_with_image(url: &str, image: Arc<RenderImage>, cx: &mut App) {
+        let cache = Self::new(Duration::from_secs(600), cx);
+        let gpui::ImageSource::Resource(resource) = gpui::ImageSource::from(url.to_string()) else {
+            panic!("test image must use the resource cache");
+        };
+        let key = hash(&resource);
+        cache.update(cx, |cache, _| {
+            cache.offline = false;
+            cache.entries.insert(
+                key,
+                Entry::new(Slot::Image(CachedImage::Loaded(Ok(image))), Instant::now()),
+            );
+        });
+        cx.set_global(GlobalImageCache(cache));
+    }
+
     /// The app-wide shared cache, created on first use. All callers get the same
     /// entity, so its eviction/disk cache is shared across the whole app. The first
-    /// call starts the single periodic eviction sweep. Memory pressure is checked
-    /// at least once per second, including loads that completed after scrolling away.
+    /// call starts the single periodic eviction sweep: ticks every
+    /// [`MEMORY_SWEEP_INTERVAL`] (1s) only while over budget or loads are in
+    /// flight, and sleeps for `sweep_interval` when idle (completed loads also
+    /// account and trim immediately on completion).
     pub fn shared(lifetime: Duration, sweep_interval: Duration, cx: &mut App) -> Entity<Self> {
         if !cx.has_global::<GlobalImageCache>() {
             let cache = Self::new(lifetime, cx);
             cx.set_global(GlobalImageCache(cache.clone()));
             // One startup prune of the on-disk byte cache (age-based GC).
             crate::bridge::runtime().spawn_blocking(disk::prune_disk_cache);
+            let fast_interval = sweep_interval.min(MEMORY_SWEEP_INTERVAL);
             let weak = cache.downgrade();
             cx.spawn(async move |cx| {
+                let mut next_delay = sweep_interval;
                 loop {
-                    cx.background_executor()
-                        .timer(sweep_interval.min(MEMORY_SWEEP_INTERVAL))
-                        .await;
-                    let alive = cx.update(|cx| match weak.upgrade() {
+                    cx.background_executor().timer(next_delay).await;
+                    let next = cx.update(|cx| match weak.upgrade() {
                         Some(cache) => {
-                            cache.update(cx, |c, cx| c.sweep(cx));
-                            true
+                            let fast = cache.update(cx, |c, cx| {
+                                c.sweep(cx);
+                                c.needs_fast_sweep()
+                            });
+                            Some(if fast { fast_interval } else { sweep_interval })
                         }
-                        None => false,
+                        None => None,
                     });
-                    if !alive {
-                        break; // cache gone (app shutting down)
+                    match next {
+                        Some(delay) => next_delay = delay,
+                        None => break, // cache gone (app shutting down)
                     }
                 }
             })
@@ -294,7 +318,8 @@ impl LruImageCache {
     /// Creates the cache as an entity (the form gpui's `image_cache(..)` element
     /// wants). Frees all decoded frames when released. Prefer [`shared`](Self::shared).
     fn new(lifetime: Duration, cx: &mut App) -> Entity<Self> {
-        let e = cx.new(|_cx| LruImageCache {
+        let e = cx.new(|cx| LruImageCache {
+            weak: cx.weak_entity(),
             entries: HashMap::new(),
             decoded_bytes: 0,
             budget: DECODED_CACHE_BUDGET,
@@ -333,6 +358,36 @@ impl LruImageCache {
             self.remove(hash, None, cx);
         }
         self.trim_to_budget(None, cx);
+    }
+
+    /// Whether the periodic sweep should keep polling at the fast 1s cadence:
+    /// true only while decoded memory exceeds the soft budget (e.g. waiting for
+    /// visible images to scroll off-screen) or while loads are still in flight.
+    fn needs_fast_sweep(&self) -> bool {
+        self.decoded_bytes > self.budget
+            || self
+                .entries
+                .values()
+                .any(|entry| matches!(entry.slot, Slot::Image(CachedImage::Loading(_))))
+    }
+
+    /// Accounts a completed load and immediately trims off-screen over-budget
+    /// entries so budget enforcement doesn't wait for the idle 60s sweep.
+    fn on_load_complete(&mut self, hash: u64, cx: &mut App) {
+        let Some(entry) = self.entries.get_mut(&hash) else {
+            return;
+        };
+        let added = if let Slot::Image(item) = &mut entry.slot
+            && let Some(Ok(image)) = item.get()
+        {
+            entry.account_image(&image)
+        } else {
+            0
+        };
+        self.decoded_bytes += added;
+        if added > 0 {
+            self.trim_to_budget(None, cx);
+        }
     }
 
     fn trim_to_budget(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
@@ -508,6 +563,18 @@ impl LruImageCache {
         entry.mark_used(hash, now, window, cx);
         self.entries.insert(hash, entry);
 
+        let weak_cache = self.weak.clone();
+        let task_for_account = task.clone();
+        cx.spawn(async move |cx| {
+            _ = task_for_account.await;
+            cx.update(|cx| {
+                if let Some(cache) = weak_cache.upgrade() {
+                    cache.update(cx, |cache, cx| cache.on_load_complete(hash, cx));
+                }
+            });
+        })
+        .detach();
+
         window
             .spawn(cx, async move |cx| {
                 _ = task.await;
@@ -555,7 +622,10 @@ mod tests {
         MAX_ANIMATION_FRAMES, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, decode_frames, decode_poster,
         finish_frame, max_decode_height,
     };
-    use super::disk::{prune_disk_cache_dir, read_cached_bytes, stable_url_hash};
+    use super::disk::{
+        DISK_PRUNE_WRITE_THRESHOLD, prune_disk_cache_dir, read_cached_bytes, should_trigger_prune,
+        stable_url_hash,
+    };
     use super::fetch::{
         load_cached, load_poster, read_response_bytes, test_decode_semaphore, validate_image_host,
     };
@@ -1246,5 +1316,68 @@ mod tests {
         }
         let ok = reqwest::Url::parse("https://cdn.7tv.app/emote/abc/1x.webp").unwrap();
         assert!(validate_image_host(&ok).is_ok());
+    }
+
+    #[gpui::test]
+    fn needs_fast_sweep_is_false_when_idle_and_true_when_over_budget_or_loading(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let cache = LruImageCache::new(Duration::from_secs(600), cx);
+            cache.update(cx, |cache, cx| {
+                cache.budget = 16;
+                assert!(
+                    !cache.needs_fast_sweep(),
+                    "empty cache sleeps at idle cadence"
+                );
+
+                // Within budget and loaded -> idle cadence.
+                let entry = ready_entry(&[2], Instant::now()); // 8 bytes
+                cache.entries.insert(1, entry);
+                cache.sweep(cx);
+                assert_eq!(cache.decoded_bytes, 8);
+                assert!(!cache.needs_fast_sweep());
+
+                // Pinned visible entry over budget -> fast cadence until it scrolls off.
+                let over = ready_entry(&[8], Instant::now()); // 32 bytes
+                let _pin = over.pin.clone();
+                cache.entries.insert(2, over);
+                cache.sweep(cx);
+                assert!(cache.decoded_bytes > cache.budget);
+                assert!(cache.needs_fast_sweep());
+                drop(_pin);
+                cache.sweep(cx);
+                assert!(cache.decoded_bytes <= cache.budget);
+                assert!(!cache.needs_fast_sweep());
+
+                // In-flight load -> fast cadence.
+                let (_tx, rx) =
+                    tokio::sync::oneshot::channel::<Result<Arc<RenderImage>, ImageCacheError>>();
+                let loading = cx
+                    .background_executor()
+                    .spawn(async move {
+                        rx.await
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("dropped").into()))
+                    })
+                    .shared();
+                cache.entries.insert(
+                    3,
+                    Entry::new(Slot::Image(CachedImage::Loading(loading)), Instant::now()),
+                );
+                assert!(cache.needs_fast_sweep());
+            });
+        });
+    }
+
+    #[test]
+    fn disk_prune_threshold_triggers_and_resets_counter() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let counter = AtomicU64::new(0);
+        let threshold = DISK_PRUNE_WRITE_THRESHOLD;
+        assert!(!should_trigger_prune(&counter, threshold / 2, threshold));
+        assert_eq!(counter.load(Ordering::Relaxed), threshold / 2);
+        assert!(should_trigger_prune(&counter, threshold / 2, threshold));
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(!should_trigger_prune(&counter, 1024, threshold));
     }
 }

@@ -1320,7 +1320,7 @@ impl BackseaterApp {
         } else {
             self.active
         };
-        self.persist(cx);
+        self.schedule_layout_save(cx);
         cx.notify();
     }
 
@@ -2463,11 +2463,8 @@ impl BackseaterApp {
         if !self.settings.whispers_tab {
             return false;
         }
-        let has_scope = session::twitch_granted_scopes().is_some_and(|scopes| {
-            scopes
-                .iter()
-                .any(|s| s == "user:read:whispers" || s == "user:manage:whispers")
-        });
+        let has_scope =
+            session::twitch_has_any_scope(&["user:read:whispers", "user:manage:whispers"]);
         has_scope || !self.whisper_store.read(cx).is_empty()
     }
 
@@ -2533,13 +2530,43 @@ impl BackseaterApp {
     /// re-pushes the affected matcher/filter to the relevant view(s).
     fn refresh_terms(&mut self, list: TermList, cx: &mut Context<Self>) {
         match list.scope {
-            TermScope::Global => self.save_settings(cx),
-            TermScope::Tab(_) => self.persist(cx),
-        }
-        match list.kind {
-            TermKind::Mentions => self.refresh_mentions(cx),
-            TermKind::Ignore => self.refresh_ignore(cx),
-            TermKind::Suppress => self.refresh_suppress(cx),
+            TermScope::Global => {
+                self.save_settings(cx);
+                match list.kind {
+                    TermKind::Mentions => self.refresh_mentions(cx),
+                    TermKind::Ignore => self.refresh_ignore(cx),
+                    TermKind::Suppress => self.refresh_suppress(cx),
+                }
+            }
+            TermScope::Tab(ix) => {
+                self.persist(cx);
+                let Some(tab) = self.tabs.get(ix) else {
+                    return;
+                };
+                match list.kind {
+                    TermKind::Mentions => {
+                        let matcher = self.tab_mentions(&tab.config);
+                        self.update_tab_views(ix, cx, move |view, cx| {
+                            view.set_mentions(matcher.clone(), cx);
+                            view.refresh_log(cx);
+                        });
+                    }
+                    TermKind::Ignore => {
+                        let ignore = self.tab_ignore(&tab.config);
+                        self.update_tab_views(ix, cx, move |view, cx| {
+                            view.set_ignore(ignore.clone(), cx);
+                            view.refresh_log(cx);
+                        });
+                    }
+                    TermKind::Suppress => {
+                        let suppress = self.tab_suppress(&tab.config);
+                        self.update_tab_views(ix, cx, move |view, cx| {
+                            view.set_suppress(suppress.clone(), cx);
+                            view.refresh_log(cx);
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -3448,43 +3475,41 @@ impl BackseaterApp {
                 // un-dims the name, like an unread email. Only meaningful on an
                 // inactive chip — selecting a tab clears its unread flag.
                 let unread = tab.unread && !selected;
-                // Snapshot each set platform's latest live status for the hover
-                // tooltip. Read eagerly so the tooltip closure owns its data (uptime is
-                // still recomputed at show time from the captured start). `None` until
-                // a poll lands → the tooltip reads "offline".
-                let view = tab.view.read(cx);
-                let tip_platforms = vec![
-                    TipPlatform {
-                        platform: bks_core::Platform::Twitch,
-                        channel: tab.config.twitch_channel.trim().to_string(),
-                        status: view.live_status(bks_core::Platform::Twitch, cx),
-                        viewers: view.viewer_count(bks_core::Platform::Twitch, cx),
-                    },
-                    TipPlatform {
-                        platform: bks_core::Platform::Kick,
-                        channel: tab.config.kick_channel.trim().to_string(),
-                        status: view.live_status(bks_core::Platform::Kick, cx),
-                        viewers: view.viewer_count(bks_core::Platform::Kick, cx),
-                    },
-                    TipPlatform {
-                        platform: bks_core::Platform::YouTube,
-                        channel: tab.config.youtube_channel.trim().to_string(),
-                        status: view.live_status(bks_core::Platform::YouTube, cx),
-                        viewers: view.viewer_count(bks_core::Platform::YouTube, cx),
-                    },
-                    TipPlatform {
-                        platform: bks_core::Platform::TikTok,
-                        channel: tab.config.tiktok_channel.trim().to_string(),
-                        status: view.live_status(bks_core::Platform::TikTok, cx),
-                        viewers: view.viewer_count(bks_core::Platform::TikTok, cx),
-                    },
-                ];
                 let has_channel = tab.config.has_channel();
                 let split_active = tab.config.layout.contains(tabs::PanelKind::SplitChat);
+                let view = tab.view.read(cx);
                 // Any of the tab's platforms currently live → a green dot on the chip.
-                let any_live = tip_platforms
-                    .iter()
-                    .any(|p| !p.channel.is_empty() && p.status.as_ref().is_some_and(|s| s.live));
+                // Checked directly off the channel model without allocating `TipPlatform`
+                // snapshots on every render.
+                let any_live = {
+                    let model = view.channel().read(cx);
+                    let is_live = |platform: bks_core::Platform, ch: &str| {
+                        !ch.trim().is_empty()
+                            && model.live_status.get(&platform).is_some_and(|s| s.live)
+                    };
+                    is_live(bks_core::Platform::Twitch, &tab.config.twitch_channel)
+                        || is_live(bks_core::Platform::Kick, &tab.config.kick_channel)
+                        || is_live(bks_core::Platform::YouTube, &tab.config.youtube_channel)
+                        || is_live(bks_core::Platform::TikTok, &tab.config.tiktok_channel)
+                };
+                // Snapshot each platform's live status ONLY when this chip's tooltip is
+                // actually open (`self.chip_tip == Some(ix)`).
+                let tip_platforms = (has_channel && self.chip_tip == Some(ix)).then(|| {
+                    [
+                        (bks_core::Platform::Twitch, &tab.config.twitch_channel),
+                        (bks_core::Platform::Kick, &tab.config.kick_channel),
+                        (bks_core::Platform::YouTube, &tab.config.youtube_channel),
+                        (bks_core::Platform::TikTok, &tab.config.tiktok_channel),
+                    ]
+                    .into_iter()
+                    .map(|(platform, ch)| TipPlatform {
+                        platform,
+                        channel: ch.trim().to_string(),
+                        status: view.live_status(platform, cx),
+                        viewers: view.viewer_count(platform, cx),
+                    })
+                    .collect::<Vec<_>>()
+                });
                 // A just-went-live pulse tint (opt-in), in the platform's brand
                 // color. The chip is `relative()` already for the tooltip, so
                 // the flash is an absolute overlay — no layout disturbance,
@@ -3516,8 +3541,8 @@ impl BackseaterApp {
                             this.chip_hover_changed(ix, *hovered, cx);
                         }))
                     })
-                    .when(has_channel && self.chip_tip == Some(ix), |this| {
-                        this.child(chip_tooltip(tip_platforms.clone(), cx))
+                    .when_some(tip_platforms, |this, platforms| {
+                        this.child(chip_tooltip(platforms, cx))
                     })
                     // Any click on the chip dismisses the tooltip (a hover tooltip
                     // left up would obscure the context menu the right click opens).
@@ -3587,9 +3612,11 @@ impl BackseaterApp {
                             }
                         },
                     ))
-                    // A drag released onto any tab ends the live reorder.
+                    // A drag released onto any tab ends the live reorder and flushes
+                    // the debounced tab-order persist immediately.
                     .on_drop(cx.listener(|this, _: &DraggedTab, _window, cx| {
                         this.dragging = None;
+                        this.flush_layout_save(cx);
                         cx.notify();
                     }))
                     // Left click selects; right click opens the context menu below.

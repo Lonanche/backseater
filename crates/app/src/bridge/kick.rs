@@ -264,14 +264,61 @@ fn resolve_kick_message(msg: &mut bks_core::Message, registry: &EmoteRegistry) {
 
 /// Fills Kick standard badges with their bundled asset path and drops any with no
 /// known image. Subscriber badges already carry a CDN url (filled by the connector
-/// from channel resolution), so they're kept as-is. Standard badges share one
-/// interned `Arc<Badge>` process-wide per badge id.
+/// from channel resolution), so they're kept as-is. Known bundled standard badges
+/// hit a lock-free `OnceLock<HashMap>` fast path; unknown or custom-titled badges
+/// fall back to an interned mutex cache.
 fn resolve_kick_badges(msg: &mut bks_core::Message) {
+    static STATIC_BADGES: OnceLock<HashMap<&'static str, Arc<bks_core::Badge>>> = OnceLock::new();
     static INTERNED: OnceLock<Mutex<HashMap<String, Arc<bks_core::Badge>>>> = OnceLock::new();
+    let statics = STATIC_BADGES.get_or_init(|| {
+        const DEFAULTS: &[(&str, &str)] = &[
+            ("bot", "Bot"),
+            ("broadcaster", "Broadcaster"),
+            ("founder", "Founder"),
+            ("moderator", "Moderator"),
+            ("og", "OG"),
+            ("sidekick", "Sidekick"),
+            ("staff", "Staff"),
+            ("sub_gifter", "Sub Gifter"),
+            ("subscriber", "Subscriber"),
+            ("trainwreckstv", "TrainwrecksTV"),
+            ("verified", "Verified"),
+            ("vip", "VIP"),
+        ];
+        DEFAULTS
+            .iter()
+            .filter_map(|&(id, title)| {
+                let path = crate::assets::kick_badge_path(id)?;
+                Some((
+                    id,
+                    Arc::new(bks_core::Badge {
+                        id: id.to_string(),
+                        url: path.to_string(),
+                        title: Some(title.to_string()),
+                        info: None,
+                    }),
+                ))
+            })
+            .collect()
+    });
+
     let mut resolved = Vec::with_capacity(msg.author.badges.len());
     for badge in msg.author.badges.drain(..) {
         if !badge.url.is_empty() {
             resolved.push(badge); // Already resolved (subscriber tier image or v2).
+            continue;
+        }
+        if let Some(entry) = statics.get(badge.id.as_str()) {
+            if entry.title == badge.title {
+                resolved.push(Arc::clone(entry));
+            } else {
+                resolved.push(Arc::new(bks_core::Badge {
+                    id: badge.id.clone(),
+                    url: entry.url.clone(),
+                    title: badge.title.clone(),
+                    info: None,
+                }));
+            }
             continue;
         }
         let Some(path) = crate::assets::kick_badge_path(&badge.id) else {

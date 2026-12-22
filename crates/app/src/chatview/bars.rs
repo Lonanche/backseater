@@ -503,7 +503,7 @@ impl ChatView {
         // is canvas-measured into `pin_overlay_height` for the jump offset —
         // all-collapsed measures 0.
         let height_cell = self.pin_overlay_height.clone();
-        let mut col = v_flex().absolute().top_0().left_0().right_0().child(
+        let mut col = v_flex().w_full().child(
             v_flex().relative().children(cards).child(
                 gpui::canvas(
                     move |b, _, _| height_cell.set(b.size.height),
@@ -562,7 +562,15 @@ impl ChatView {
                 ),
             );
         }
-        Some(col.into_any_element())
+        Some(
+            gpui::image_cache(self.image_cache.clone())
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .child(col)
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_pin_banner(

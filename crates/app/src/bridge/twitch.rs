@@ -76,32 +76,34 @@ pub(super) async fn poll_twitch_live(
             } else {
                 seeded = false;
                 live_seen = false;
-                let auth = session.twitch_connect_auth().await.1;
-                let needs_upgrade = !last_cache_authed && auth.is_some();
-                if last_cache.is_none() || needs_upgrade {
-                    let from_helix = match (auth.as_ref(), status.user_id.as_deref()) {
-                        (Some(auth), Some(user_id)) => {
-                            last_cache_authed = true;
-                            match bks_twitch::fetch_last_stream(user_id, auth).await {
-                                Ok(last) => last,
-                                Err(err) => {
-                                    tracing::debug!(
-                                        "twitch Helix last-stream fetch failed for {channel}: {err:#}"
-                                    );
-                                    None
+                if last_cache.is_none() || !last_cache_authed {
+                    let auth = session.twitch_connect_auth().await.1;
+                    let needs_upgrade = !last_cache_authed && auth.is_some();
+                    if last_cache.is_none() || needs_upgrade {
+                        let from_helix = match (auth.as_ref(), status.user_id.as_deref()) {
+                            (Some(auth), Some(user_id)) => {
+                                last_cache_authed = true;
+                                match bks_twitch::fetch_last_stream(user_id, auth).await {
+                                    Ok(last) => last,
+                                    Err(err) => {
+                                        tracing::debug!(
+                                            "twitch Helix last-stream fetch failed for {channel}: {err:#}"
+                                        );
+                                        None
+                                    }
                                 }
                             }
-                        }
-                        _ => None,
-                    };
-                    last_cache = Some(from_helix.or_else(|| {
-                        status.last_started_at.map(|started_at| LastStream {
-                            started_at,
-                            ended_at: None,
-                            title: status.last_title.clone(),
-                            game: String::new(),
-                        })
-                    }));
+                            _ => None,
+                        };
+                        last_cache = Some(from_helix.or_else(|| {
+                            status.last_started_at.map(|started_at| LastStream {
+                                started_at,
+                                ended_at: None,
+                                title: status.last_title.clone(),
+                                game: String::new(),
+                            })
+                        }));
+                    }
                 }
             }
             Ok((

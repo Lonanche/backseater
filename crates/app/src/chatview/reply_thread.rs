@@ -46,6 +46,7 @@ impl ChatView {
         // laid-out check isn't fooled by a previous open's stale bounds.
         self.reply_chain_scroll = gpui::ScrollHandle::new();
         self.scroll_to_newest.reply_chain = true;
+        self.scroll_to_newest_attempts[1] = 0;
         self.input.update(cx, |this, cx| this.focus(window, cx));
         cx.notify();
     }
@@ -68,12 +69,15 @@ impl ChatView {
         // laid-out check isn't fooled by a previous open's stale bounds.
         self.thread_scroll = gpui::ScrollHandle::new();
         self.scroll_to_newest.panel = true;
+        self.scroll_to_newest_attempts[0] = 0;
         cx.notify();
     }
 
     /// Closes the thread panel.
     pub(super) fn close_thread_panel(&mut self, cx: &mut Context<Self>) {
         self.thread_panel = None;
+        self.scroll_to_newest.panel = false;
+        self.scroll_to_newest_attempts[0] = 0;
         cx.notify();
     }
 
@@ -82,17 +86,24 @@ impl ChatView {
     /// `open_thread_panel`/`start_reply`), so its `bounds()` start zero and only
     /// become non-zero once the list has actually laid out — the signal this uses
     /// to know the `scroll_to_bottom` has real content to act on before clearing
-    /// the flag. Until then it keeps the flag and schedules another frame. Called
-    /// from render; the view rebuilds each frame while the view is open.
+    /// the flag. Bounded to a few layout frames so a genuinely 0-height scroll
+    /// container cannot spin `cx.notify()` indefinitely.
     pub(super) fn open_at_bottom(
         &mut self,
         target: ScrollTarget,
         scroll: &gpui::ScrollHandle,
         cx: &mut Context<Self>,
     ) {
-        let flag = match target {
-            ScrollTarget::Panel => &mut self.scroll_to_newest.panel,
-            ScrollTarget::ReplyChain => &mut self.scroll_to_newest.reply_chain,
+        const MAX_SCROLL_TO_BOTTOM_ATTEMPTS: u8 = 4;
+        let (flag, attempts) = match target {
+            ScrollTarget::Panel => (
+                &mut self.scroll_to_newest.panel,
+                &mut self.scroll_to_newest_attempts[0],
+            ),
+            ScrollTarget::ReplyChain => (
+                &mut self.scroll_to_newest.reply_chain,
+                &mut self.scroll_to_newest_attempts[1],
+            ),
         };
         if !*flag {
             return;
@@ -101,13 +112,17 @@ impl ChatView {
         // A just-built list reports zero bounds for a frame (not painted yet), so
         // `scroll_to_bottom` has nothing to act on. Once it's been laid out
         // (non-zero height) the scroll has taken — whether the list overflows or
-        // fits fully — so clear the flag; until then keep it and request another
-        // frame. This avoids spinning on a short, non-overflowing thread (whose
-        // `max_offset` stays 0).
+        // fits fully — so clear the flag; until then retry for a bounded number
+        // of frames so a genuinely 0-height container cannot spin `cx.notify()`.
         if scroll.bounds().size.height > px(0.) {
             *flag = false;
-        } else {
+            *attempts = 0;
+        } else if *attempts < MAX_SCROLL_TO_BOTTOM_ATTEMPTS {
+            *attempts += 1;
             cx.notify();
+        } else {
+            *flag = false;
+            *attempts = 0;
         }
     }
 
@@ -248,6 +263,7 @@ impl ChatView {
                 cx.listener(|this, _, _, cx| {
                     this.replying_to = None;
                     this.scroll_to_newest.reply_chain = false;
+                    this.scroll_to_newest_attempts[1] = 0;
                     cx.notify();
                 }),
             );

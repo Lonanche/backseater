@@ -11,6 +11,7 @@
 #[derive(Clone)]
 struct Term {
     text: String,
+    is_ascii: bool,
     sound: bool,
 }
 
@@ -40,9 +41,14 @@ impl MentionMatcher {
     pub fn with_sound(terms: impl IntoIterator<Item = (String, bool)>) -> Self {
         let terms = terms
             .into_iter()
-            .map(|(t, sound)| Term {
-                text: normalize_term(&t),
-                sound,
+            .map(|(t, sound)| {
+                let text = normalize_term(&t);
+                let is_ascii = text.is_ascii();
+                Term {
+                    text,
+                    is_ascii,
+                    sound,
+                }
             })
             .filter(|t| !t.text.is_empty())
             .collect();
@@ -50,34 +56,41 @@ impl MentionMatcher {
     }
 
     /// Whether any term appears as a standalone word in `text`.
+    /// Splits `text` once across all terms with zero allocations.
     pub fn matches(&self, text: &str) -> bool {
-        self.match_terms(text).next().is_some()
+        if self.terms.is_empty() {
+            return false;
+        }
+        text.split(|c: char| !is_word_char(c))
+            .filter(|word| !word.is_empty())
+            .any(|word| self.terms.iter().any(|term| word_matches_term(word, term)))
     }
 
     /// Whether a match in `text` should play the alert sound: true when any
     /// *matching* term has sound enabled (a muted term still highlights).
     pub fn sound_for(&self, text: &str) -> bool {
-        self.match_terms(text).any(|t| t.sound)
-    }
-
-    /// All terms that appear as standalone words in `text`. Allocation-free:
-    /// this runs per visible chat row per repaint (the log tints mentions at
-    /// render), so the word split is re-walked lazily per term instead of
-    /// collected into a `Vec` — with the typical one or two terms that's
-    /// strictly cheaper. `@` is not a word char, so `@name` already splits to
-    /// `name` with no trimming; empty split segments never equal a (non-empty)
-    /// term.
-    fn match_terms<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a Term> + 'a {
-        self.terms.iter().filter(move |term| {
-            let term_ascii = term.text.is_ascii();
-            text.split(|c: char| !is_word_char(c)).any(|word| {
-                if term_ascii && word.is_ascii() {
-                    word.eq_ignore_ascii_case(&term.text)
-                } else {
-                    word.to_lowercase() == term.text
-                }
+        if !self.terms.iter().any(|t| t.sound) {
+            return false;
+        }
+        text.split(|c: char| !is_word_char(c))
+            .filter(|word| !word.is_empty())
+            .any(|word| {
+                self.terms
+                    .iter()
+                    .any(|term| term.sound && word_matches_term(word, term))
             })
-        })
+    }
+}
+
+/// Allocation-free whole-word case-insensitive match against a pre-lowercased
+/// [`Term`].
+fn word_matches_term(word: &str, term: &Term) -> bool {
+    if term.is_ascii && word.is_ascii() {
+        word.eq_ignore_ascii_case(&term.text)
+    } else {
+        word.chars()
+            .flat_map(char::to_lowercase)
+            .eq(term.text.chars())
     }
 }
 

@@ -302,7 +302,10 @@ fn remove_sink(channels: &mut HashMap<String, Channel>, channel: &str, id: u64) 
 /// (no-op until the channel id is known), using non-blocking `try_send` and
 /// pruning closed sinks so a stalled tab never blocks the shared socket loop.
 fn send_pending_meta(ch: &mut Channel, channel: &str) {
-    let Some(id) = ch.channel_id.clone() else {
+    if !ch.sinks.values().any(|s| !s.channel_meta_sent) {
+        return;
+    }
+    let Some(id) = ch.channel_id.as_deref() else {
         return;
     };
     ch.sinks.retain(|&sink_id, s| {
@@ -311,7 +314,7 @@ fn send_pending_meta(ch: &mut Channel, channel: &str) {
         }
         match s
             .sink
-            .try_send(ChatEvent::Channel(build_channel_meta(channel, &id)))
+            .try_send(ChatEvent::Channel(build_channel_meta(channel, id)))
         {
             Ok(()) => {
                 s.channel_meta_sent = true;
@@ -575,6 +578,18 @@ async fn run_session(
     let mut write_keepalive = write
         .is_some()
         .then(|| WsKeepalive::new(IDLE_PING, PONG_GRACE));
+    let read_ka_sleep = tokio::time::sleep_until(
+        read_keepalive
+            .as_ref()
+            .expect("read keepalive active")
+            .deadline(),
+    );
+    tokio::pin!(read_ka_sleep);
+    let write_ka_sleep = tokio::time::sleep_until(write_keepalive.as_ref().map_or_else(
+        || tokio::time::Instant::now() + IDLE_PING,
+        WsKeepalive::deadline,
+    ));
+    tokio::pin!(write_ka_sleep);
 
     // Non-blocking in-flight reconnect futures triggered by Twitch `RECONNECT`
     // messages so reconnecting one socket never stalls command handling or the
@@ -818,7 +833,7 @@ async fn run_session(
                     }
                 }
             }
-            _ = keepalive_wait_opt(read_keepalive.as_ref()) => {
+            _ = keepalive_wait_opt(read_keepalive.as_ref(), read_ka_sleep.as_mut()) => {
                 if let Some(ka) = read_keepalive.as_mut() {
                     match ka.on_timeout() {
                         KeepaliveAction::SendPing => {
@@ -902,7 +917,7 @@ async fn run_session(
                     }
                 }
             }
-            _ = keepalive_wait_opt(write_keepalive.as_ref()) => {
+            _ = keepalive_wait_opt(write_keepalive.as_ref(), write_ka_sleep.as_mut()) => {
                 if let Some(ka) = write_keepalive.as_mut() {
                     match ka.on_timeout() {
                         KeepaliveAction::SendPing => {
@@ -943,9 +958,9 @@ async fn poll_reconnect(fut: &mut Option<ReconnectFuture>) -> anyhow::Result<Irc
     }
 }
 
-async fn keepalive_wait_opt(ka: Option<&WsKeepalive>) {
+async fn keepalive_wait_opt(ka: Option<&WsKeepalive>, sleep: Pin<&mut tokio::time::Sleep>) {
     match ka {
-        Some(ka) => ka.wait().await,
+        Some(ka) => ka.wait_pinned(sleep).await,
         None => std::future::pending().await,
     }
 }
@@ -1016,9 +1031,10 @@ async fn handle_read(
     let mut needs_reconnect = false;
     match typed {
         tmi::Message::RoomState(rs) => {
-            let key = channel_key(rs.channel());
-            if let Some(ch) = channels.get_mut(&key) {
-                ch.channel_id = Some(rs.channel_id().to_string());
+            if let Some(ch) = get_channel_mut(channels, rs.channel()) {
+                if ch.channel_id.is_none() {
+                    ch.channel_id = Some(rs.channel_id().to_string());
+                }
                 send_pending_meta(ch, rs.channel());
                 let changed = merge_roomstate(&mut ch.modes, &rs);
                 let modes = ch.modes;
@@ -1042,9 +1058,10 @@ async fn handle_read(
             }
         }
         tmi::Message::Privmsg(pm) => {
-            let key = channel_key(pm.channel());
-            if let Some(ch) = channels.get_mut(&key) {
-                ch.channel_id = Some(pm.channel_id().to_string());
+            if let Some(ch) = get_channel_mut(channels, pm.channel()) {
+                if ch.channel_id.is_none() {
+                    ch.channel_id = Some(pm.channel_id().to_string());
+                }
                 send_pending_meta(ch, pm.channel());
                 let first_message = msg.tag(tmi::Tag::FirstMsg) == Some("1");
                 let returning_chatter = msg.tag("returning-chatter") == Some("1");
@@ -1280,6 +1297,25 @@ fn merge_roomstate(modes: &mut ChatModes, rs: &tmi::RoomState) -> bool {
 /// The routing key for a channel: `#name` lowercased, matching how tabs register.
 fn channel_key(channel: &str) -> String {
     format!("#{}", bks_core::channel_login(channel))
+}
+
+/// Looks up a channel in `channels` without allocating when `raw` is already in
+/// canonical `#lowercase` form (the 99.9% Twitch IRC fast path).
+fn get_channel_mut<'a>(
+    channels: &'a mut HashMap<String, Channel>,
+    raw: &str,
+) -> Option<&'a mut Channel> {
+    if raw.starts_with('#')
+        && !raw.starts_with("##")
+        && raw.is_ascii()
+        && !raw
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_whitespace())
+    {
+        channels.get_mut(raw)
+    } else {
+        channels.get_mut(&channel_key(raw))
+    }
 }
 
 /// Waits until at least one channel is registered, or returns `true` on shutdown.

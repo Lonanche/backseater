@@ -1,6 +1,6 @@
 //! YouTube InnerTube + optional Official API chat bridge and 7TV/custom-emoji resolution.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bks_emotes::EmoteRegistry;
@@ -31,14 +31,16 @@ pub(super) async fn run_youtube(
     let mut login = session.subscribe();
     let initial_login = login.borrow_and_update().clone();
     let mut last_yt_gen = initial_login.youtube_generation;
+    let mut yt_channel_id = initial_login.youtube_channel_id;
     let mut mod_status = YoutubeModStatus::default();
-    if let Some(status) = mod_status.login_changed(initial_login.youtube_channel_id)
+    if let Some(status) = mod_status.login_changed(yt_channel_id.clone())
         && tx.send(status).await.is_err()
     {
         return;
     }
     let mut registry = EmoteRegistry::with_globals(seventv_globals().await);
     let mut native_emotes: Vec<Arc<bks_core::Emote>> = Vec::new();
+    let mut native_by_name: HashMap<String, Arc<bks_core::Emote>> = HashMap::new();
     let mut seen_native_names: HashSet<String> = HashSet::new();
     let mut seventv = SeventvLiveDriver::new(bks_core::Platform::YouTube);
     let mut pending: VecDeque<ChatEvent> = VecDeque::new();
@@ -86,11 +88,11 @@ pub(super) async fn run_youtube(
                         continue;
                     }
                     last_yt_gen = now.youtube_generation;
-                    let me = now.youtube_channel_id;
+                    yt_channel_id = now.youtube_channel_id;
                     // A different (or no) account: drop the feed bound to the old one.
                     official.stop(&channel, &tx).await;
                     official.reset();
-                    if let Some(status) = mod_status.login_changed(me)
+                    if let Some(status) = mod_status.login_changed(yt_channel_id.clone())
                         && tx.send(status).await.is_err() {
                             break;
                         }
@@ -101,9 +103,13 @@ pub(super) async fn run_youtube(
         };
         let forward = match event {
             ChatEvent::Message(mut msg) => {
-                if native_emotes.len() < 1024
+                let prev_len = native_emotes.len();
+                if prev_len < 1024
                     && harvest_emotes(&msg, &mut native_emotes, &mut seen_native_names)
                 {
+                    for emote in &native_emotes[prev_len..] {
+                        native_by_name.insert(emote.name.clone(), Arc::clone(emote));
+                    }
                     let ch = seventv.channel_name().unwrap_or(&msg.channel);
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
                     emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
@@ -113,19 +119,22 @@ pub(super) async fn run_youtube(
                     Arc::make_mut(&mut msg),
                     fallback,
                     &registry,
-                    &native_emotes,
+                    &native_by_name,
                 );
-                let me = session.login_state().youtube_channel_id;
-                if let Some(status) = mod_status.own_message(me.as_deref(), &msg) {
+                if let Some(status) = mod_status.own_message(yt_channel_id.as_deref(), &msg) {
                     let _ = tx.send(status).await;
                 }
                 ChatEvent::Message(msg)
             }
             ChatEvent::Event(mut ev) => {
+                let prev_len = native_emotes.len();
                 if let Some(msg) = &ev.message
-                    && native_emotes.len() < 1024
+                    && prev_len < 1024
                     && harvest_emotes(msg, &mut native_emotes, &mut seen_native_names)
                 {
+                    for emote in &native_emotes[prev_len..] {
+                        native_by_name.insert(emote.name.clone(), Arc::clone(emote));
+                    }
                     let ch = seventv
                         .channel_name()
                         .or_else(|| (!msg.channel.is_empty()).then_some(msg.channel.as_str()))
@@ -134,12 +143,12 @@ pub(super) async fn run_youtube(
                     emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
                 }
                 let fallback = seventv.channel_name().unwrap_or(&channel);
-                resolve_youtube_event(&mut ev, fallback, &registry, &native_emotes);
+                resolve_youtube_event(&mut ev, fallback, &registry, &native_by_name);
                 ChatEvent::Event(ev)
             }
             ChatEvent::Channel(meta) => {
-                let me = session.login_state().youtube_channel_id;
-                if let Some(status) = mod_status.owner_known(me, meta.id.clone()) {
+                if let Some(status) = mod_status.owner_known(yt_channel_id.clone(), meta.id.clone())
+                {
                     let _ = tx.send(status).await;
                 }
                 // Drain `stream` concurrently while 7TV emotes load so the
@@ -302,7 +311,7 @@ fn resolve_youtube_message(
     msg: &mut bks_core::Message,
     fallback_channel: &str,
     registry: &EmoteRegistry,
-    native_emotes: &[Arc<bks_core::Emote>],
+    native_by_name: &HashMap<String, Arc<bks_core::Emote>>,
 ) {
     if msg.channel.is_empty() && !fallback_channel.is_empty() {
         msg.channel = fallback_channel.to_string();
@@ -317,7 +326,7 @@ fn resolve_youtube_message(
         msg.elements = registry.resolve_elements(ch, els);
     }
     let els = std::mem::take(&mut msg.elements);
-    msg.elements = resolve_youtube_emojis(els, native_emotes);
+    msg.elements = resolve_youtube_emojis(els, native_by_name);
 }
 
 /// Resolves 7TV + `:shortcut:` YouTube emotes on an event's attached message
@@ -327,14 +336,14 @@ fn resolve_youtube_event(
     ev: &mut bks_platform::EventPayload,
     fallback_channel: &str,
     registry: &EmoteRegistry,
-    native_emotes: &[Arc<bks_core::Emote>],
+    native_by_name: &HashMap<String, Arc<bks_core::Emote>>,
 ) {
     if let Some(msg) = &mut ev.message {
         resolve_youtube_message(
             Arc::make_mut(msg),
             fallback_channel,
             registry,
-            native_emotes,
+            native_by_name,
         );
     }
 }
@@ -344,12 +353,12 @@ fn resolve_youtube_event(
 /// words never turn into images.
 fn resolve_youtube_emojis(
     elements: Vec<bks_core::MessageElement>,
-    emotes: &[Arc<bks_core::Emote>],
+    emotes: &HashMap<String, Arc<bks_core::Emote>>,
 ) -> Vec<bks_core::MessageElement> {
     use bks_core::MessageElement;
     let is_shortcut = |word: &str| word.len() > 2 && word.starts_with(':') && word.ends_with(':');
     let has_any = elements.iter().any(
-        |el| matches!(el, MessageElement::Text { text, .. } if text.split(' ').any(is_shortcut)),
+        |el| matches!(el, MessageElement::Text { text, .. } if text.split(' ').any(|w| is_shortcut(w) && emotes.contains_key(w))),
     );
     if emotes.is_empty() || !has_any {
         return elements;
@@ -365,9 +374,7 @@ fn resolve_youtube_emojis(
             if i > 0 {
                 buf.push(' ');
             }
-            let emote = is_shortcut(word)
-                .then(|| emotes.iter().find(|e| e.name == word))
-                .flatten();
+            let emote = is_shortcut(word).then(|| emotes.get(word)).flatten();
             match emote {
                 Some(emote) => {
                     if !buf.is_empty() {
@@ -552,13 +559,16 @@ mod tests {
                 tooltip: EmoteTooltip::provider("7TV"),
             },
         );
-        let native_emotes = vec![Arc::new(Emote {
-            id: "yt1".into(),
-            name: ":ytcool:".into(),
-            url: "https://yt3.ggpht.com/cool.png".into(),
-            animated: false,
-            tooltip: EmoteTooltip::provider("YouTube"),
-        })];
+        let native_by_name = HashMap::from([(
+            ":ytcool:".to_string(),
+            Arc::new(Emote {
+                id: "yt1".into(),
+                name: ":ytcool:".into(),
+                url: "https://yt3.ggpht.com/cool.png".into(),
+                animated: false,
+                tooltip: EmoteTooltip::provider("YouTube"),
+            }),
+        )]);
 
         let mut payload = EventPayload {
             platform: Platform::YouTube,
@@ -595,7 +605,7 @@ mod tests {
             details: EventDetails::default(),
         };
 
-        resolve_youtube_event(&mut payload, "@streamer", &registry, &native_emotes);
+        resolve_youtube_event(&mut payload, "@streamer", &registry, &native_by_name);
 
         let msg = payload.message.as_ref().expect("attached message");
         assert_eq!(msg.channel, "@streamer");

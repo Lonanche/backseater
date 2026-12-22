@@ -85,6 +85,15 @@ fn has_host(url: &str) -> bool {
 /// [`Text`]: MessageElement::Text
 /// [`Link`]: MessageElement::Link
 pub fn linkify(elements: Vec<MessageElement>) -> Vec<MessageElement> {
+    let any_candidate = elements.iter().any(|el| {
+        matches!(
+            el,
+            MessageElement::Text { text, .. } if text.contains("://") || text.contains("www.")
+        )
+    });
+    if !any_candidate {
+        return elements;
+    }
     let mut out = Vec::with_capacity(elements.len());
     for element in elements {
         let MessageElement::Text { text, color } = element else {
@@ -95,7 +104,7 @@ pub fn linkify(elements: Vec<MessageElement>) -> Vec<MessageElement> {
             out.push(MessageElement::Text { text, color });
             continue;
         }
-        split_text_run(&text, color, &mut out);
+        split_text_run(text, color, &mut out);
     }
     out
 }
@@ -103,56 +112,72 @@ pub fn linkify(elements: Vec<MessageElement>) -> Vec<MessageElement> {
 /// Walks one text run, coalescing whitespace and unmatched words into `Text`
 /// runs while replacing matched words with the element produced by `extract`.
 ///
+/// Uses a byte-slice cursor into `text` so unmatched runs move the original
+/// `String` through without reallocating and matched runs slice prose spans
+/// once instead of pushing word-by-word into an intermediate buffer.
+///
 /// Leading wrapper punctuation (e.g. `(` in `(https://x.com)` or `(@alice)`) is
 /// peeled off before calling `extract` and kept as prose; any trailing suffix
 /// returned by `extract` is also kept as prose.
 fn split_word_run(
-    text: &str,
+    text: String,
     color: Option<crate::message::Color>,
     out: &mut Vec<MessageElement>,
     mut extract: impl FnMut(&str) -> Option<(MessageElement, &str)>,
 ) {
-    let mut pending = String::new();
-    let flush = |pending: &mut String, out: &mut Vec<MessageElement>| {
-        if !pending.is_empty() {
-            out.push(MessageElement::Text {
-                text: std::mem::take(pending),
-                color,
-            });
-        }
-    };
+    let mut cursor = 0usize;
+    let mut pos = 0usize;
+    let mut matched = false;
 
-    // Iterate over words while preserving the exact whitespace between them.
-    let mut rest = text;
-    while !rest.is_empty() {
+    while pos < text.len() {
+        let rest = &text[pos..];
         let ws_end = rest
             .find(|c: char| !c.is_whitespace())
             .unwrap_or(rest.len());
         if ws_end > 0 {
-            pending.push_str(&rest[..ws_end]);
-            rest = &rest[ws_end..];
+            pos += ws_end;
             continue;
         }
-        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let word = &rest[..word_end];
-        rest = &rest[word_end..];
+        let word_end_rel = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word_start = pos;
+        let word_end = pos + word_end_rel;
+        let word = &text[word_start..word_end];
+        pos = word_end;
 
         // Peel leading wrappers like `(` so `(https://x.com)` and `(@alice)` still match.
         let lead = leading_len(word);
         if let Some((element, trailing)) = extract(&word[lead..]) {
-            pending.push_str(&word[..lead]); // leading punctuation as prose
-            flush(&mut pending, out);
+            matched = true;
+            let match_start = word_start + lead;
+            if match_start > cursor {
+                out.push(MessageElement::Text {
+                    text: text[cursor..match_start].to_string(),
+                    color,
+                });
+            }
             out.push(element);
-            pending.push_str(trailing); // trailing punctuation as prose
-            continue;
+            cursor = word_end - trailing.len();
         }
-        pending.push_str(word);
     }
-    flush(&mut pending, out);
+
+    if !matched {
+        if !text.is_empty() {
+            out.push(MessageElement::Text { text, color });
+        }
+    } else if cursor < text.len() {
+        out.push(MessageElement::Text {
+            text: text[cursor..].to_string(),
+            color,
+        });
+    }
 }
 
 /// Walks one text run, emitting alternating `Text` and `Link` elements.
-fn split_text_run(text: &str, color: Option<crate::message::Color>, out: &mut Vec<MessageElement>) {
+fn split_text_run(
+    text: String,
+    color: Option<crate::message::Color>,
+    out: &mut Vec<MessageElement>,
+) {
     split_word_run(text, color, out, |candidate| {
         if !is_url(candidate) {
             return None;
@@ -186,6 +211,12 @@ fn is_name_char(c: char) -> bool {
 /// [`Text`]: MessageElement::Text
 /// [`Mention`]: MessageElement::Mention
 pub fn mentionize(elements: Vec<MessageElement>) -> Vec<MessageElement> {
+    let any_candidate = elements
+        .iter()
+        .any(|el| matches!(el, MessageElement::Text { text, .. } if text.contains('@')));
+    if !any_candidate {
+        return elements;
+    }
     let mut out = Vec::with_capacity(elements.len());
     for element in elements {
         let MessageElement::Text { text, color } = element else {
@@ -196,14 +227,14 @@ pub fn mentionize(elements: Vec<MessageElement>) -> Vec<MessageElement> {
             out.push(MessageElement::Text { text, color });
             continue;
         }
-        split_mention_run(&text, color, &mut out);
+        split_mention_run(text, color, &mut out);
     }
     out
 }
 
 /// Walks one text run, emitting alternating `Text` and `Mention` elements.
 fn split_mention_run(
-    text: &str,
+    text: String,
     color: Option<crate::message::Color>,
     out: &mut Vec<MessageElement>,
 ) {

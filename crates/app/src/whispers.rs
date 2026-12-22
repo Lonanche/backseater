@@ -5,19 +5,19 @@
 //! notifications and outgoing `/w` sends).
 
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
-use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
+use gpui::{Context, Entity, FontWeight, ListState, SharedString, Window, div, list, px};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement;
 use gpui_component::{ActiveTheme, Disableable as _, Sizable, h_flex, v_flex};
 
 use crate::commands;
 use crate::render;
-use crate::session::{Session, twitch_granted_scopes, twitch_scope_missing};
+use crate::session::{Session, twitch_scope_missing};
 
 const MAX_WHISPERS: usize = 500;
 
@@ -48,6 +48,11 @@ pub struct WhisperStore {
     seen_ids: VecDeque<String>,
     seen_id_set: HashSet<String>,
     next_id: u64,
+    generation: u64,
+    /// Cached unique conversation partners (most-recent activity first),
+    /// kept in sync with `entries` so renders never rescan the whole deque.
+    cached_peers: Vec<(String, String)>,
+    peer_set: HashSet<String>,
 }
 
 impl WhisperStore {
@@ -127,19 +132,49 @@ impl WhisperStore {
         if peer_login.is_empty() || text.trim().is_empty() {
             return false;
         }
+        let peer_label = peer_name.clone();
         self.next_id += 1;
         self.entries.push_back(WhisperEntry {
             id: self.next_id,
-            peer_login,
+            peer_login: peer_login.clone(),
             peer_name,
             outgoing,
             text,
             timestamp,
         });
+        let mut evicted = false;
         while self.entries.len() > MAX_WHISPERS {
             self.entries.pop_front();
+            evicted = true;
+        }
+        self.generation += 1;
+        if evicted {
+            self.rebuild_peers();
+        } else {
+            if let Some(pos) = self
+                .cached_peers
+                .iter()
+                .position(|(login, _)| login == &peer_login)
+            {
+                self.cached_peers.remove(pos);
+            } else {
+                self.peer_set.insert(peer_login.clone());
+            }
+            self.cached_peers.insert(0, (peer_login, peer_label));
         }
         true
+    }
+
+    fn rebuild_peers(&mut self) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+        for entry in self.entries.iter().rev() {
+            if seen.insert(entry.peer_login.as_str()) {
+                out.push((entry.peer_login.clone(), entry.peer_label().to_string()));
+            }
+        }
+        self.peer_set = out.iter().map(|(login, _)| login.clone()).collect();
+        self.cached_peers = out;
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -147,21 +182,47 @@ impl WhisperStore {
         self.seen_id_set.clear();
         if !self.entries.is_empty() {
             self.entries.clear();
+            self.cached_peers.clear();
+            self.peer_set.clear();
+            self.generation += 1;
             cx.notify();
         }
     }
 
-    /// Unique conversation partners sorted with most-recent activity first.
-    pub fn peers(&self) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
-        for entry in self.entries.iter().rev() {
-            if !out.iter().any(|(login, _)| login == &entry.peer_login) {
-                out.push((entry.peer_login.clone(), entry.peer_label().to_string()));
-            }
-        }
-        out
+    /// Monotonic generation bumped whenever `entries` changes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
+    /// Unique conversation partners sorted with most-recent activity first.
+    pub fn peers(&self) -> &[(String, String)] {
+        &self.cached_peers
+    }
+
+    /// O(1) membership check for a peer login (case-insensitive ASCII).
+    pub fn has_peer(&self, login: &str) -> bool {
+        if login.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.peer_set.contains(&login.to_ascii_lowercase())
+        } else {
+            self.peer_set.contains(login)
+        }
+    }
+
+    /// O(1) lookup by `id` using `index_hint`, falling back to binary search
+    /// if a concurrent push/trim shifted indices between render and prepaint.
+    fn entry_by_id_hint(&self, id: u64, index_hint: usize) -> Option<&WhisperEntry> {
+        if let Some(entry) = self.entries.get(index_hint)
+            && entry.id == id
+        {
+            return Some(entry);
+        }
+        self.entries
+            .binary_search_by_key(&id, |e| e.id)
+            .ok()
+            .and_then(|ix| self.entries.get(ix))
+    }
+
+    #[cfg(test)]
     pub fn filtered<'a>(
         &'a self,
         peer_login: Option<&'a str>,
@@ -277,6 +338,12 @@ pub struct WhisperTabView {
     msg_input: Entity<InputState>,
     send_error: Option<String>,
     sending: bool,
+    list_state: ListState,
+    row_keys: Vec<u64>,
+    rows: Rc<[(u64, usize)]>,
+    synced_generation: Option<u64>,
+    synced_peer: Option<String>,
+    font_size: f32,
     _subs: Vec<gpui::Subscription>,
 }
 
@@ -291,11 +358,7 @@ impl WhisperTabView {
         let msg_input = cx.new(|cx| InputState::new(window, cx).placeholder("Send a whisper..."));
         let sub_store = cx.observe(&store, |this, store, cx| {
             if let Some(sel) = &this.selected_peer
-                && !store
-                    .read(cx)
-                    .peers()
-                    .iter()
-                    .any(|(login, _)| login.eq_ignore_ascii_case(sel))
+                && !store.read(cx).has_peer(sel)
             {
                 this.selected_peer = None;
             }
@@ -314,6 +377,12 @@ impl WhisperTabView {
             msg_input,
             send_error: None,
             sending: false,
+            list_state: crate::mentions::list_state(),
+            row_keys: Vec::new(),
+            rows: Rc::from([]),
+            synced_generation: None,
+            synced_peer: None,
+            font_size: 0.,
             _subs: vec![sub_store, sub_enter],
         }
     }
@@ -417,15 +486,36 @@ impl WhisperTabView {
 
 impl Render for WhisperTabView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let peers = store.peers();
+        let (store_is_empty, peers) = {
+            let store = self.store.read(cx);
+            let generation = store.generation();
+            if self.synced_generation != Some(generation) || self.synced_peer != self.selected_peer
+            {
+                let selected = self.selected_peer.as_deref();
+                let mut keys = Vec::with_capacity(store.entries.len());
+                let mut rows = Vec::with_capacity(store.entries.len());
+                for (entry_ix, entry) in store.entries.iter().enumerate() {
+                    if selected.is_none_or(|p| entry.peer_login.eq_ignore_ascii_case(p)) {
+                        keys.push(entry.id);
+                        rows.push((entry.id, entry_ix));
+                    }
+                }
+                crate::mentions::sync_list(&self.list_state, &self.row_keys, &keys);
+                self.row_keys = keys;
+                self.rows = Rc::from(rows);
+                self.synced_generation = Some(generation);
+                self.synced_peer = self.selected_peer.clone();
+            }
+            (store.is_empty(), store.peers().to_vec())
+        };
         let selected_peer = self.selected_peer.as_deref();
-        let rows: Vec<WhisperEntry> = store.filtered(selected_peer).cloned().collect();
         let font_size = crate::settings::chat_font_size();
+        if self.font_size != font_size {
+            self.font_size = font_size;
+            self.list_state.remeasure();
+        }
         let logged_in = self.session.login_state().twitch.is_some();
-        let scopes_missing = logged_in
-            && twitch_granted_scopes().is_some_and(|s| !s.is_empty())
-            && twitch_scope_missing(commands::SCOPE_WHISPERS_READ);
+        let scopes_missing = logged_in && twitch_scope_missing(commands::SCOPE_WHISPERS_READ);
 
         let peer_strip = (!peers.is_empty()).then(|| {
             h_flex()
@@ -462,8 +552,11 @@ impl Render for WhisperTabView {
                 }))
         });
 
-        let list_content: gpui::AnyElement = if rows.is_empty() {
+        let body_content: gpui::AnyElement = if self.rows.is_empty() {
             div()
+                .id("whispers-scroll")
+                .flex_1()
+                .min_h_0()
                 .px_3()
                 .py_4()
                 .text_size(px(font_size * 0.9))
@@ -477,64 +570,81 @@ impl Render for WhisperTabView {
                 })
                 .into_any_element()
         } else {
-            v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .gap_1p5()
-                .children(rows.into_iter().map(|entry| {
-                    let local_ts = entry
-                        .timestamp
-                        .with_timezone(&Local)
-                        .format("%H:%M")
-                        .to_string();
-                    let dir = if entry.outgoing { "To" } else { "From" };
-                    let peer_label = SharedString::from(format!("{dir} {}", entry.peer_label()));
-                    let peer_login = entry.peer_login.clone();
-                    h_flex()
-                        .id(("whisper-row", entry.id))
-                        .w_full()
-                        .items_baseline()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(render::row_hover()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let target = peer_login.clone();
-                            this.to_input
-                                .update(cx, |s, cx| s.set_value(target, window, cx));
-                            this.msg_input.update(cx, |s, cx| s.focus(window, cx));
-                        }))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(SharedString::from(local_ts)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(font_size))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if entry.outgoing {
-                                    cx.theme().muted_foreground
-                                } else {
-                                    cx.theme().link
-                                })
-                                .child(peer_label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(font_size))
-                                .child(SharedString::from(entry.text)),
-                        )
-                }))
-                .into_any_element()
+            let store_handle = self.store.clone();
+            let rows = Rc::clone(&self.rows);
+            let to_input = self.to_input.clone();
+            let msg_input = self.msg_input.clone();
+            let content = list(self.list_state.clone(), move |ix, _window, cx| {
+                let Some(&(id, entry_ix)) = rows.get(ix) else {
+                    return div().into_any_element();
+                };
+                let store_ref = store_handle.read(cx);
+                let Some(entry) = store_ref.entry_by_id_hint(id, entry_ix) else {
+                    return div().into_any_element();
+                };
+                let local_ts = entry
+                    .timestamp
+                    .with_timezone(&Local)
+                    .format("%H:%M")
+                    .to_string();
+                let dir = if entry.outgoing { "To" } else { "From" };
+                let peer_label = SharedString::from(format!("{dir} {}", entry.peer_label()));
+                let peer_login = entry.peer_login.clone();
+                let text = SharedString::from(entry.text.clone());
+                let outgoing = entry.outgoing;
+                let to_input = to_input.clone();
+                let msg_input = msg_input.clone();
+                div()
+                    .px_3()
+                    .py(px(3.))
+                    .child(
+                        h_flex()
+                            .id(("whisper-row", id))
+                            .w_full()
+                            .items_baseline()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(render::row_hover()))
+                            .on_click(move |_, window, cx| {
+                                let target = peer_login.clone();
+                                to_input.update(cx, |s, cx| s.set_value(target, window, cx));
+                                msg_input.update(cx, |s, cx| s.focus(window, cx));
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(SharedString::from(local_ts)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(font_size))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if outgoing {
+                                        cx.theme().muted_foreground
+                                    } else {
+                                        cx.theme().link
+                                    })
+                                    .child(peer_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(font_size))
+                                    .child(text),
+                            ),
+                    )
+                    .into_any_element()
+            })
+            .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
+            .size_full();
+            crate::mentions::list_body("whispers-scroll", &self.list_state, font_size, content)
         };
 
         let _ = window;
@@ -576,7 +686,7 @@ impl Render for WhisperTabView {
                                     ),
                             ),
                     )
-                    .when(!self.store.read(cx).is_empty(), |bar| {
+                    .when(!store_is_empty, |bar| {
                         bar.child(
                             Button::new("whispers-clear")
                                 .label("Clear")
@@ -591,14 +701,7 @@ impl Render for WhisperTabView {
                     }),
             )
             .when_some(peer_strip, |col, strip| col.child(strip))
-            .child(
-                div()
-                    .id("whispers-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(list_content),
-            )
+            .child(body_content)
             .when_some(self.send_error.as_ref(), |col, err| {
                 col.child(
                     div()

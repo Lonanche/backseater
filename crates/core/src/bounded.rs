@@ -86,20 +86,19 @@ impl<T: Eq + Hash + Clone> BoundedSet<T> {
     /// Inserts `value`, returning `true` if it was newly added or `false` if it
     /// was already present (or if `capacity == 0`).
     ///
-    /// If inserting exceeds `capacity`, the oldest element is evicted.
+    /// Evicts the oldest element *before* inserting when already at capacity to
+    /// match [`BoundedMap`] and avoid a 2× hash-table rehash at capacity.
     pub fn insert(&mut self, value: T) -> bool {
-        if self.capacity == 0 {
+        if self.capacity == 0 || self.set.contains(&value) {
             return false;
         }
-        if !self.set.insert(value.clone()) {
-            return false;
-        }
-        self.order.push_back(value);
-        while self.order.len() > self.capacity {
+        while self.order.len() >= self.capacity {
             if let Some(oldest) = self.order.pop_front() {
                 self.set.remove(&oldest);
             }
         }
+        self.order.push_back(value.clone());
+        self.set.insert(value);
         true
     }
 }
@@ -207,20 +206,28 @@ impl<K: Eq + Hash + Clone, V> BoundedMap<K, V> {
     /// Useful for callers that maintain a secondary/reverse index and need to
     /// clean up when the oldest entry falls out of the map.
     pub fn insert_returning_evicted(&mut self, key: K, value: V) -> (Option<V>, Option<(K, V)>) {
+        use std::collections::hash_map::Entry;
         if self.capacity == 0 {
             return (None, None);
+        }
+        if self.order.len() < self.capacity {
+            return match self.map.entry(key) {
+                Entry::Occupied(mut e) => (Some(e.insert(value)), None),
+                Entry::Vacant(e) => {
+                    self.order.push_back(e.key().clone());
+                    e.insert(value);
+                    (None, None)
+                }
+            };
         }
         if let Some(existing) = self.map.get_mut(&key) {
             let prev = std::mem::replace(existing, value);
             return (Some(prev), None);
         }
-        let evicted = if self.order.len() >= self.capacity {
-            self.order
-                .pop_front()
-                .and_then(|oldest| self.map.remove(&oldest).map(|v| (oldest, v)))
-        } else {
-            None
-        };
+        let evicted = self
+            .order
+            .pop_front()
+            .and_then(|oldest| self.map.remove(&oldest).map(|v| (oldest, v)));
         self.order.push_back(key.clone());
         self.map.insert(key, value);
         (None, evicted)

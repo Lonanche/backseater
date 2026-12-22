@@ -4,13 +4,16 @@
 //! `/users/{platform}/{id}` (Twitch uses the numeric `room-id`; Kick uses the
 //! channel's numeric user id). Global emotes are shared across platforms.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
 
 use crate::EmoteProvider;
 use crate::http::{
-    cache_get_meta, fetch_cached, fetch_cached_payload, invalidate_url, shared_client,
+    cache_get_meta, clone_emotes, fetch_cached_payload, fetch_cached_shared, invalidate_url,
+    shared_client,
 };
 
 const GLOBAL_URL: &str = "https://7tv.io/v3/emote-sets/global";
@@ -172,23 +175,30 @@ impl SeventvProvider {
         )
     }
 
-    /// Fetches the channel's 7TV emotes along with the active emote set's EventAPI
-    /// subscription metadata (when the channel has an active 7TV emote set).
-    pub async fn load_channel_meta(
+    async fn load_channel_payload(
         &self,
         channel_id: &str,
-    ) -> anyhow::Result<(Vec<Emote>, Option<SeventvChannelMeta>)> {
+    ) -> anyhow::Result<crate::http::CachedPayload> {
         let url = self.channel_url(channel_id);
         let url_for_map = url.clone();
         // Cached per channel URL together with EventAPI metadata so a reconnect
         // reuses both atomically without split-brain eviction/invalidation.
         // A channel with no 7TV account returns 404; treated as "no emotes" and
         // clears any stale EventAPI metadata previously cached for this URL.
-        let payload = fetch_cached_payload(&self.client, &url, true, move |user: UserResponse| {
+        fetch_cached_payload(&self.client, &url, true, move |user: UserResponse| {
             map_user_response(user, &url_for_map)
         })
-        .await?;
-        Ok((payload.emotes, payload.meta))
+        .await
+    }
+
+    /// Fetches the channel's 7TV emotes along with the active emote set's EventAPI
+    /// subscription metadata (when the channel has an active 7TV emote set).
+    pub async fn load_channel_meta(
+        &self,
+        channel_id: &str,
+    ) -> anyhow::Result<(Vec<Emote>, Option<SeventvChannelMeta>)> {
+        let payload = self.load_channel_payload(channel_id).await?;
+        Ok((clone_emotes(&payload.emotes), payload.meta))
     }
 
     /// Returns cached EventAPI metadata captured during a prior `load_channel`
@@ -280,17 +290,25 @@ impl EmoteProvider for SeventvProvider {
     }
 
     async fn load_global(&self) -> anyhow::Result<Vec<Emote>> {
-        // The global set is identical for every channel/connection — the shared
-        // cache serves it after the first fetch (at most once per TTL).
-        fetch_cached(&self.client, GLOBAL_URL, false, |set: EmoteSet| {
-            collect(set.emotes)
-        })
-        .await
+        Ok(clone_emotes(&self.load_global_shared().await?))
     }
 
     async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
         let (emotes, _) = self.load_channel_meta(channel_id).await?;
         Ok(emotes)
+    }
+
+    async fn load_global_shared(&self) -> anyhow::Result<Arc<[Arc<Emote>]>> {
+        // The global set is identical for every channel/connection — the shared
+        // cache serves it after the first fetch (at most once per TTL).
+        fetch_cached_shared(&self.client, GLOBAL_URL, false, |set: EmoteSet| {
+            collect(set.emotes)
+        })
+        .await
+    }
+
+    async fn load_channel_shared(&self, channel_id: &str) -> anyhow::Result<Arc<[Arc<Emote>]>> {
+        Ok(self.load_channel_payload(channel_id).await?.emotes)
     }
 }
 
@@ -459,7 +477,7 @@ mod tests {
         crate::http::cache_put_payload(
             &url,
             crate::http::CachedPayload {
-                emotes: Vec::new(),
+                emotes: Arc::from([]),
                 meta: Some(sample_meta("1", &url)),
             },
         );
@@ -480,7 +498,7 @@ mod tests {
         crate::http::cache_put_payload(
             url,
             crate::http::CachedPayload {
-                emotes: Vec::new(),
+                emotes: Arc::from([]),
                 meta: Some(sample_meta("stale", url)),
             },
         );

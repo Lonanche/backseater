@@ -8,7 +8,9 @@
 //! `badges` tag identifies a user's badges as `set-id/version` (e.g.
 //! `subscriber/6`), which we key this map on.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -17,6 +19,59 @@ use serde::Deserialize;
 const IVR_GLOBAL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/global";
 const IVR_CHANNEL_BADGES_URL: &str = "https://api.ivr.fi/v2/twitch/badges/channel";
 const MAX_RESOLVED_CACHE: usize = 2048;
+
+/// Composite lookup key `(set_and_version, badge_info)` supporting zero-alloc
+/// lookups via [`ResolvedKeyRef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedKey {
+    badge: String,
+    info: String,
+}
+
+impl Hash for ResolvedKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.badge.as_str().hash(state);
+        self.info.as_str().hash(state);
+    }
+}
+
+trait ResolvedKeyRef {
+    fn as_pair(&self) -> (&str, &str);
+}
+
+impl ResolvedKeyRef for ResolvedKey {
+    fn as_pair(&self) -> (&str, &str) {
+        (&self.badge, &self.info)
+    }
+}
+
+impl ResolvedKeyRef for (&str, &str) {
+    fn as_pair(&self) -> (&str, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn ResolvedKeyRef + 'a> for ResolvedKey {
+    fn borrow(&self) -> &(dyn ResolvedKeyRef + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn ResolvedKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_pair() == other.as_pair()
+    }
+}
+
+impl Eq for dyn ResolvedKeyRef + '_ {}
+
+impl Hash for dyn ResolvedKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (badge, info) = self.as_pair();
+        badge.hash(state);
+        info.hash(state);
+    }
+}
 
 /// Maps `"set-id/version"` (as it appears in the IRC `badges` tag) to shared
 /// [`bks_core::Badge`] definitions.
@@ -27,7 +82,7 @@ pub struct BadgeMap {
     /// -> `subscriber/72` URL, `subscriber/3003` -> `subscriber/3` URL + Tier 3
     /// title) capped at [`MAX_RESOLVED_CACHE`] entries so high-traffic fallbacks
     /// share a single `Arc<Badge>` without unbounded growth.
-    resolved: std::sync::Mutex<bks_core::BoundedMap<String, Arc<bks_core::Badge>>>,
+    resolved: std::sync::Mutex<bks_core::BoundedMap<ResolvedKey, Arc<bks_core::Badge>>>,
 }
 
 impl Default for BadgeMap {
@@ -112,28 +167,43 @@ impl BadgeMap {
         set_and_version: &str,
         info: Option<&str>,
     ) -> Option<Arc<bks_core::Badge>> {
-        let base = self.resolve(set_and_version)?;
         let Some(info) = info.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Some(base);
+            return self.resolve(set_and_version);
         };
         let set_id = set_and_version.split('/').next().unwrap_or("");
+        if !matches!(set_id, "subscriber" | "founder" | "predictions") {
+            return self.resolve(set_and_version);
+        }
+        if matches!(set_id, "subscriber" | "founder")
+            && info.parse::<u64>().ok().filter(|&m| m > 0).is_none()
+        {
+            return self.resolve(set_and_version);
+        }
+
+        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        let lookup_key: &dyn ResolvedKeyRef = &(set_and_version, info);
+        if let Some(cached) = resolved.get(lookup_key).cloned() {
+            return Some(cached);
+        }
+        let base = self.resolve_locked(&mut resolved, set_and_version)?;
         let Some(title) =
             format_badge_info_title(set_id, base.title.as_deref().unwrap_or_default(), info)
         else {
             return Some(base);
         };
-        let cache_key = format!("{set_and_version}\0{info}");
-        let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = resolved.get(&cache_key).cloned() {
-            return Some(cached);
-        }
         let badge = Arc::new(bks_core::Badge {
             id: base.id.clone(),
             url: base.url.clone(),
             title: Some(title),
             info: None,
         });
-        resolved.insert(cache_key, Arc::clone(&badge));
+        resolved.insert(
+            ResolvedKey {
+                badge: set_and_version.to_string(),
+                info: info.to_string(),
+            },
+            Arc::clone(&badge),
+        );
         Some(badge)
     }
 
@@ -151,7 +221,32 @@ impl BadgeMap {
             .parse::<u64>()
             .ok()?;
         let mut resolved = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = resolved.get(set_and_version).cloned() {
+        self.resolve_subscriber_fallback_locked(&mut resolved, set_and_version, version)
+    }
+
+    fn resolve_locked(
+        &self,
+        resolved: &mut bks_core::BoundedMap<ResolvedKey, Arc<bks_core::Badge>>,
+        set_and_version: &str,
+    ) -> Option<Arc<bks_core::Badge>> {
+        if let Some(exact) = self.defs.get(set_and_version) {
+            return Some(Arc::clone(exact));
+        }
+        let version = set_and_version
+            .strip_prefix("subscriber/")?
+            .parse::<u64>()
+            .ok()?;
+        self.resolve_subscriber_fallback_locked(resolved, set_and_version, version)
+    }
+
+    fn resolve_subscriber_fallback_locked(
+        &self,
+        resolved: &mut bks_core::BoundedMap<ResolvedKey, Arc<bks_core::Badge>>,
+        set_and_version: &str,
+        version: u64,
+    ) -> Option<Arc<bks_core::Badge>> {
+        let lookup_key: &dyn ResolvedKeyRef = &(set_and_version, "");
+        if let Some(cached) = resolved.get(lookup_key).cloned() {
             return Some(cached);
         }
         let (same_tier, base) = self.best_subscriber_tier(version)?;
@@ -169,7 +264,13 @@ impl BadgeMap {
             title,
             info: None,
         });
-        resolved.insert(set_and_version.to_string(), Arc::clone(&badge));
+        resolved.insert(
+            ResolvedKey {
+                badge: set_and_version.to_string(),
+                info: String::new(),
+            },
+            Arc::clone(&badge),
+        );
         Some(badge)
     }
 

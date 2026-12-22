@@ -82,6 +82,21 @@ impl ChannelEmotes {
             }
         }
     }
+
+    /// Recomputes a single key in `merged` by checking provider layers in
+    /// priority order (earlier layer = higher priority). O(providers) instead of
+    /// O(total_emotes) [`rebuild_merged`](Self::rebuild_merged).
+    fn refresh_merged_key(&mut self, name: &str) {
+        if let Some(winner) = self.layers.iter().find_map(|(_, layer)| layer.get(name)) {
+            if let Some(slot) = self.merged.get_mut(name) {
+                *slot = Arc::clone(winner);
+            } else {
+                self.merged.insert(name.to_string(), Arc::clone(winner));
+            }
+        } else {
+            self.merged.remove(name);
+        }
+    }
 }
 
 /// A registry of resolvable emotes for one connection (tab).
@@ -118,33 +133,37 @@ impl EmoteRegistry {
     /// (see [`load_providers`](Self::load_providers)). Only valid before the
     /// global set is shared; used when building the app-wide global registry.
     pub fn insert_global(&mut self, emote: Emote) {
+        self.insert_global_shared(Arc::new(emote));
+    }
+
+    fn insert_global_shared(&mut self, emote: Arc<Emote>) {
         Arc::make_mut(&mut self.global)
             .entry(emote.name.clone())
-            .or_insert_with(|| Arc::new(emote));
+            .or_insert(emote);
     }
 
     /// Inserts a channel emote into its provider layer, keeping the existing
     /// emote on a name collision within that layer (and respecting earlier-layer
     /// priority across providers).
     pub fn insert_channel(&mut self, channel: &str, emote: Emote) {
+        let name = emote.name.clone();
         let pid = EmoteProviderId::from_name(&emote.tooltip.provider);
         let entry = self.per_channel.entry(channel.to_string()).or_default();
         entry
             .layer_mut(pid)
-            .entry(emote.name.clone())
+            .entry(name.clone())
             .or_insert_with(|| Arc::new(emote));
-        entry.rebuild_merged();
+        entry.refresh_merged_key(&name);
     }
 
     /// Inserts or replaces a channel emote in its provider layer (used by live
     /// EventAPI updates).
     pub fn upsert_channel_emote(&mut self, channel: &str, emote: Emote) {
+        let name = emote.name.clone();
         let pid = EmoteProviderId::from_name(&emote.tooltip.provider);
         let entry = self.per_channel.entry(channel.to_string()).or_default();
-        entry
-            .layer_mut(pid)
-            .insert(emote.name.clone(), Arc::new(emote));
-        entry.rebuild_merged();
+        entry.layer_mut(pid).insert(name.clone(), Arc::new(emote));
+        entry.refresh_merged_key(&name);
     }
 
     /// Removes a channel emote matching `provider` and `id`, returning its
@@ -164,10 +183,12 @@ impl EmoteRegistry {
             .map(|(k, _)| k.clone())
             .collect();
         let removed_name = keys.first().cloned()?;
-        for key in keys {
-            layer.remove(&key);
+        for key in &keys {
+            layer.remove(key);
         }
-        entry.rebuild_merged();
+        for key in &keys {
+            entry.refresh_merged_key(key);
+        }
         Some(removed_name)
     }
 
@@ -194,7 +215,8 @@ impl EmoteRegistry {
             let mut updated = (*old_arc).clone();
             updated.name = new_name.to_string();
             layer.insert(new_name.to_string(), Arc::new(updated));
-            entry.rebuild_merged();
+            entry.refresh_merged_key(&old_key);
+            entry.refresh_merged_key(new_name);
             return Some(old_key);
         }
         None
@@ -281,18 +303,17 @@ impl EmoteRegistry {
                 continue;
             };
             // Re-emit alternating non-emote text and emote tokens, preserving the
-            // original spacing between words so runs read naturally.
-            let mut pending = String::new();
+            // original spacing between words so runs read naturally. When no word
+            // matches (`cursor == 0`), move the original `String` through untouched.
             let mut cursor = 0;
             for (offset, word) in split_word_indices(&text) {
                 let emote = channel_map
                     .and_then(|m| m.get(word))
                     .or_else(|| self.global.get(word));
                 if let Some(emote) = emote {
-                    pending.push_str(&text[cursor..offset]);
-                    if !pending.is_empty() {
+                    if offset > cursor {
                         out.push(MessageElement::Text {
-                            text: std::mem::take(&mut pending),
+                            text: text[cursor..offset].to_string(),
                             color,
                         });
                     }
@@ -300,10 +321,13 @@ impl EmoteRegistry {
                     cursor = offset + word.len();
                 }
             }
-            pending.push_str(&text[cursor..]);
-            if !pending.is_empty() {
+            if cursor == 0 {
+                if !text.is_empty() {
+                    out.push(MessageElement::Text { text, color });
+                }
+            } else if cursor < text.len() {
                 out.push(MessageElement::Text {
-                    text: pending,
+                    text: text[cursor..].to_string(),
                     color,
                 });
             }
@@ -320,13 +344,13 @@ impl EmoteRegistry {
     /// inserted in provider order so the earlier-wins collision rule holds.
     pub async fn load_globals(&mut self, providers: &[Box<dyn EmoteProvider>]) {
         let fetched =
-            futures_util::future::join_all(providers.iter().map(|p| p.load_global())).await;
+            futures_util::future::join_all(providers.iter().map(|p| p.load_global_shared())).await;
         for (provider, result) in providers.iter().zip(fetched) {
             match result {
                 Ok(global) => {
                     let count = global.len();
-                    for emote in global {
-                        self.insert_global(emote);
+                    for emote in global.iter() {
+                        self.insert_global_shared(Arc::clone(emote));
                     }
                     tracing::info!("loaded {count} global {} emotes", provider.name());
                 }
@@ -351,9 +375,10 @@ impl EmoteRegistry {
         channel: &str,
         fetch_id: &str,
     ) -> usize {
-        let fetched =
-            futures_util::future::join_all(providers.iter().map(|p| p.load_channel(fetch_id)))
-                .await;
+        let fetched = futures_util::future::join_all(
+            providers.iter().map(|p| p.load_channel_shared(fetch_id)),
+        )
+        .await;
         let entry = self.per_channel.entry(channel.to_string()).or_default();
         entry.ensure_provider_order(
             providers
@@ -367,10 +392,10 @@ impl EmoteRegistry {
                     let count = channel_emotes.len();
                     let layer = entry.layer_mut(EmoteProviderId::from_name(provider.name()));
                     layer.clear();
-                    for emote in channel_emotes {
+                    for emote in channel_emotes.iter() {
                         layer
                             .entry(emote.name.clone())
-                            .or_insert_with(|| Arc::new(emote));
+                            .or_insert_with(|| Arc::clone(emote));
                     }
                     tracing::debug!(
                         "loaded {count} channel {} emotes for {channel}",

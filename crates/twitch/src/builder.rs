@@ -66,43 +66,66 @@ pub(crate) fn build_privmsg_elements_with_gifs(
     raw_gifs: &str,
     text_color: Option<Color>,
 ) -> Vec<MessageElement> {
-    let chars: Vec<char> = text.chars().collect();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if raw_emotes.is_empty() && raw_gifs.is_empty() {
+        let elements = vec![MessageElement::Text {
+            text: text.to_string(),
+            color: text_color,
+        }];
+        return bks_core::mentionize(bks_core::linkify(elements));
+    }
+
     let mut ranges = Vec::new();
-    for gif in raw_gifs.split(',') {
-        let mut parts = gif.splitn(3, '|');
-        let Some((start, end)) = parts.next().and_then(|span| span.split_once('-')) else {
-            continue;
-        };
-        let (Ok(start), Ok(end), Some(id), Some(url)) = (
-            start.parse::<usize>(),
-            end.parse::<usize>(),
-            parts.next(),
-            parts.next(),
-        ) else {
-            continue;
-        };
-        let url = tmi::maybe_unescape(url);
-        if let Some(element) = gif_element(id, &url, "") {
-            ranges.push((start, end, element));
+    if !raw_gifs.is_empty() {
+        for gif in raw_gifs.split(',') {
+            let mut parts = gif.splitn(3, '|');
+            let Some((start, end)) = parts.next().and_then(|span| span.split_once('-')) else {
+                continue;
+            };
+            let (Ok(start), Ok(end), Some(id), Some(url)) = (
+                start.parse::<usize>(),
+                end.parse::<usize>(),
+                parts.next(),
+                parts.next(),
+            ) else {
+                continue;
+            };
+            let url = tmi::maybe_unescape(url);
+            if let Some(element) = gif_element(id, &url, "") {
+                ranges.push((start, end, element));
+            }
         }
     }
-    ranges.extend(
-        parse_emote_ranges(raw_emotes)
-            .into_iter()
-            .map(|(start, end, id)| {
-                (
-                    start,
-                    end,
-                    MessageElement::Emote(std::sync::Arc::new(Emote {
-                        url: emote_url(&id),
-                        id,
-                        name: String::new(),
-                        animated: false,
-                        tooltip: bks_core::EmoteTooltip::provider("Twitch"),
-                    })),
-                )
-            }),
-    );
+    if !raw_emotes.is_empty() {
+        ranges.extend(
+            parse_emote_ranges(raw_emotes)
+                .into_iter()
+                .map(|(start, end, id)| {
+                    (
+                        start,
+                        end,
+                        MessageElement::Emote(std::sync::Arc::new(Emote {
+                            url: emote_url(&id),
+                            id,
+                            name: String::new(),
+                            animated: false,
+                            tooltip: bks_core::EmoteTooltip::provider("Twitch"),
+                        })),
+                    )
+                }),
+        );
+    }
+    if ranges.is_empty() {
+        let elements = vec![MessageElement::Text {
+            text: text.to_string(),
+            color: text_color,
+        }];
+        return bks_core::mentionize(bks_core::linkify(elements));
+    }
+
+    let chars: Vec<char> = text.chars().collect();
     ranges.sort_by_key(|(start, _, _)| *start);
 
     let mut elements = Vec::new();

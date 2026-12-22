@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use bks_auth::twitch::ScopeChoice;
@@ -31,10 +31,83 @@ use tokio::sync::{Mutex, watch};
 use crate::source_hub::EventSink as Sink;
 
 /// The Twitch token's *granted* scopes, process-wide (`None` = not logged in) —
-/// the render-path gates ([`twitch_scope_missing`]) read this instead of
-/// threading the session through every call site, same pattern as the
-/// `settings::*` flags. Written only by the session (load/login/logout).
+/// the render-path gates ([`twitch_scope_missing`]) read the lock-free
+/// [`TWITCH_SCOPE_MASK`] bitmask instead of acquiring `TWITCH_SCOPES`, falling
+/// back to this `RwLock` only for unknown scopes or full-list inspection.
+/// Written only by the session (load/login/logout).
 static TWITCH_SCOPES: RwLock<Option<Arc<Vec<String>>>> = RwLock::new(None);
+/// Bit 63 indicates a logged-in Twitch token with a non-empty granted scope list
+/// (i.e. scope gating is active); bits 0..63 mirror [`known_twitch_scope_bit`].
+const SCOPE_MASK_ACTIVE: u64 = 1u64 << 63;
+static TWITCH_SCOPE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Maps every known Twitch OAuth scope used by the app to a distinct bit in
+/// `TWITCH_SCOPE_MASK` (`0..63`, never colliding with [`SCOPE_MASK_ACTIVE`]).
+fn known_twitch_scope_bit(scope: &str) -> Option<u64> {
+    let shift = match scope {
+        // Chat core
+        "chat:read" => 0,
+        "chat:edit" => 1,
+        "user:write:chat" => 2,
+        "user:read:emotes" => 3,
+        "user:read:chat" => 4,
+        "user:manage:chat_color" => 5,
+        "user:read:blocked_users" => 6,
+        "user:manage:blocked_users" => 7,
+        // Whispers
+        "user:read:whispers" => 8,
+        "user:manage:whispers" => 9,
+        // Basic moderation
+        "moderator:manage:banned_users" => 10,
+        "moderator:manage:chat_messages" => 11,
+        "moderator:read:chatters" => 12,
+        // Full moderation
+        "moderator:manage:automod" => 13,
+        "moderator:manage:announcements" => 14,
+        "moderator:manage:warnings" => 15,
+        "moderator:manage:chat_settings" => 16,
+        "moderator:manage:shoutouts" => 17,
+        "moderator:read:blocked_terms" => 18,
+        "moderator:read:unban_requests" => 19,
+        "moderator:read:moderators" => 20,
+        "moderator:read:vips" => 21,
+        "moderator:read:suspicious_users" => 22,
+        "moderator:manage:suspicious_users" => 23,
+        // Broadcaster
+        "channel:manage:raids" => 24,
+        "channel:manage:moderators" => 25,
+        "channel:manage:vips" => 26,
+        "channel:manage:broadcast" => 27,
+        "channel:edit:commercial" => 28,
+        "channel:read:ads" => 29,
+        "clips:edit" => 30,
+        "channel:manage:redemptions" => 31,
+        "channel:manage:polls" => 32,
+        "channel:manage:predictions" => 33,
+        "channel:read:hype_train" => 34,
+        "channel:read:goals" => 35,
+        "channel:read:charity" => 36,
+        "bits:read" => 37,
+        _ => return None,
+    };
+    Some(1u64 << shift)
+}
+
+fn scope_list_to_mask(scopes: Option<&[String]>) -> u64 {
+    let Some(scopes) = scopes else {
+        return 0;
+    };
+    if scopes.is_empty() {
+        return 0;
+    }
+    let mut mask = SCOPE_MASK_ACTIVE;
+    for scope in scopes {
+        if let Some(bit) = known_twitch_scope_bit(scope) {
+            mask |= bit;
+        }
+    }
+    mask
+}
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct TwitchBlockedUsers {
@@ -43,9 +116,22 @@ struct TwitchBlockedUsers {
 }
 
 impl TwitchBlockedUsers {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.logins.is_empty()
+    }
+
     fn contains(&self, user_id: &str, login: &str) -> bool {
-        (!user_id.is_empty() && self.ids.contains(user_id))
-            || (!login.is_empty() && self.logins.contains(&login.to_ascii_lowercase()))
+        if !user_id.is_empty() && self.ids.contains(user_id) {
+            return true;
+        }
+        if login.is_empty() {
+            return false;
+        }
+        if login.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.logins.contains(&login.to_ascii_lowercase())
+        } else {
+            self.logins.contains(login)
+        }
     }
 
     fn clear(&mut self) -> bool {
@@ -73,7 +159,12 @@ impl TwitchBlockedUsers {
             changed |= self.ids.insert(user_id);
         }
         if !login.is_empty() {
-            changed |= self.logins.insert(login.to_ascii_lowercase());
+            let lower = if login.bytes().any(|b| b.is_ascii_uppercase()) {
+                login.to_ascii_lowercase()
+            } else {
+                login
+            };
+            changed |= self.logins.insert(lower);
         }
         changed
     }
@@ -84,13 +175,18 @@ impl TwitchBlockedUsers {
             changed |= self.ids.remove(user_id);
         }
         if !login.is_empty() {
-            changed |= self.logins.remove(&login.to_ascii_lowercase());
+            changed |= if login.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.logins.remove(&login.to_ascii_lowercase())
+            } else {
+                self.logins.remove(login)
+            };
         }
         changed
     }
 }
 
 static TWITCH_BLOCKED: RwLock<Option<TwitchBlockedUsers>> = RwLock::new(None);
+static TWITCH_BLOCKED_NON_EMPTY: AtomicBool = AtomicBool::new(false);
 static TWITCH_BLOCK_GEN: AtomicU64 = AtomicU64::new(0);
 static TWITCH_BLOCK_WATCH: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
 
@@ -108,6 +204,7 @@ fn with_blocked_users(f: impl FnOnce(&mut TwitchBlockedUsers) -> bool) {
     let mut guard = TWITCH_BLOCKED.write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
     if f(map) {
+        TWITCH_BLOCKED_NON_EMPTY.store(!map.is_empty(), Ordering::Release);
         let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
         let _ = block_watch_tx().send(next);
     }
@@ -121,6 +218,9 @@ pub fn twitch_block_generation() -> u64 {
 /// Whether `user_id` or `login` is currently on the logged-in Twitch user's
 /// synced block list (kept separate from local `IgnoreList` rules).
 pub fn is_twitch_blocked(user_id: &str, login: &str) -> bool {
+    if !TWITCH_BLOCKED_NON_EMPTY.load(Ordering::Acquire) {
+        return false;
+    }
     let guard = TWITCH_BLOCKED.read().unwrap_or_else(|e| e.into_inner());
     guard
         .as_ref()
@@ -138,6 +238,7 @@ fn set_twitch_blocked_if_gen(
     }
     let map = guard.get_or_insert_with(TwitchBlockedUsers::default);
     if map.replace(users) {
+        TWITCH_BLOCKED_NON_EMPTY.store(!map.is_empty(), Ordering::Release);
         let next = TWITCH_BLOCK_GEN.fetch_add(1, Ordering::Release) + 1;
         let _ = block_watch_tx().send(next);
     }
@@ -183,12 +284,42 @@ fn spawn_block_list_sync(
 }
 
 fn set_twitch_scopes(scopes: Option<&[String]>) {
-    *TWITCH_SCOPES.write().unwrap() = scopes.map(|s| Arc::new(s.to_vec()));
+    let mut guard = TWITCH_SCOPES.write().unwrap_or_else(|e| e.into_inner());
+    *guard = scopes.map(|s| Arc::new(s.to_vec()));
+    TWITCH_SCOPE_MASK.store(scope_list_to_mask(scopes), Ordering::Release);
 }
 
 /// The granted Twitch scopes, if logged in (the account row's summary).
 pub fn twitch_granted_scopes() -> Option<Arc<Vec<String>>> {
-    TWITCH_SCOPES.read().unwrap().clone()
+    TWITCH_SCOPES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Whether the logged-in Twitch token has *at least one* of `scopes` explicitly
+/// granted (false when logged out or on a legacy token with an empty scope list).
+/// Lock-free for all known Twitch scopes.
+pub fn twitch_has_any_scope(scopes: &[&str]) -> bool {
+    if scopes.is_empty() {
+        return false;
+    }
+    let mask = TWITCH_SCOPE_MASK.load(Ordering::Acquire);
+    if mask & SCOPE_MASK_ACTIVE == 0 {
+        return false;
+    }
+    let mut any_mask = 0u64;
+    for &scope in scopes {
+        if let Some(bit) = known_twitch_scope_bit(scope) {
+            any_mask |= bit;
+        } else {
+            return match &*TWITCH_SCOPES.read().unwrap_or_else(|e| e.into_inner()) {
+                Some(granted) => scopes.iter().any(|r| granted.iter().any(|g| g == r)),
+                None => false,
+            };
+        }
+    }
+    (mask & any_mask) != 0
 }
 
 /// Whether the logged-in Twitch token lacks any of `required` — the UI gate for
@@ -205,11 +336,23 @@ pub fn twitch_scope_missing(required: &[&str]) -> bool {
         // path, kept lock-free.
         return false;
     }
-    match &*TWITCH_SCOPES.read().unwrap() {
-        Some(granted) if granted.is_empty() => false,
-        Some(granted) => required.iter().any(|r| !granted.iter().any(|g| g == r)),
-        None => false,
+    let mask = TWITCH_SCOPE_MASK.load(Ordering::Acquire);
+    if mask & SCOPE_MASK_ACTIVE == 0 {
+        return false;
     }
+    let mut req_mask = 0u64;
+    for &scope in required {
+        if let Some(bit) = known_twitch_scope_bit(scope) {
+            req_mask |= bit;
+        } else {
+            return match &*TWITCH_SCOPES.read().unwrap_or_else(|e| e.into_inner()) {
+                Some(granted) if granted.is_empty() => false,
+                Some(granted) => required.iter().any(|r| !granted.iter().any(|g| g == r)),
+                None => false,
+            };
+        }
+    }
+    (mask & req_mask) != req_mask
 }
 
 /// A snapshot of what's logged in, broadcast to every tab on each change. Carries
@@ -1025,5 +1168,47 @@ mod tests {
         assert!(blocked.clear());
         assert!(!blocked.clear());
         assert!(!blocked.contains("100", "baduser"));
+    }
+
+    #[test]
+    fn scope_bitmask_covers_all_auth_and_command_scopes() {
+        let all_auth = bks_auth::twitch::ScopeChoice {
+            preset: bks_auth::twitch::ScopePreset::FullModerator,
+            broadcaster: true,
+            whispers: true,
+        }
+        .scopes();
+        let mut seen = 0u64;
+        for scope in &all_auth {
+            let bit = known_twitch_scope_bit(scope)
+                .unwrap_or_else(|| panic!("missing bit for auth scope {scope}"));
+            assert_eq!(bit & SCOPE_MASK_ACTIVE, 0);
+            assert_eq!(seen & bit, 0, "duplicate bit for {scope}");
+            seen |= bit;
+        }
+        for cmd in crate::commands::COMMANDS {
+            for scope in cmd.twitch_scopes {
+                let bit = known_twitch_scope_bit(scope).unwrap_or_else(|| {
+                    panic!("missing bit for command /{} scope {scope}", cmd.name)
+                });
+                assert_ne!(seen & bit, 0, "command scope {scope} not in auth scopes");
+            }
+        }
+        // Empty / None yield 0 (inactive); non-empty sets SCOPE_MASK_ACTIVE + bits.
+        assert_eq!(scope_list_to_mask(None), 0);
+        assert_eq!(scope_list_to_mask(Some(&[])), 0);
+        let mask = scope_list_to_mask(Some(&[
+            "moderator:manage:banned_users".into(),
+            "user:read:whispers".into(),
+        ]));
+        assert_ne!(mask & SCOPE_MASK_ACTIVE, 0);
+        assert_ne!(
+            mask & known_twitch_scope_bit("moderator:manage:banned_users").unwrap(),
+            0
+        );
+        assert_eq!(
+            mask & known_twitch_scope_bit("moderator:manage:chat_messages").unwrap(),
+            0
+        );
     }
 }

@@ -50,7 +50,7 @@ impl Thread {
 /// reaches a message with no parent, or one whose parent isn't in the buffer. The
 /// deepest reachable ancestor's id is the root. A cycle guard (unreachable with
 /// real ids, but cheap) caps the walk at the buffer size.
-fn resolve_root(msg: &Arc<Message>, by_id: &HashMap<&str, &Arc<Message>>) -> String {
+fn resolve_root<'a>(msg: &'a Arc<Message>, by_id: &HashMap<&'a str, &'a Arc<Message>>) -> &'a str {
     let mut current = msg;
     let mut steps = 0;
     while let Some(pid) = current.parent_id() {
@@ -61,11 +61,11 @@ fn resolve_root(msg: &Arc<Message>, by_id: &HashMap<&str, &Arc<Message>>) -> Str
             }
             // Parent scrolled out of the buffer: this parent id is the furthest
             // ancestor we can name, so it's the root of the visible chain.
-            _ => return pid.to_string(),
+            _ => return pid,
         }
     }
     // `current` is a non-reply (or its parent left the buffer above): it's the root.
-    current.id.clone()
+    current.id.as_str()
 }
 
 /// Rebuilds the thread that the message with `seed_id` belongs to, from the given
@@ -85,10 +85,10 @@ pub fn reconstruct<'a>(
     // platforms, and scoping the id map to one platform keeps the parent-link walk
     // from ever following a cross-platform id collision (astronomically unlikely
     // with UUIDs, but this makes it impossible by construction).
-    let all: Vec<&Arc<Message>> = messages.collect();
+    let all: Vec<&'a Arc<Message>> = messages.collect();
     let platform = all.iter().find(|m| m.id == seed_id)?.platform;
 
-    let by_id: HashMap<&str, &Arc<Message>> = all
+    let by_id: HashMap<&'a str, &'a Arc<Message>> = all
         .iter()
         .filter(|m| m.platform == platform)
         .map(|m| (m.id.as_str(), *m))
@@ -99,12 +99,20 @@ pub fn reconstruct<'a>(
 
     let members: Vec<Arc<Message>> = all
         .iter()
-        .filter(|m| m.platform == platform && resolve_root(m, &by_id) == root_id)
+        .filter(|m| {
+            if m.platform != platform {
+                return false;
+            }
+            if m.parent_id().is_none() {
+                return m.id == root_id;
+            }
+            resolve_root(m, &by_id) == root_id
+        })
         .map(|m| (*m).clone())
         .collect();
 
     Some(Thread {
-        root_id,
+        root_id: root_id.to_string(),
         messages: members,
     })
 }

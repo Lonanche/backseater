@@ -4,12 +4,40 @@
 
 use chrono::{DateTime, Utc};
 
-/// The delay before reconnect attempt number `attempt` (0-based): exponential
-/// from 2s, capped at 60s. Shared by every connector's reconnect loop so they
-/// back off identically.
-pub fn reconnect_delay(attempt: u32) -> std::time::Duration {
+/// The base (unjittered) backoff before reconnect attempt `attempt` (0-based):
+/// exponential from 2s, capped at 60s.
+fn base_reconnect_delay_ms(attempt: u32) -> u64 {
     let secs = 2u64.saturating_mul(1u64 << attempt.min(5)); // 2,4,8,16,32,64…
-    std::time::Duration::from_secs(secs.min(60))
+    secs.min(60) * 1000
+}
+
+/// Non-crypto SplitMix64 jitter source mixing wall-clock nanos with a monotonic
+/// counter so simultaneous disconnects in the same tick receive distinct delays
+/// without pulling in a `rand` dependency.
+fn jitter_seed() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// The delay before reconnect attempt number `attempt` (0-based): exponential
+/// from 2s, capped at 60s, with ±25% jitter so network blips don't trigger
+/// synchronized reconnect storms across connectors. Shared by every connector's
+/// reconnect loop so they back off identically.
+pub fn reconnect_delay(attempt: u32) -> std::time::Duration {
+    let base_ms = base_reconnect_delay_ms(attempt);
+    let quarter = base_ms / 4; // ±25%
+    let span = quarter * 2 + 1;
+    let jittered_ms = base_ms - quarter + (jitter_seed() % span);
+    std::time::Duration::from_millis(jittered_ms)
 }
 
 /// Parses a human-typed duration into seconds: a bare number is seconds
@@ -205,11 +233,30 @@ mod tests {
     }
 
     #[test]
-    fn reconnect_delay_backs_off_and_caps() {
-        assert_eq!(reconnect_delay(0).as_secs(), 2);
-        assert_eq!(reconnect_delay(1).as_secs(), 4);
-        assert_eq!(reconnect_delay(4).as_secs(), 32);
-        assert_eq!(reconnect_delay(5).as_secs(), 60);
-        assert_eq!(reconnect_delay(u32::MAX).as_secs(), 60);
+    fn reconnect_delay_backs_off_caps_and_jitters_within_25_percent() {
+        let cases = [
+            (0u32, 2_000u128),
+            (1, 4_000),
+            (4, 32_000),
+            (5, 60_000),
+            (u32::MAX, 60_000),
+        ];
+        for (attempt, base_ms) in cases {
+            let min_ms = base_ms * 3 / 4;
+            let max_ms = base_ms * 5 / 4;
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..16 {
+                let ms = reconnect_delay(attempt).as_millis();
+                assert!(
+                    (min_ms..=max_ms).contains(&ms),
+                    "attempt {attempt}: {ms}ms outside [{min_ms}ms, {max_ms}ms]"
+                );
+                seen.insert(ms);
+            }
+            assert!(
+                seen.len() > 1,
+                "attempt {attempt}: expected jitter variation across calls"
+            );
+        }
     }
 }

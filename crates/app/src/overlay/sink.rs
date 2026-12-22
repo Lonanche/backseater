@@ -1,6 +1,6 @@
 //! GPUI entity attaching a single tab's overlay to a shared [`ChannelModel`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,12 +22,16 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
 pub struct OverlaySink {
     slug: String,
     config: OverlayConfig,
+    filter: filter::OverlayFilter,
     hub: Arc<OverlayHub>,
     model: WeakEntity<ChannelModel>,
     _sub: Subscription,
     rows_generation: u64,
     events_watermark: u64,
     sent_msgs: VecDeque<(Platform, String)>,
+    /// O(1) lookup index mirroring `sent_msgs` (nested by platform for
+    /// zero-allocation `&str` probes during `RowsChanged`).
+    sent_msg_set: HashMap<Platform, HashSet<String>>,
     pending: Vec<WireFrame>,
     flush_scheduled: bool,
 }
@@ -41,6 +45,7 @@ impl OverlaySink {
     ) -> Self {
         let config = config.sanitized();
         let slug = config.slug.clone();
+        let compiled_filter = filter::OverlayFilter::from_config(&config);
         let (rows_generation, events_watermark) = {
             let m = model.read(cx);
             (
@@ -58,12 +63,14 @@ impl OverlaySink {
         Self {
             slug,
             config,
+            filter: compiled_filter,
             hub,
             model: model.downgrade(),
             _sub: sub,
             rows_generation,
             events_watermark,
             sent_msgs: VecDeque::new(),
+            sent_msg_set: HashMap::new(),
             pending: Vec::new(),
             flush_scheduled: false,
         }
@@ -89,6 +96,7 @@ impl OverlaySink {
         self.events_watermark = events_watermark;
         if reset {
             self.sent_msgs.clear();
+            self.sent_msg_set.clear();
             self.pending.clear();
         } else if !self.pending.is_empty() {
             let batch = std::mem::take(&mut self.pending);
@@ -119,12 +127,17 @@ impl OverlaySink {
             self.hub.remove(&self.slug);
             self.slug = new_cfg.slug.clone();
             self.sent_msgs.clear();
+            self.sent_msg_set.clear();
             self.pending.clear();
         } else if filter_changed {
             self.sent_msgs.clear();
+            self.sent_msg_set.clear();
             self.pending.clear();
         }
 
+        if filter_changed {
+            self.filter = filter::OverlayFilter::from_config(&new_cfg);
+        }
         self.config = new_cfg;
         self.hub.upsert(
             &self.slug,
@@ -136,10 +149,28 @@ impl OverlaySink {
 
     fn track_sent(&mut self, platform: Platform, id: String) {
         let cap = (self.config.max_messages as usize).max(64);
+        if !self
+            .sent_msg_set
+            .entry(platform)
+            .or_default()
+            .insert(id.clone())
+        {
+            return;
+        }
         self.sent_msgs.push_back((platform, id));
         while self.sent_msgs.len() > cap {
-            self.sent_msgs.pop_front();
+            if let Some((evicted_p, evicted_id)) = self.sent_msgs.pop_front()
+                && let Some(ids) = self.sent_msg_set.get_mut(&evicted_p)
+            {
+                ids.remove(evicted_id.as_str());
+            }
         }
+    }
+
+    fn has_sent(&self, platform: Platform, id: &str) -> bool {
+        self.sent_msg_set
+            .get(&platform)
+            .is_some_and(|ids| ids.contains(id))
     }
 
     fn on_channel_event(
@@ -166,7 +197,7 @@ impl OverlaySink {
                 ..
             } => {
                 let model = model_entity.read(cx);
-                if model.is_struck(msg) || !filter::allows_message(msg, &self.config) {
+                if model.is_struck(msg) || !self.filter.allows_message(msg) {
                     return;
                 }
                 let cosmetics = model.cosmetics_for(msg.platform, &msg.author.user_id);
@@ -188,7 +219,7 @@ impl OverlaySink {
                 else {
                     return;
                 };
-                if ev.group.is_some() || !filter::allows_event(ev.platform, &self.config) {
+                if ev.group.is_some() || !self.filter.allows_event(ev.platform) {
                     return;
                 }
                 let cosmetics = ev
@@ -200,7 +231,7 @@ impl OverlaySink {
                 self.schedule_flush(cx);
             }
             ChannelEvent::EventsGrouped { platform, seqs } => {
-                if !filter::allows_event(*platform, &self.config) {
+                if !self.filter.allows_event(*platform) {
                     return;
                 }
                 let p = wire::platform_code(*platform);
@@ -245,12 +276,9 @@ impl OverlaySink {
                 for row in model.rows.iter().rev() {
                     if let Row::Message { msg, .. } = row
                         && change.matches(row)
-                        && self
-                            .sent_msgs
-                            .iter()
-                            .any(|(p, id)| *p == msg.platform && id == &msg.id)
+                        && self.has_sent(msg.platform, &msg.id)
                         && !model.is_struck(msg)
-                        && filter::allows_message(msg, &self.config)
+                        && self.filter.allows_message(msg)
                     {
                         let cosmetics = model.cosmetics_for(msg.platform, &msg.author.user_id);
                         updates.push(WireFrame::Upd(wire::encode_message(msg, cosmetics)));

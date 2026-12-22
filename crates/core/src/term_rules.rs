@@ -16,7 +16,7 @@
 //! `user:bob` doesn't touch `bobby`.
 
 use crate::message::{Author, Message, Platform};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 /// Prefix marking a raw entry as a regex rather than a plain phrase.
 const REGEX_PREFIX: &str = "re:";
@@ -30,16 +30,17 @@ struct UserRule {
     platform: Option<Platform>,
     /// Lowercased name, compared exactly against login and display name.
     name: String,
+    is_ascii: bool,
 }
 
-/// A compiled set of rules. Cheap to clone (regexes are `Arc`-backed
+/// A compiled set of rules. Cheap to clone (regex sets are `Arc`-backed
 /// internally); rebuild it when the settings list changes.
 #[derive(Clone, Default)]
 pub(crate) struct TermRules {
     /// Lowercased plain phrases, matched as case-insensitive substrings.
     phrases: Vec<String>,
-    /// Compiled regexes (the `re:` entries that parsed).
-    regexes: Vec<Regex>,
+    /// Compiled regex set (all valid `re:` entries evaluated in one pass).
+    regexes: Option<RegexSet>,
     /// The `user:` entries that parsed.
     users: Vec<UserRule>,
 }
@@ -49,6 +50,7 @@ impl TermRules {
     /// the grammar). Blank and invalid entries are skipped.
     pub(crate) fn new(entries: impl IntoIterator<Item = String>) -> Self {
         let mut rules = Self::default();
+        let mut regex_patterns = Vec::new();
         for entry in entries {
             let entry = entry.trim();
             if let Some(pattern) = entry.strip_prefix(REGEX_PREFIX) {
@@ -57,10 +59,7 @@ impl TermRules {
                     continue;
                 }
                 // Case-insensitive, like the plain-phrase path.
-                match Regex::new(&format!("(?i){pattern}")) {
-                    Ok(re) => rules.regexes.push(re),
-                    Err(err) => tracing::warn!("ignoring invalid regex {pattern:?}: {err}"),
-                }
+                regex_patterns.push(format!("(?i){pattern}"));
             } else if let Some(user) = entry.strip_prefix(USER_PREFIX) {
                 match parse_user_rule(user) {
                     Some(rule) => rules.users.push(rule),
@@ -70,18 +69,41 @@ impl TermRules {
                 rules.phrases.push(entry.to_lowercase());
             }
         }
+        if !regex_patterns.is_empty() {
+            rules.regexes = match RegexSet::new(&regex_patterns) {
+                Ok(set) => Some(set),
+                Err(_) => {
+                    let valid: Vec<String> = regex_patterns
+                        .into_iter()
+                        .filter(|pat| match Regex::new(pat) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                let raw = pat.strip_prefix("(?i)").unwrap_or(pat);
+                                tracing::warn!("ignoring invalid regex {raw:?}: {err}");
+                                false
+                            }
+                        })
+                        .collect();
+                    if valid.is_empty() {
+                        None
+                    } else {
+                        RegexSet::new(&valid).ok()
+                    }
+                }
+            };
+        }
         rules
     }
 
-    /// Whether the message matches any rule — its text against the phrase/regex
-    /// rules, or its author against the user rules.
+    /// Whether the message matches any rule — its author against the user rules
+    /// (cheap check first), or its text against the phrase/regex rules.
     pub(crate) fn matches_message(&self, msg: &Message) -> bool {
-        self.matches_text(&msg.raw_text) || self.matches_author(msg.platform, &msg.author)
+        self.matches_author(msg.platform, &msg.author) || self.matches_text(&msg.raw_text)
     }
 
     /// Whether `text` matches any phrase or regex rule.
     pub(crate) fn matches_text(&self, text: &str) -> bool {
-        if self.phrases.is_empty() && self.regexes.is_empty() {
+        if self.phrases.is_empty() && self.regexes.is_none() {
             return false;
         }
         let mut lower: Option<String> = None;
@@ -93,7 +115,7 @@ impl TermRules {
                 lower.contains(p)
             }
         });
-        phrase_hit || self.regexes.iter().any(|re| re.is_match(text))
+        phrase_hit || self.regexes.as_ref().is_some_and(|set| set.is_match(text))
     }
 
     /// Whether the author matches any user rule applicable on `platform`.
@@ -105,38 +127,41 @@ impl TermRules {
         // matches a rule name stored without one (rule names already drop `@`).
         let login_raw = author.login.trim_start_matches('@');
         let display_raw = author.display_name.trim_start_matches('@');
-        let mut login_lower: Option<String> = None;
-        let mut display_lower: Option<String> = None;
         self.users.iter().any(|rule| {
-            if !rule.platform.is_none_or(|p| p == platform) {
-                return false;
-            }
-            if rule.name.is_ascii() {
-                (login_raw.is_ascii() && login_raw.eq_ignore_ascii_case(&rule.name))
-                    || (display_raw.is_ascii() && display_raw.eq_ignore_ascii_case(&rule.name))
-            } else {
-                let l = login_lower.get_or_insert_with(|| login_raw.to_lowercase());
-                if l == &rule.name {
-                    return true;
-                }
-                let d = display_lower.get_or_insert_with(|| display_raw.to_lowercase());
-                d == &rule.name
-            }
+            rule.platform.is_none_or(|p| p == platform)
+                && (eq_case_folded(login_raw, &rule.name, rule.is_ascii)
+                    || eq_case_folded(display_raw, &rule.name, rule.is_ascii))
         })
     }
 
     /// Whether the set has no rules (so the UI can skip building/applying it).
     pub(crate) fn is_empty(&self) -> bool {
-        self.phrases.is_empty() && self.regexes.is_empty() && self.users.is_empty()
+        self.phrases.is_empty() && self.regexes.is_none() && self.users.is_empty()
+    }
+}
+
+/// Allocation-free case-insensitive equality against an already-lowercased target.
+fn eq_case_folded(raw: &str, lower_target: &str, target_ascii: bool) -> bool {
+    if target_ascii && raw.is_ascii() {
+        raw.eq_ignore_ascii_case(lower_target)
+    } else {
+        raw.chars()
+            .flat_map(char::to_lowercase)
+            .eq(lower_target.chars())
     }
 }
 
 /// Parses the part after `user:`: an optional `<platform>/` scope, then the
 /// name. `None` when the name is empty or the platform token is unknown.
 fn parse_user_rule(raw: &str) -> Option<UserRule> {
-    parse_user_parts(raw).map(|(platform, name)| UserRule {
-        platform,
-        name: name.to_lowercase(),
+    parse_user_parts(raw).map(|(platform, name)| {
+        let name = name.to_lowercase();
+        let is_ascii = name.is_ascii();
+        UserRule {
+            platform,
+            name,
+            is_ascii,
+        }
     })
 }
 
@@ -166,17 +191,17 @@ pub fn user_entry(platform: Option<Platform>, name: &str) -> String {
 /// removed.
 pub fn absorb_scoped_user_entries(entries: &mut Vec<String>, name: &str) -> bool {
     let name = name.trim().trim_start_matches('@');
-    let name_lower = (!name.is_ascii()).then(|| name.to_lowercase());
+    let name_ascii = name.is_ascii();
     let before = entries.len();
     entries.retain(|entry| {
         !matches!(
             parse_user_entry(entry),
-            Some((Some(_), n)) if if let Some(ref lower) = name_lower {
-                n.to_lowercase() == *lower
-            } else if n.is_ascii() {
+            Some((Some(_), n)) if if name_ascii && n.is_ascii() {
                 n.eq_ignore_ascii_case(name)
             } else {
-                n.to_lowercase() == name.to_lowercase()
+                n.chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(name.chars().flat_map(char::to_lowercase))
             }
         )
     });
@@ -196,12 +221,17 @@ fn parse_user_parts(raw: &str) -> Option<(Option<Platform>, &str)> {
 }
 
 fn parse_platform(token: &str) -> Option<Platform> {
-    match token.trim().to_lowercase().as_str() {
-        "twitch" => Some(Platform::Twitch),
-        "kick" => Some(Platform::Kick),
-        "youtube" => Some(Platform::YouTube),
-        "tiktok" => Some(Platform::TikTok),
-        _ => None,
+    let token = token.trim();
+    if token.eq_ignore_ascii_case("twitch") {
+        Some(Platform::Twitch)
+    } else if token.eq_ignore_ascii_case("kick") {
+        Some(Platform::Kick)
+    } else if token.eq_ignore_ascii_case("youtube") {
+        Some(Platform::YouTube)
+    } else if token.eq_ignore_ascii_case("tiktok") {
+        Some(Platform::TikTok)
+    } else {
+        None
     }
 }
 

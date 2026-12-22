@@ -1,7 +1,7 @@
 //! Thread-safe fan-out hub bridging GPUI [`OverlaySink`]s to the tokio WS server.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use tokio::sync::broadcast;
 
@@ -9,35 +9,65 @@ use super::wire::{WireFrame, WireStyle};
 
 const BROADCAST_CAPACITY: usize = 256;
 
+fn reset_frame_json() -> &'static str {
+    static JSON: OnceLock<String> = OnceLock::new();
+    JSON.get_or_init(|| {
+        serde_json::to_string(&WireFrame::Reset).expect("WireFrame::Reset serialization")
+    })
+}
+
 #[derive(Clone)]
 struct HistoryEntry {
     platform: &'static str,
     id: String,
     login: Option<String>,
     ts: i64,
-    frame: WireFrame,
+    /// Pre-serialized JSON for this `WireFrame::Msg` or `WireFrame::Ev` so
+    /// `subscribe()`/`subscribe_resync()` never re-serialize history entries.
+    json: Arc<str>,
 }
 
 impl HistoryEntry {
-    fn from_frame(frame: WireFrame) -> Option<Self> {
-        match &frame {
+    fn from_frame(frame: WireFrame, json: Arc<str>) -> Option<Self> {
+        match frame {
             WireFrame::Msg(m) => Some(Self {
                 platform: m.p,
-                id: m.id.clone(),
-                login: Some(m.user.login.clone()),
+                id: m.id,
+                login: Some(m.user.login),
                 ts: m.ts,
-                frame,
+                json,
             }),
             WireFrame::Ev(e) => Some(Self {
                 platform: e.p,
-                id: e.id.clone(),
-                login: e.msg.as_ref().map(|m| m.user.login.clone()),
+                id: e.id,
+                login: e.msg.map(|m| m.user.login),
                 ts: e.ts,
-                frame,
+                json,
             }),
             _ => None,
         }
     }
+}
+
+enum HistoryOp {
+    Push(HistoryEntry),
+    Update {
+        platform: &'static str,
+        id: String,
+        json: Arc<str>,
+    },
+    Del {
+        platform: &'static str,
+        id: String,
+    },
+    Ban {
+        platform: &'static str,
+        login: String,
+        cutoff: i64,
+    },
+    Clear {
+        platform: &'static str,
+    },
 }
 
 struct ChannelState {
@@ -75,20 +105,36 @@ impl OverlayHub {
         };
 
         if let Some(ch) = existing {
-            let batch = {
+            // Build the broadcast batch before acquiring `ch.state` so no
+            // serialization or formatting happens while holding the mutex.
+            let batch: Arc<str> = if reset {
+                let reset_json = reset_frame_json();
+                let mut s = String::with_capacity(reset_json.len() + style_json.len() + 3);
+                s.push('[');
+                s.push_str(reset_json);
+                s.push(',');
+                s.push_str(&style_json);
+                s.push(']');
+                Arc::from(s)
+            } else {
+                let mut s = String::with_capacity(style_json.len() + 2);
+                s.push('[');
+                s.push_str(&style_json);
+                s.push(']');
+                Arc::from(s)
+            };
+            {
                 let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.style_json = style_json;
                 st.max_messages = max_messages.max(1);
                 if reset {
                     st.history.clear();
-                    encode_batch(&[WireFrame::Reset, style_frame])
                 } else {
                     while st.history.len() > st.max_messages {
                         st.history.pop_front();
                     }
-                    encode_batch(&[style_frame])
                 }
-            };
+            }
             let _ = ch.tx.send(batch);
             return;
         }
@@ -132,46 +178,89 @@ impl OverlayHub {
             return;
         };
 
-        let payload = {
+        // Serialize all frames and build history ops *before* locking `ch.state`
+        // so mutex hold time is purely in-memory VecDeque updates.
+        let mut ops = Vec::with_capacity(frames.len());
+        let mut batch_json = String::with_capacity(2 + frames.len() * 128);
+        batch_json.push('[');
+        for (ix, frame) in frames.into_iter().enumerate() {
+            if ix > 0 {
+                batch_json.push(',');
+            }
+            let serialized =
+                serde_json::to_string(&frame).expect("WireFrame serialization cannot fail");
+            batch_json.push_str(&serialized);
+            match frame {
+                WireFrame::Msg(_) | WireFrame::Ev(_) => {
+                    let json: Arc<str> = Arc::from(serialized);
+                    if let Some(entry) = HistoryEntry::from_frame(frame, json) {
+                        ops.push(HistoryOp::Push(entry));
+                    }
+                }
+                WireFrame::Upd(m) => {
+                    let platform = m.p;
+                    let id = m.id.clone();
+                    let as_msg = WireFrame::Msg(m);
+                    let json: Arc<str> = Arc::from(
+                        serde_json::to_string(&as_msg)
+                            .expect("WireFrame::Msg serialization cannot fail"),
+                    );
+                    ops.push(HistoryOp::Update { platform, id, json });
+                }
+                WireFrame::Del { p, id } => ops.push(HistoryOp::Del { platform: p, id }),
+                WireFrame::Ban { p, login, cutoff } => ops.push(HistoryOp::Ban {
+                    platform: p,
+                    login,
+                    cutoff,
+                }),
+                WireFrame::Clear { p } => ops.push(HistoryOp::Clear { platform: p }),
+                WireFrame::Style(_) | WireFrame::Reset => {}
+            }
+        }
+        batch_json.push(']');
+        let payload: Arc<str> = Arc::from(batch_json);
+
+        {
             let mut st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
-            for frame in &frames {
-                match frame {
-                    WireFrame::Msg(_) | WireFrame::Ev(_) => {
-                        if let Some(entry) = HistoryEntry::from_frame(frame.clone()) {
-                            st.history.push_back(entry);
-                            while st.history.len() > st.max_messages {
-                                st.history.pop_front();
-                            }
+            for op in ops {
+                match op {
+                    HistoryOp::Push(entry) => {
+                        st.history.push_back(entry);
+                        while st.history.len() > st.max_messages {
+                            st.history.pop_front();
                         }
                     }
-                    WireFrame::Upd(m) => {
+                    HistoryOp::Update { platform, id, json } => {
                         if let Some(slot) = st
                             .history
                             .iter_mut()
                             .rev()
-                            .find(|e| e.platform == m.p && e.id == m.id)
+                            .find(|e| e.platform == platform && e.id == id)
                         {
-                            slot.frame = WireFrame::Msg(m.clone());
+                            slot.json = json;
                         }
                     }
-                    WireFrame::Del { p, id } => {
-                        st.history.retain(|e| !(e.platform == *p && e.id == *id));
+                    HistoryOp::Del { platform, id } => {
+                        st.history
+                            .retain(|e| !(e.platform == platform && e.id == id));
                     }
-                    WireFrame::Ban { p, login, cutoff } => {
+                    HistoryOp::Ban {
+                        platform,
+                        login,
+                        cutoff,
+                    } => {
                         st.history.retain(|e| {
-                            !(e.platform == *p
+                            !(e.platform == platform
                                 && e.login.as_deref() == Some(login.as_str())
-                                && e.ts <= *cutoff)
+                                && e.ts <= cutoff)
                         });
                     }
-                    WireFrame::Clear { p } => {
-                        st.history.retain(|e| e.platform != *p);
+                    HistoryOp::Clear { platform } => {
+                        st.history.retain(|e| e.platform != platform);
                     }
-                    WireFrame::Style(_) | WireFrame::Reset => {}
                 }
             }
-            encode_batch(&frames)
-        };
+        }
 
         let _ = ch.tx.send(payload);
     }
@@ -200,38 +289,34 @@ impl OverlayHub {
             let channels = self.channels.read().unwrap_or_else(|e| e.into_inner());
             channels.get(slug).cloned()
         }?;
-        let st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
-        let rx = ch.tx.subscribe();
-        let mut initial_frames = Vec::with_capacity(st.history.len());
-        // Style frame is stored pre-serialized; deserialize-free emit: build array string directly.
-        for entry in &st.history {
-            if let Ok(item) = serde_json::to_string(&entry.frame) {
-                initial_frames.push(item);
-            }
-        }
-        let reset_json = prepend_reset.then(|| {
-            serde_json::to_string(&WireFrame::Reset).expect("WireFrame::Reset serialization")
-        });
-        let extra = reset_json.as_ref().map_or(0, |r| r.len() + 1);
-        let mut combined =
-            String::with_capacity(2 + extra + st.style_json.len() + initial_frames.len() * 128);
+        let (style_json, history_jsons, rx) = {
+            let st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+            let rx = ch.tx.subscribe();
+            let style_json = Arc::clone(&st.style_json);
+            let history_jsons: Vec<Arc<str>> =
+                st.history.iter().map(|e| Arc::clone(&e.json)).collect();
+            (style_json, history_jsons, rx)
+        };
+        // Assemble the JSON array outside the mutex from pre-serialized frames.
+        let reset_json = prepend_reset.then(reset_frame_json);
+        let total_len = 2
+            + reset_json.map_or(0, |r| r.len() + 1)
+            + style_json.len()
+            + history_jsons.iter().map(|s| s.len() + 1).sum::<usize>();
+        let mut combined = String::with_capacity(total_len);
         combined.push('[');
         if let Some(reset) = reset_json {
-            combined.push_str(&reset);
+            combined.push_str(reset);
             combined.push(',');
         }
-        combined.push_str(&st.style_json);
-        for item in initial_frames {
+        combined.push_str(&style_json);
+        for item in &history_jsons {
             combined.push(',');
-            combined.push_str(&item);
+            combined.push_str(item);
         }
         combined.push(']');
         Some((Arc::from(combined), rx))
     }
-}
-
-fn encode_batch(frames: &[WireFrame]) -> Arc<str> {
-    Arc::from(serde_json::to_string(frames).expect("WireFrame batch serialization cannot fail"))
 }
 
 #[cfg(test)]

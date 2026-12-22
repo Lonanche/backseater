@@ -295,6 +295,38 @@ impl Render for EmoteCell {
     }
 }
 
+/// Case-insensitive substring check without allocating a lowercased copy of
+/// `haystack` (`needle_lc` is already lowercased). Uses an ASCII byte fast path
+/// for the common emote-name case and falls back to `starts_with_ci` at each
+/// UTF-8 character boundary for non-ASCII strings.
+fn contains_ci(haystack: &str, needle_lc: &str) -> bool {
+    if needle_lc.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lc.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lc.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        let first = n[0];
+        for i in 0..=(h.len() - n.len()) {
+            if h[i].to_ascii_lowercase() == first
+                && h[i + 1..i + n.len()]
+                    .iter()
+                    .zip(&n[1..])
+                    .all(|(hb, nb)| hb.to_ascii_lowercase() == *nb)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    haystack
+        .char_indices()
+        .any(|(idx, _)| super::types::starts_with_ci(&haystack[idx..], needle_lc))
+}
+
 impl ChatView {
     /// Toggles the emote picker. The native Twitch sets are already fetched
     /// eagerly (view construction / login / channel changes), so opening just
@@ -484,18 +516,21 @@ impl ChatView {
         let mut order: Vec<String> = Vec::new();
         let mut groups: HashMap<String, Vec<std::sync::Arc<bks_core::Emote>>> = HashMap::new();
         for emote in self.picker_tab_emotes(cx) {
-            if !query.is_empty() && !emote.name.to_lowercase().contains(&query) {
+            if !query.is_empty() && !contains_ci(&emote.name, &query) {
                 continue;
             }
             let provider = if emote.tooltip.provider.is_empty() {
-                "Emotes".to_string()
+                "Emotes"
             } else {
-                emote.tooltip.provider.clone()
+                emote.tooltip.provider.as_str()
             };
-            if !groups.contains_key(&provider) {
-                order.push(provider.clone());
+            if let Some(bucket) = groups.get_mut(provider) {
+                bucket.push(emote);
+            } else {
+                let key = provider.to_string();
+                order.push(key.clone());
+                groups.insert(key, vec![emote]);
             }
-            groups.entry(provider).or_default().push(emote);
         }
 
         let mut rows: Vec<PickerRow> = Vec::new();
@@ -897,5 +932,17 @@ mod tests {
             SharedPersonalEmotes::ensure_key(cx, &key_out);
             assert!(SharedPersonalEmotes::personal_for(&key_a1, cx).is_empty());
         });
+    }
+
+    #[test]
+    fn contains_ci_matches_ascii_and_unicode_without_allocating() {
+        assert!(contains_ci("KappaPride", ""));
+        assert!(contains_ci("KappaPride", "pride"));
+        assert!(contains_ci("KappaPride", "kappa"));
+        assert!(contains_ci("KappaPride", "aprid"));
+        assert!(!contains_ci("Kappa", "kappapride"));
+        assert!(!contains_ci("PogChamp", "kappa"));
+        assert!(contains_ci("SuperÖrdögEmote", "ördög"));
+        assert!(contains_ci("HiΝΙΚΟΣ!", "νικος"));
     }
 }

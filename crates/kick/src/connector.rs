@@ -505,24 +505,27 @@ mod tests {
         let long = Duration::from_secs(30 * 60);
         let short = Duration::from_secs(1);
 
+        let assert_in_band = |actual: Duration, base_secs: u64| {
+            let base_ms = u128::from(base_secs) * 1000;
+            let ms = actual.as_millis();
+            assert!(
+                (base_ms * 3 / 4..=base_ms * 5 / 4).contains(&ms),
+                "delay {actual:?} outside ±25% of {base_secs}s"
+            );
+        };
+
         // A long-lived socket reset by the server: quick, quiet reconnect.
         let d0 = outage.on_disconnect(long, true);
-        assert_eq!(
-            (d0.delay, d0.report),
-            (Duration::from_secs(2), ErrorReport::LogOnly)
-        );
+        assert_in_band(d0.delay, 2);
+        assert_eq!(d0.report, ErrorReport::LogOnly);
 
         // That reconnect fails: shown once, then backed off quietly.
         let d1 = outage.on_disconnect(short, true);
-        assert_eq!(
-            (d1.delay, d1.report),
-            (Duration::from_secs(4), ErrorReport::ShowUser)
-        );
+        assert_in_band(d1.delay, 4);
+        assert_eq!(d1.report, ErrorReport::ShowUser);
         let d2 = outage.on_disconnect(short, true);
-        assert_eq!(
-            (d2.delay, d2.report),
-            (Duration::from_secs(8), ErrorReport::LogOnly)
-        );
+        assert_in_band(d2.delay, 8);
+        assert_eq!(d2.report, ErrorReport::LogOnly);
 
         // Recovered and held again: the next outage can show its first failure.
         assert_eq!(
@@ -537,10 +540,8 @@ mod tests {
         // A failed first connect is shown straight away.
         let mut fresh = OutageTracker::new(kick_reconnect_policy());
         let d_fresh = fresh.on_disconnect(short, true);
-        assert_eq!(
-            (d_fresh.delay, d_fresh.report),
-            (Duration::from_secs(2), ErrorReport::ShowUser)
-        );
+        assert_in_band(d_fresh.delay, 2);
+        assert_eq!(d_fresh.report, ErrorReport::ShowUser);
 
         // A clean close is never an error row.
         assert_eq!(

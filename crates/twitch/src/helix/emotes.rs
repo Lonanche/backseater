@@ -1,6 +1,5 @@
 //! Helix emote listings and app-wide coalesced caches.
 
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -52,23 +51,31 @@ impl Helix {
     /// single fetch (later tabs await the same result rather than racing their
     /// own). A failed fetch is not cached, so it retries on the next open.
     pub async fn personal_user_emotes(&self) -> anyhow::Result<Arc<Vec<Emote>>> {
-        type Cache = Mutex<HashMap<String, Arc<Mutex<Option<Arc<Vec<Emote>>>>>>>;
-        static CACHE: OnceLock<Cache> = OnceLock::new();
+        const TTL: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 16;
+        type Slot = Arc<Mutex<Option<(Instant, Arc<Vec<Emote>>)>>>;
+        static CACHE: OnceLock<Mutex<BoundedMap<String, Slot>>> = OnceLock::new();
 
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cache = CACHE.get_or_init(|| Mutex::new(BoundedMap::new(MAX_ENTRIES)));
         let entry = {
             let mut map = cache.lock().await;
-            map.entry(self.moderator_id.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(None)))
-                .clone()
+            if let Some(slot) = map.get(&self.moderator_id) {
+                slot.clone()
+            } else {
+                let slot = Arc::new(Mutex::new(None));
+                map.insert(self.moderator_id.clone(), Arc::clone(&slot));
+                slot
+            }
         };
 
         let mut guard = entry.lock().await;
-        if let Some(cached) = guard.as_ref() {
+        if let Some((at, cached)) = guard.as_ref()
+            && at.elapsed() < TTL
+        {
             return Ok(cached.clone());
         }
         let emotes = Arc::new(self.user_emotes(None).await?);
-        *guard = Some(emotes.clone());
+        *guard = Some((Instant::now(), emotes.clone()));
         Ok(emotes)
     }
 
@@ -109,13 +116,37 @@ impl Helix {
     }
 
     /// Fetches a channel's own emote set (sub tiers, follower, bits) by numeric
-    /// `broadcaster_id`, following pagination. Unlike [`user_emotes`](Self::user_emotes)
-    /// this is not scoped to what the caller can *use* — it lists the channel's
-    /// emotes regardless of subscription, so the picker can show them like Twitch
-    /// web does (locked or not).
+    /// `broadcaster_id`, following pagination. Cached per `broadcaster_id` with
+    /// a 10-minute TTL and bounded capacity so reopening/switching tabs reuses
+    /// the listing without re-paginating Helix.
     pub async fn channel_emotes(&self, broadcaster_id: &str) -> anyhow::Result<Vec<Emote>> {
+        const TTL: Duration = Duration::from_secs(600);
+        const MAX_ENTRIES: usize = 64;
+        type Slot = Arc<Mutex<Option<(Instant, Arc<Vec<Emote>>)>>>;
+        static CACHE: OnceLock<Mutex<BoundedMap<String, Slot>>> = OnceLock::new();
+
+        let cache = CACHE.get_or_init(|| Mutex::new(BoundedMap::new(MAX_ENTRIES)));
+        let entry = {
+            let mut map = cache.lock().await;
+            if let Some(slot) = map.get(broadcaster_id) {
+                slot.clone()
+            } else {
+                let slot = Arc::new(Mutex::new(None));
+                map.insert(broadcaster_id.to_string(), Arc::clone(&slot));
+                slot
+            }
+        };
+
+        let mut guard = entry.lock().await;
+        if let Some((at, cached)) = guard.as_ref()
+            && at.elapsed() < TTL
+        {
+            return Ok((**cached).clone());
+        }
         let url = format!("{HELIX}/chat/emotes?broadcaster_id={broadcaster_id}");
-        self.emote_pages(&url, "listing channel emotes").await
+        let emotes = Arc::new(self.emote_pages(&url, "listing channel emotes").await?);
+        *guard = Some((Instant::now(), Arc::clone(&emotes)));
+        Ok((*emotes).clone())
     }
 
     /// Follows a paginated Helix emote listing (`base_url` already carries its

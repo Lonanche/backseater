@@ -73,13 +73,12 @@ fn pending_wakeups() -> &'static Mutex<HashMap<EntityId, u64>> {
 /// The timer task is app-level (not window-bound) so it always runs and clears
 /// its pending entry even if the window closes first — a stale entry under a
 /// reused `EntityId` would silently swallow that view's animation wakeups.
-fn schedule_wakeup(window: &Window, cx: &mut App, delay: Duration) {
+fn schedule_wakeup(window: &Window, cx: &mut App, now: Instant, delay: Duration) {
     let vp = window.viewport_size();
     if vp.width <= px(0.) || vp.height <= px(0.) {
         return;
     }
     let entity = window.current_view();
-    let now = Instant::now();
     let (tick, deadline) = next_tick(now, delay);
     {
         use std::collections::hash_map::Entry;
@@ -161,9 +160,12 @@ impl AnimatedImage {
     }
 }
 
-/// Layout → paint handoff: the resolved image + which frame to draw.
+/// Layout → paint handoff: the resolved image + frame to draw, plus the
+/// remaining delay (and sample timestamp) until the next animation frame.
 pub struct AnimatedImageLayout {
     image: Option<(Arc<RenderImage>, usize)>,
+    next_frame_in: Option<Duration>,
+    sampled_at: Option<Instant>,
 }
 
 impl Element for AnimatedImage {
@@ -198,21 +200,17 @@ impl Element for AnimatedImage {
                 .and_then(Result::ok),
         };
 
+        let mut next_frame_in: Option<Duration> = None;
+        let mut sampled_at: Option<Instant> = None;
         let image = loaded.map(|(data, timeline)| {
             let mut frame_index = 0usize;
-            let mut next_frame_in: Option<Duration> = None;
             if let Some(tl) = timeline {
                 let now = Instant::now();
                 let elapsed_ms = now.saturating_duration_since(epoch(now)).as_millis() as u64;
                 let (idx, delay) = tl.frame_at(elapsed_ms);
                 frame_index = idx.min(data.frame_count().saturating_sub(1));
                 next_frame_in = Some(delay);
-            }
-            // One-shot repaint of this view when the next frame is due,
-            // regardless of window focus — coalesced with every other
-            // animated image in the view (see [`schedule_wakeup`]).
-            if let Some(delay) = next_frame_in {
-                schedule_wakeup(window, cx, delay);
+                sampled_at = Some(now);
             }
             (data, frame_index)
         });
@@ -241,7 +239,14 @@ impl Element for AnimatedImage {
         style.size.width = size.width.into();
         style.size.height = size.height.into();
         let layout_id = window.request_layout(style, None, cx);
-        (layout_id, AnimatedImageLayout { image })
+        (
+            layout_id,
+            AnimatedImageLayout {
+                image,
+                next_frame_in,
+                sampled_at,
+            },
+        )
     }
 
     fn prepaint(
@@ -265,12 +270,106 @@ impl Element for AnimatedImage {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let _ = cx;
-        if let Some((data, frame_index)) = request_layout.image.take()
-            && let Err(err) =
+        if let Some((data, frame_index)) = request_layout.image.take() {
+            // Only wake the view for animations whose painted bounds intersect
+            // the active content clip mask, so overdrawn/clipped/scrolled-off
+            // emotes never wake the UI at up to 50fps.
+            if let Some(delay) = request_layout.next_frame_in.take()
+                && bounds.intersects(&window.content_mask().bounds)
+            {
+                let now = request_layout
+                    .sampled_at
+                    .take()
+                    .unwrap_or_else(Instant::now);
+                schedule_wakeup(window, cx, now, delay);
+            }
+            if let Err(err) =
                 window.paint_image(bounds, bounds, Corners::default(), data, frame_index, false)
-        {
-            tracing::debug!("animated image paint failed for {}: {err:#}", self.url);
+            {
+                tracing::debug!("animated image paint failed for {}: {err:#}", self.url);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{IntoElement, ParentElement, Render, Styled, TestAppContext, div};
+
+    struct AnimatedClipView {
+        clipped_out: bool,
+    }
+
+    impl Render for AnimatedClipView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let anim = animated_img("anim-clip-test", "anim-clip-url", px(20.));
+            if self.clipped_out {
+                // Place the animated image well outside a 40x40 overflow-hidden clip box.
+                div()
+                    .w(px(40.))
+                    .h(px(40.))
+                    .overflow_hidden()
+                    .child(div().mt(px(500.)).child(anim))
+            } else {
+                div().w(px(40.)).h(px(40.)).overflow_hidden().child(anim)
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn offscreen_clipped_animated_image_does_not_schedule_wakeup(cx: &mut TestAppContext) {
+        let frames = vec![
+            image::Frame::from_parts(
+                image::RgbaImage::new(16, 16),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            ),
+            image::Frame::from_parts(
+                image::RgbaImage::new(16, 16),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(50, 1),
+            ),
+        ];
+        cx.update(|cx| {
+            crate::image_cache::LruImageCache::install_for_test_with_image(
+                "anim-clip-url",
+                Arc::new(RenderImage::new(frames)),
+                cx,
+            );
+        });
+
+        let (view, visual) = cx.add_window_view(|_, _| AnimatedClipView { clipped_out: true });
+        let entity_id = view.entity_id();
+
+        visual.update(|window, cx| {
+            pending_wakeups().lock().unwrap().remove(&entity_id);
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(
+                !pending_wakeups().lock().unwrap().contains_key(&entity_id),
+                "clipped/offscreen animated image must not schedule a view wakeup"
+            );
+        });
+
+        visual.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.clipped_out = false;
+                cx.notify();
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+            assert!(
+                pending_wakeups().lock().unwrap().contains_key(&entity_id),
+                "visible animated image must schedule a view wakeup"
+            );
+            pending_wakeups().lock().unwrap().remove(&entity_id);
+        });
     }
 }

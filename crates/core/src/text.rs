@@ -115,13 +115,18 @@ pub fn normalize_tiktok_channel(input: &str) -> Option<String> {
 /// from user-typed commands and tab config, so they can contain anything —
 /// unencoded, a stray `/`, `?`, or `&` would rewrite the request.
 pub fn encode_url_component(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out

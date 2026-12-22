@@ -75,7 +75,7 @@ pub fn label(chatter: &Chatter) -> String {
     if chatter.user_name.is_empty() {
         return chatter.user_login.clone();
     }
-    if chatter.user_name.to_lowercase() == chatter.user_login {
+    if chatter.user_name.eq_ignore_ascii_case(&chatter.user_login) {
         chatter.user_name.clone()
     } else {
         format!("{} ({})", chatter.user_name, chatter.user_login)

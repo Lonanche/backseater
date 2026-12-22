@@ -1415,27 +1415,35 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_starts_at_initial_two_second_delay() {
+        let assert_in_band = |actual: Duration, base_secs: u64| {
+            let base_ms = u128::from(base_secs) * 1000;
+            let ms = actual.as_millis();
+            assert!(
+                (base_ms * 3 / 4..=base_ms * 5 / 4).contains(&ms),
+                "delay {actual:?} outside ±25% of {base_secs}s"
+            );
+        };
         let mut attempt = 0;
-        assert_eq!(
+        assert_in_band(
             next_reconnect_delay(&mut attempt, Duration::from_secs(1)),
-            Duration::from_secs(2)
+            2,
         );
-        assert_eq!(
+        assert_in_band(
             next_reconnect_delay(&mut attempt, Duration::from_secs(1)),
-            Duration::from_secs(4)
+            4,
         );
-        assert_eq!(
+        assert_in_band(
             next_reconnect_delay(&mut attempt, Duration::from_secs(1)),
-            Duration::from_secs(8)
+            8,
         );
-        // Healthy session (>= 60s) resets backoff to initial 2s delay.
-        assert_eq!(
+        // Healthy session (>= 60s) resets backoff to initial ~2s delay.
+        assert_in_band(
             next_reconnect_delay(&mut attempt, Duration::from_secs(60)),
-            Duration::from_secs(2)
+            2,
         );
-        assert_eq!(
+        assert_in_band(
             next_reconnect_delay(&mut attempt, Duration::from_secs(1)),
-            Duration::from_secs(4)
+            4,
         );
     }
 }

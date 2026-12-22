@@ -3,13 +3,14 @@
 //! lookup keys on the Twitch numeric `room-id` (same id 7TV uses).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bks_core::Emote;
 use serde::Deserialize;
 
 use crate::EmoteProvider;
-use crate::http::{fetch_cached, shared_client};
+use crate::http::{clone_emotes, fetch_cached_shared, shared_client};
 
 const GLOBAL_URL: &str = "https://api.frankerfacez.com/v1/set/global";
 const CHANNEL_URL: &str = "https://api.frankerfacez.com/v1/room/id/";
@@ -144,19 +145,27 @@ impl EmoteProvider for FfzProvider {
     }
 
     async fn load_global(&self) -> anyhow::Result<Vec<Emote>> {
-        fetch_cached(&self.client, GLOBAL_URL, false, |body: GlobalResponse| {
+        Ok(clone_emotes(&self.load_global_shared().await?))
+    }
+
+    async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
+        Ok(clone_emotes(&self.load_channel_shared(channel_id).await?))
+    }
+
+    async fn load_global_shared(&self) -> anyhow::Result<Arc<[Arc<Emote>]>> {
+        fetch_cached_shared(&self.client, GLOBAL_URL, false, |body: GlobalResponse| {
             collect(active_global_sets(body))
         })
         .await
     }
 
-    async fn load_channel(&self, channel_id: &str) -> anyhow::Result<Vec<Emote>> {
+    async fn load_channel_shared(&self, channel_id: &str) -> anyhow::Result<Arc<[Arc<Emote>]>> {
         let url = format!(
             "{CHANNEL_URL}{}",
             bks_core::encode_url_component(channel_id)
         );
         // A channel with no FFZ room returns 404; treated as "no emotes".
-        fetch_cached(&self.client, &url, true, |body: RoomResponse| {
+        fetch_cached_shared(&self.client, &url, true, |body: RoomResponse| {
             collect(body.sets.into_values())
         })
         .await

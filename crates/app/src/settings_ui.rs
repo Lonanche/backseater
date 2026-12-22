@@ -107,6 +107,25 @@ pub(super) type SettingSelects = (
 /// (persisted as `font_family: None`).
 pub(super) const DEFAULT_FONT_LABEL: &str = "Default (system)";
 
+/// Process-wide cache of `"Default (system)"` followed by every installed OS
+/// font (sorted case-insensitively and deduplicated), computed once so opening
+/// Settings → Appearance or Tab Settings → Overlay never re-enumerates & sorts
+/// OS fonts on the UI thread repeatedly.
+static SORTED_OS_FONTS: std::sync::OnceLock<std::sync::Arc<[SharedString]>> =
+    std::sync::OnceLock::new();
+
+fn cached_font_items(cx: &App) -> std::sync::Arc<[SharedString]> {
+    std::sync::Arc::clone(SORTED_OS_FONTS.get_or_init(|| {
+        let mut names = cx.text_system().all_font_names();
+        names.sort_by_cached_key(|a| a.to_lowercase());
+        names.dedup();
+        let mut items = Vec::with_capacity(names.len() + 1);
+        items.push(SharedString::from(DEFAULT_FONT_LABEL));
+        items.extend(names.into_iter().map(SharedString::from));
+        std::sync::Arc::from(items)
+    }))
+}
+
 /// Text inputs created together in the settings window that owns them.
 pub(super) struct SettingsInputs {
     name: Entity<InputState>,
@@ -358,6 +377,9 @@ pub(super) struct SettingsView {
     twitch_perm_open: bool,
     twitch_perm_choice: bks_auth::twitch::ScopeChoice,
     overlay_status: crate::overlay::ServerStatus,
+    /// Cached LAN IP detected once on init / settings-panel open so
+    /// `overlay_server_section` doesn't run a `UdpSocket` syscall every frame.
+    detected_lan_ip: Option<std::net::IpAddr>,
     overlay_copied: bool,
     overlay_color_pickers: Option<overlay::OverlayColorPickers>,
 }
@@ -449,6 +471,7 @@ impl SettingsView {
             twitch_perm_open: false,
             twitch_perm_choice: bks_auth::twitch::ScopeChoice::default(),
             overlay_status,
+            detected_lan_ip: crate::overlay::detect_lan_ip(),
             overlay_copied: false,
             overlay_color_pickers: None,
         };
@@ -500,6 +523,7 @@ impl SettingsView {
             self.prefill_tab_donations(ix, window, cx);
             self.prefill_tab_overlay(ix, window, cx);
         } else {
+            self.detected_lan_ip = crate::overlay::detect_lan_ip();
             let port_str = self.settings.overlay_server.port.to_string();
             self.settings_inputs
                 .overlay_port
@@ -762,16 +786,12 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Entity<FontCombobox>, Subscription) {
-        let mut names = cx.text_system().all_font_names();
-        names.sort_by_key(|a| a.to_lowercase());
-        names.dedup();
-        let mut items = vec![SharedString::from(DEFAULT_FONT_LABEL)];
-        items.extend(names.into_iter().map(SharedString::from));
+        let cached = cached_font_items(cx);
         // An unknown saved font (uninstalled since) just shows no selection.
         let selected = current
-            .and_then(|f| items.iter().position(|n| n.as_ref() == f))
+            .and_then(|f| cached.iter().position(|n| n.as_ref() == f))
             .unwrap_or(0);
-        let list = SearchableVec::new(items);
+        let list = SearchableVec::new(cached.to_vec());
         let state = cx.new(|cx| {
             ComboboxState::new(list, vec![IndexPath::default().row(selected)], window, cx)
                 .searchable(true)

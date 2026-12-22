@@ -116,11 +116,11 @@ struct SelectionInner {
     /// True between mouse-down and mouse-up.
     selecting: bool,
     /// Tokens laid out this frame, stored in a capacity-reusing `Vec` cleared on
-    /// [`Selection::begin_frame`] without freeing heap memory. Because
-    /// [`SelectableImage`] registers during `prepaint` and [`SelectableText`]
-    /// registers during `paint`, insertions can arrive out of ordinal order;
-    /// [`Self::ensure_sorted`] restores strict ascending ordinal order lazily
-    /// before lookup/copy/hit-testing.
+    /// [`Selection::begin_frame`] without freeing heap memory. Both
+    /// [`SelectableText`] and [`SelectableImage`] register during `paint`, so
+    /// insertions arrive in monotonic ascending ordinal order (`sorted == true`)
+    /// on every normal frame; [`Self::ensure_sorted`] remains as a defensive
+    /// fallback if out-of-order registrations ever occur.
     tokens: Vec<(usize, TokenInfo)>,
     /// True when `tokens` is strictly sorted by ascending ordinal with no duplicates.
     sorted: bool,
@@ -706,14 +706,11 @@ impl Element for SelectableImage {
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _state: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
-        // Register with the laid-out bounds so hit-testing snaps to this emote.
-        self.selection
-            .register_image(self.ordinal, bounds, self.name.clone());
         self.child.prepaint(window, cx);
     }
 
@@ -727,6 +724,12 @@ impl Element for SelectableImage {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // Register in paint (alongside SelectableText) so document-order
+        // registrations stay strictly monotonic (`sorted == true`) without
+        // triggering O(N log N) sorting on frames containing emotes.
+        self.selection
+            .register_image(self.ordinal, bounds, self.name.clone());
+
         let selected = self.selection.is_selected_text(self.ordinal, &self.name);
         let framed = if selected {
             // Inflate the bounds a touch so a blue frame + margin shows around
@@ -765,6 +768,29 @@ fn paint_highlight(layout: &TextLayout, text: &str, range: Range<usize>, window:
     let line_height = layout.line_height();
     let bounds_right = layout.bounds().right();
     let color = selection_color();
+
+    // O(1) single-line fast path: when both range endpoints share the same
+    // visual line (the common case for chat word tokens), paint one quad
+    // directly without walking every UTF-8 character with `position_for_index`.
+    if let (Some(start_pos), Some(end_pos)) = (
+        layout.position_for_index(range.start),
+        layout.position_for_index(range.end),
+    ) && start_pos.y == end_pos.y
+    {
+        let (left_x, right_x) = if end_pos.x >= start_pos.x {
+            (start_pos.x, end_pos.x)
+        } else {
+            (end_pos.x, start_pos.x)
+        };
+        let quad_bounds = Bounds {
+            origin: gpui::point(left_x, start_pos.y),
+            size: gpui::size(right_x - left_x, line_height),
+        };
+        if quad_bounds.size.width > px(0.) {
+            window.paint_quad(fill(quad_bounds, color));
+        }
+        return;
+    }
 
     // Walk the range char-boundary by char-boundary, grouping consecutive
     // positions that share a line into one quad. position_for_index gives the
@@ -1030,5 +1056,30 @@ mod tests {
         // Cursor in the 4px vertical gap between row 0 and row 1 (y=22): falls back
         // to closest token by Manhattan distance (row 1's tok1 directly below x=150).
         assert_eq!(sel.hit(point(px(150.), px(22.))), Some(at(1001, 0)));
+    }
+
+    #[test]
+    fn monotonic_text_and_image_registrations_stay_sorted() {
+        let sel = Selection::new();
+        sel.begin_frame();
+        let b0 = rect(0., 0., 40., 20.);
+        let b1 = rect(40., 0., 24., 20.);
+        let b2 = rect(64., 0., 30., 20.);
+        sel.register(
+            0,
+            TokenKind::Image(b0),
+            b0,
+            SharedString::from("alice:"),
+            true,
+        );
+        sel.register_image(1, b1, SharedString::from("Kappa"));
+        sel.register(
+            2,
+            TokenKind::Image(b2),
+            b2,
+            SharedString::from(" hi"),
+            false,
+        );
+        assert!(sel.0.borrow().sorted);
     }
 }

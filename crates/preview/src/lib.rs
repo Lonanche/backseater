@@ -24,15 +24,24 @@ pub use url::{self, Url};
 
 /// Parses a preview link before a provider checks its exact host and path.
 pub fn web_url(input: &str) -> Option<url::Url> {
-    if input.len() > 4096 {
+    if input.is_empty() || input.len() > 4096 {
         return None;
     }
-    let url = url::Url::parse(input)
-        .or_else(|error| match error {
-            url::ParseError::RelativeUrlWithoutBase => url::Url::parse(&format!("https://{input}")),
-            error => Err(error),
-        })
-        .ok()?;
+    let url = if input.contains("://") {
+        url::Url::parse(input).ok()?
+    } else {
+        // Fast-path scheme-less web links (`www.youtube.com/watch?v=...`) without
+        // paying for a failing `Url::parse` first, while still rejecting
+        // non-http schemes (`mailto:`, `foo:443/x`) and explicit ports.
+        if input
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|first| first.contains(':'))
+        {
+            return None;
+        }
+        url::Url::parse(&format!("https://{input}")).ok()?
+    };
     (matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
@@ -180,6 +189,7 @@ pub enum Lookup {
 #[derive(Default)]
 struct CacheState {
     entries: HashMap<CacheKey, Entry>,
+    pending_count: usize,
     generation: u64,
 }
 
@@ -215,6 +225,7 @@ impl Drop for PreviewRequest {
             Some(EntryState::Pending(g)) if *g == self.generation
         ) {
             cache.entries.remove(&self.key);
+            cache.pending_count = cache.pending_count.saturating_sub(1);
         }
     }
 }
@@ -264,34 +275,50 @@ impl PreviewCache {
                     to_fetch: None,
                 };
             }
-            cache.entries.remove(&key);
+            if let Some(removed) = cache.entries.remove(&key)
+                && matches!(removed.state, EntryState::Pending(_))
+            {
+                cache.pending_count = cache.pending_count.saturating_sub(1);
+            }
         }
-        // Lazily purge expired entries on miss/insert before enforcing caps.
-        cache.entries.retain(|_, entry| entry.fresh(now));
-        let pending = cache
-            .entries
-            .values()
-            .filter(|entry| matches!(entry.state, EntryState::Pending(_)))
-            .count();
-        if pending >= MAX_PENDING {
+        // Single-pass lazy expiry purge on miss (keeping `pending_count` exact
+        // and simultaneously tracking the oldest non-pending eviction candidate
+        // when at capacity so we never do multiple O(N) scans per miss).
+        let at_cap = cache.entries.len() >= MAX_ENTRIES;
+        let mut oldest: Option<(Instant, CacheKey)> = None;
+        if !cache.entries.is_empty() {
+            let state = &mut *cache;
+            let pending_count = &mut state.pending_count;
+            state.entries.retain(|k, entry| {
+                if !entry.fresh(now) {
+                    if matches!(entry.state, EntryState::Pending(_)) {
+                        *pending_count = pending_count.saturating_sub(1);
+                    }
+                    return false;
+                }
+                if at_cap
+                    && !matches!(entry.state, EntryState::Pending(_))
+                    && oldest.as_ref().is_none_or(|(ts, _)| entry.last_used < *ts)
+                {
+                    oldest = Some((entry.last_used, k.clone()));
+                }
+                true
+            });
+        }
+        if cache.pending_count >= MAX_PENDING {
             return LookupResult {
                 state: Lookup::Failed,
                 to_fetch: None,
             };
         }
-        if cache.entries.len() >= MAX_ENTRIES {
-            let oldest = cache
-                .entries
-                .iter()
-                .filter(|(_, entry)| !matches!(entry.state, EntryState::Pending(_)))
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone());
-            if let Some(key) = oldest {
-                cache.entries.remove(&key);
-            }
+        if cache.entries.len() >= MAX_ENTRIES
+            && let Some((_, oldest_key)) = oldest
+        {
+            cache.entries.remove(&oldest_key);
         }
         cache.generation += 1;
         let generation = cache.generation;
+        cache.pending_count += 1;
         cache.entries.insert(
             key.clone(),
             Entry {
@@ -345,6 +372,7 @@ impl PreviewCache {
         };
         entry.created = Instant::now();
         entry.last_used = entry.created;
+        cache.pending_count = cache.pending_count.saturating_sub(1);
     }
 
     pub fn is_supported(&self, url: &str) -> bool {

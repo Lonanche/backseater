@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use gpui::prelude::*;
@@ -48,6 +50,7 @@ impl ChatView {
                 if !self.handle_ui_command(trimmed, cx) {
                     self.controller.handle_input(&text, self.replying_to.take());
                     self.scroll_to_newest.reply_chain = false;
+                    self.scroll_to_newest_attempts[1] = 0;
                 }
                 self.record_sent(&text);
             }
@@ -398,7 +401,7 @@ impl ChatView {
         at_prefixed: bool,
         cx: &App,
     ) -> Vec<String> {
-        let stem_lc = stem.to_lowercase();
+        let stem_lc = lowercase_cow(stem);
         let mut emotes: Vec<String> = Vec::new();
         // Set-based dedup + alloc-free prefix match: large 7TV channels carry
         // thousands of emotes, and the old per-candidate `to_lowercase` +
@@ -421,11 +424,11 @@ impl ChatView {
         }
         // Recent chatters (most-recent first), matched by display name or login.
         let mut names: Vec<String> = Vec::new();
-        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_names: HashSet<Cow<'_, str>> = HashSet::new();
         for row in model.rows.iter().rev() {
             if let Row::Message { msg, .. } = row {
                 let display = &msg.author.display_name;
-                if starts_with_ci(display, &stem_lc) && seen_names.insert(display.to_lowercase()) {
+                if starts_with_ci(display, &stem_lc) && seen_names.insert(lowercase_cow(display)) {
                     names.push(display.clone());
                 }
             }
@@ -632,79 +635,99 @@ impl ChatView {
         let plats = self.target_platforms();
         let model = self.channel.read(cx);
 
-        // The targeted platforms' broadcasters: prefer the display name from a
-        // message they've sent, falling back to the configured channel name.
-        let mut broadcasters: Vec<String> = Vec::new();
-        for p in &plats {
+        // Up to 2 target platforms' broadcasters: prefer the display name from
+        // their most recent message in the single reverse pass below, falling
+        // back to the configured channel name.
+        let mut targets: Vec<(Platform, &str, Option<&str>)> = Vec::new();
+        for &p in &plats {
             let channel = match p {
-                Platform::Twitch => &self.config.twitch_channel,
-                Platform::Kick => &self.config.kick_channel,
+                Platform::Twitch => self.config.twitch_channel.as_str(),
+                Platform::Kick => self.config.kick_channel.as_str(),
                 _ => continue,
             };
-            if channel.is_empty() {
-                continue;
-            }
-            let display = model
-                .rows
-                .iter()
-                .rev()
-                .find_map(|row| match row {
-                    Row::Message { msg, .. }
-                        if msg.platform == *p && msg.author.login.eq_ignore_ascii_case(channel) =>
-                    {
-                        Some(msg.author.display_name.clone())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| channel.clone());
-            if !broadcasters
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(&display))
-            {
-                broadcasters.push(display);
+            if !channel.is_empty() {
+                targets.push((p, channel, None));
             }
         }
 
         if stem.is_empty() {
-            // Bare `@`: broadcaster(s), then most recent chatters. Set-based
-            // dedup — the linear `any` scan per row made this O(rows × names).
-            let mut seen: HashSet<String> = broadcasters.iter().map(|b| b.to_lowercase()).collect();
-            let mut out = broadcasters;
+            // Bare `@`: single reverse pass gathers broadcaster display names
+            // and deduplicated recent chatters simultaneously.
+            let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
+            let mut recent: Vec<&str> = Vec::new();
             for row in model.rows.iter().rev() {
-                if let Row::Message { msg, .. } = row {
-                    let name = &msg.author.display_name;
-                    if plats.contains(&msg.platform) && seen.insert(name.to_lowercase()) {
-                        out.push(name.clone());
+                let Row::Message { msg, .. } = row else {
+                    continue;
+                };
+                if !plats.contains(&msg.platform) {
+                    continue;
+                }
+                for (p, chan, found) in &mut targets {
+                    if found.is_none()
+                        && msg.platform == *p
+                        && msg.author.login.eq_ignore_ascii_case(chan)
+                    {
+                        *found = Some(msg.author.display_name.as_str());
                     }
+                }
+                let name = msg.author.display_name.as_str();
+                if seen.insert(lowercase_cow(name)) {
+                    recent.push(name);
+                }
+            }
+            let mut bc_seen: HashSet<Cow<'_, str>> = HashSet::with_capacity(targets.len());
+            let mut out: Vec<String> = Vec::with_capacity(targets.len() + recent.len());
+            for (_, chan, found) in targets {
+                let display = found.unwrap_or(chan);
+                if bc_seen.insert(lowercase_cow(display)) {
+                    out.push(display.to_string());
+                }
+            }
+            for name in recent {
+                if !bc_seen.contains(&lowercase_cow(name)) {
+                    out.push(name.to_string());
                 }
             }
             return out;
         }
 
-        let stem_lc = stem.to_lowercase();
-        let mut names: Vec<String> = broadcasters
-            .into_iter()
-            .filter(|b| starts_with_ci(b, &stem_lc))
-            .collect();
-        let mut seen: HashSet<String> = names.iter().map(|n| n.to_lowercase()).collect();
-        for row in model.rows.iter() {
-            if let Row::Message { msg, .. } = row {
-                let name = &msg.author.display_name;
-                if plats.contains(&msg.platform)
-                    && starts_with_ci(name, &stem_lc)
-                    && seen.insert(name.to_lowercase())
+        let stem_lc = lowercase_cow(stem);
+        let mut seen: HashSet<Cow<'_, str>> = HashSet::new();
+        let mut matched: Vec<&str> = Vec::new();
+        for row in model.rows.iter().rev() {
+            let Row::Message { msg, .. } = row else {
+                continue;
+            };
+            if !plats.contains(&msg.platform) {
+                continue;
+            }
+            for (p, chan, found) in &mut targets {
+                if found.is_none()
+                    && msg.platform == *p
+                    && msg.author.login.eq_ignore_ascii_case(chan)
                 {
-                    names.push(name.clone());
+                    *found = Some(msg.author.display_name.as_str());
                 }
             }
+            let name = msg.author.display_name.as_str();
+            if starts_with_ci(name, &stem_lc) && seen.insert(lowercase_cow(name)) {
+                matched.push(name);
+            }
         }
-        names.sort_by_cached_key(|n| n.to_lowercase());
-        names
+        for (_, chan, found) in targets {
+            let display = found.unwrap_or(chan);
+            if starts_with_ci(display, &stem_lc) && seen.insert(lowercase_cow(display)) {
+                matched.push(display);
+            }
+        }
+        matched.sort_by(|a, b| cmp_ci(a, b).then_with(|| a.cmp(b)));
+        matched.into_iter().map(str::to_owned).collect()
     }
 
     /// The emote-popup candidates for `stem` (the typed word without the `:`):
     /// case-insensitive prefix matches from the send target's emote set(s),
-    /// alphabetical — all matches, windowed [`POPUP_VISIBLE_ITEMS`] at a time.
+    /// alphabetical — capped to the top matches via partial selection so large
+    /// emote sets don't full-sort thousands of entries on every keystroke.
     /// Only in genuine **Both** send mode is the set restricted to emotes present
     /// on *every* targeted platform (by exact name) — a line sent to both must
     /// render on both. Otherwise (a single-platform target, including the logged-
@@ -716,6 +739,10 @@ impl ChatView {
         stem: &str,
         cx: &App,
     ) -> Vec<std::sync::Arc<bks_core::Emote>> {
+        /// Upper bound on autocomplete popup candidates: far above the visible
+        /// window (`POPUP_VISIBLE_ITEMS = 4`) while letting large 7TV/personal
+        /// sets avoid sorting thousands of entries on `:` or single-letter stems.
+        const MAX_EMOTE_POPUP_CANDIDATES: usize = 64;
         use bks_core::Platform;
         let model = self.channel.read(cx);
         let set_for = |p: &Platform| -> Vec<&std::sync::Arc<bks_core::Emote>> {
@@ -746,20 +773,27 @@ impl ChatView {
         } else {
             Vec::new()
         };
-        let stem_lc = stem.to_lowercase();
+        let stem_lc = lowercase_cow(stem);
         let mut seen: HashSet<&str> = HashSet::new();
-        let mut out: Vec<std::sync::Arc<bks_core::Emote>> = Vec::new();
-        for e in first {
+        let mut matched: Vec<&std::sync::Arc<bks_core::Emote>> = Vec::new();
+        for &e in first {
             if !starts_with_ci(&e.name, &stem_lc)
                 || !seen.insert(e.name.as_str())
                 || !rest_names.iter().all(|s| s.contains(e.name.as_str()))
             {
                 continue;
             }
-            out.push(std::sync::Arc::clone(e));
+            matched.push(e);
         }
-        out.sort_by_cached_key(|e| e.name.to_lowercase());
-        out
+        let cmp = |a: &&std::sync::Arc<bks_core::Emote>, b: &&std::sync::Arc<bks_core::Emote>| {
+            cmp_ci(&a.name, &b.name).then_with(|| a.name.cmp(&b.name))
+        };
+        if matched.len() > MAX_EMOTE_POPUP_CANDIDATES {
+            matched.select_nth_unstable_by(MAX_EMOTE_POPUP_CANDIDATES, cmp);
+            matched.truncate(MAX_EMOTE_POPUP_CANDIDATES);
+        }
+        matched.sort_by(cmp);
+        matched.into_iter().map(std::sync::Arc::clone).collect()
     }
 
     /// Moves the popup's highlight by `delta` (wrapping), scrolling the visible
@@ -1093,9 +1127,9 @@ impl ChatView {
     /// tab's channels + logins + send target. Not logged in anywhere → a login
     /// hint instead. The leading space keeps the muted text clear of the caret,
     /// which the kit blinks exactly on the first glyph's left edge.
-    pub(super) fn composer_placeholder(&self) -> String {
+    pub(super) fn composer_placeholder(&self) -> Cow<'static, str> {
         if self.config.read_only() {
-            return " This tab is read-only".into();
+            return Cow::Borrowed(" This tab is read-only");
         }
         let has_twitch = !self.config.twitch_channel.trim().is_empty();
         let has_kick = !self.config.kick_channel.trim().is_empty();
@@ -1104,16 +1138,16 @@ impl ChatView {
         let kick = has_kick && self.controller.kick_logged_in();
         let youtube = has_youtube && self.controller.youtube_logged_in();
         let text = match self.controller.send_target() {
-            controller::SendTarget::YouTube if youtube => "Send a message to YouTube",
-            controller::SendTarget::Both if twitch && kick => "Send a message to Twitch + Kick",
-            controller::SendTarget::Kick if kick => "Send a message to Kick",
-            controller::SendTarget::Twitch if twitch => "Send a message to Twitch",
-            _ if twitch => "Send a message to Twitch",
-            _ if kick => "Send a message to Kick",
-            _ if youtube => "Send a message to YouTube",
-            _ => "Log in from Settings (⚙) → Account to chat",
+            controller::SendTarget::YouTube if youtube => " Send a message to YouTube",
+            controller::SendTarget::Both if twitch && kick => " Send a message to Twitch + Kick",
+            controller::SendTarget::Kick if kick => " Send a message to Kick",
+            controller::SendTarget::Twitch if twitch => " Send a message to Twitch",
+            _ if twitch => " Send a message to Twitch",
+            _ if kick => " Send a message to Kick",
+            _ if youtube => " Send a message to YouTube",
+            _ => " Log in from Settings (⚙) → Account to chat",
         };
-        format!(" {text}")
+        Cow::Borrowed(text)
     }
 
     /// The composer under the chat log: the emote picker (when open), the
@@ -1377,5 +1411,55 @@ impl ChatView {
                     .children(self.render_input_popup(cx)),
             )
             .into_any_element()
+    }
+}
+
+/// Borrows `s` directly when it is already ASCII-lowercase, avoiding a heap
+/// allocation in autocomplete dedup sets.
+fn lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    }
+}
+
+/// Allocation-free case-insensitive lexicographical comparison for sorting
+/// autocomplete candidates without allocating `to_lowercase()` keys per entry.
+fn cmp_ci(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (ab, bb) in a.bytes().zip(b.bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lowercase_cow_borrows_ascii_lowercase_strings() {
+        assert!(matches!(
+            lowercase_cow("alice_123"),
+            Cow::Borrowed("alice_123")
+        ));
+        assert!(matches!(lowercase_cow("Alice"), Cow::Owned(ref s) if s == "alice"));
+        assert!(matches!(lowercase_cow("Ördög"), Cow::Owned(ref s) if s == "ördög"));
+    }
+
+    #[test]
+    fn cmp_ci_orders_case_insensitively() {
+        assert_eq!(cmp_ci("alpha", "BETA"), Ordering::Less);
+        assert_eq!(cmp_ci("Beta", "beta"), Ordering::Equal);
+        assert_eq!(cmp_ci("KappaPride", "kappa"), Ordering::Greater);
+        assert_eq!(cmp_ci("Ördög", "ördög"), Ordering::Equal);
     }
 }

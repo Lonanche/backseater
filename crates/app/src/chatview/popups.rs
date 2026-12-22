@@ -88,6 +88,8 @@ impl ChatView {
             this.row_menu = None;
             cx.notify();
         });
+        // Focus the menu when opened (never mutate focus inside `Render::render`).
+        gpui::Focusable::focus_handle(&menu, cx).focus(window, cx);
         self.row_menu = Some(RowMenu {
             menu,
             position,
@@ -97,18 +99,14 @@ impl ChatView {
     }
 
     /// The open message menu, anchored at its click position above everything
-    /// else in the view. The menu takes focus so its keys (arrows, Enter,
-    /// Escape) work and a click outside dismisses it.
+    /// else in the view. Focus is moved in [`open_row_menu`](Self::open_row_menu)
+    /// so keys (arrows, Enter, Escape) work and an outside click dismisses it.
     pub(super) fn render_row_menu(
         &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let open = self.row_menu.as_ref()?;
-        let focus = gpui::Focusable::focus_handle(&open.menu, cx);
-        if !focus.contains_focused(window, cx) {
-            focus.focus(window, cx);
-        }
         Some(
             gpui::deferred(
                 gpui::anchored()
@@ -219,19 +217,25 @@ impl ChatView {
 
         // Start the fetch; a completion wakes this view to repaint (render peeks
         // the cache directly, so the returned state is unused here). If already
-        // resolved no wake comes, but the show-delay below still repaints.
+        // resolved (or another fetch is already in flight and dropped `tx`),
+        // skip spawning a redundant receiver task; the show-delay below still
+        // repaints.
         let (tx, rx) = smol::channel::bounded::<String>(1);
-        crate::preview::lookup(&url, &self.controller.runtime(), tx);
-        cx.spawn(async move |this, cx| {
-            if rx.recv().await.is_ok() {
-                let _ = this.update(cx, |this, cx| {
-                    if this.link_preview.as_ref().is_some_and(|p| p.url == url) {
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
+        let state = crate::preview::lookup(&url, &self.controller.runtime(), tx);
+        if matches!(state, crate::preview::PreviewState::Loading)
+            && !(rx.is_closed() && rx.is_empty())
+        {
+            cx.spawn(async move |this, cx| {
+                if rx.recv().await.is_ok() {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.link_preview.as_ref().is_some_and(|p| p.url == url) {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
 
         // Reveal the card after the show-delay if this arm is still current.
         cx.spawn(async move |this, cx| {
@@ -259,12 +263,15 @@ impl ChatView {
             return;
         };
         p.hovering = false;
+        let generation = self.link_preview_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(LINK_PREVIEW_HIDE_GRACE)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.link_preview.as_ref().is_some_and(|p| !p.hovering) {
+                if this.link_preview_gen == generation
+                    && this.link_preview.as_ref().is_some_and(|p| !p.hovering)
+                {
                     this.link_preview = None;
                     cx.notify();
                 }
@@ -277,7 +284,7 @@ impl ChatView {
     /// mode is on and it has a previewable link. The card renders a fixed-height
     /// skeleton immediately (so the row doesn't jump), then fills in when the
     /// fetch lands — a repaint suffices on success (same height); a *failed* fetch
-    /// collapses the card, so that re-measures the log.
+    /// collapses the card, so that re-measures just that message row.
     pub(super) fn arm_inline_preview(&self, msg: &Message, cx: &mut Context<Self>) {
         if crate::settings::link_preview_mode() != crate::settings::LinkPreviewMode::Inline {
             return;
@@ -286,19 +293,30 @@ impl ChatView {
             return;
         };
         let (tx, rx) = smol::channel::bounded::<String>(1);
-        // Only spawns a fetch if the URL isn't already cached/in-flight.
-        crate::preview::lookup(&url, &self.controller.runtime(), tx);
+        // Only spawns a fetch if the URL isn't already cached/in-flight; skip
+        // spawning a UI wakeup task when already resolved or coalesced.
+        let state = crate::preview::lookup(&url, &self.controller.runtime(), tx);
+        if !matches!(state, crate::preview::PreviewState::Loading)
+            || (rx.is_closed() && rx.is_empty())
+        {
+            return;
+        }
+        let platform = msg.platform;
+        let msg_id = msg.id.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(done_url) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     // A failed fetch collapses the card (height change → re-measure
-                    // in place without resetting scroll position or breaking
-                    // hover-pause); a ready one matches the skeleton height.
+                    // just this row in place without resetting scroll position or
+                    // breaking hover-pause); a ready one matches the skeleton height.
                     if matches!(
                         crate::preview::peek(&done_url),
                         crate::preview::PreviewState::None
                     ) {
-                        this.queue_row_remeasure(crate::channel_store::RowChange::All, cx);
+                        this.queue_row_remeasure(
+                            crate::channel_store::RowChange::Message(platform, msg_id),
+                            cx,
+                        );
                     } else {
                         this.refresh_log(cx);
                     }

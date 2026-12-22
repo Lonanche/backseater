@@ -22,6 +22,7 @@
 //! own mention tint at render, so two tabs with different ignore/highlight settings
 //! show different subsets of the one shared buffer.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -45,6 +46,7 @@ use crate::{MAX_EVENTS, MAX_ROWS};
 /// the skew without holding an unpaired message visibly long.
 const REWARD_PAIR_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_EVENTS_PER_UPDATE: usize = 64;
+const SIDE_TABLE_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn drain_batch(
     first: DeliveredEvent,
@@ -372,7 +374,7 @@ pub struct ChannelModel {
     /// (cosmetics resolve for most active chatters, so this ran per visible row
     /// per frame with a `to_string` on the old tuple key).
     cosmetics: HashMap<Platform, HashMap<String, (bks_emotes::Cosmetics, std::time::Instant)>>,
-    retention_tick: u8,
+    last_side_table_prune: std::time::Instant,
     /// Active pinned message per platform (shown as a banner).
     pub pins: HashMap<Platform, ActivePin>,
     /// Live activity slots per platform (Shared Chat, Hype Train, Polls, Predictions, Goals, Charity).
@@ -506,16 +508,13 @@ impl ChannelModel {
 
     /// Whether the logged-in user *owns* `platform`'s channel — a stricter tier
     /// than [`can_moderate`](Self::can_moderate), gating broadcaster-only
-    /// actions (`/raid`, `/mod`, `/vip`). Twitch = the USERSTATE broadcaster
-    /// badge; Kick = the login matching the channel slug.
+    /// actions (`/raid`, `/mod`, `/vip`). Cached in [`mod_roles`](Self::mod_roles)
+    /// for every platform (Twitch from USERSTATE, Kick from `ModStatus`/init,
+    /// YouTube from channel-owner resolution) so checks are a single map read.
     pub fn is_broadcaster(&self, platform: Platform) -> bool {
-        match platform {
-            Platform::Kick => self.controller.kick_is_broadcaster(),
-            _ => self
-                .mod_roles
-                .get(&platform)
-                .is_some_and(|role| role.broadcaster),
-        }
+        self.mod_roles
+            .get(&platform)
+            .is_some_and(|role| role.broadcaster)
     }
 
     pub fn is_struck(&self, msg: &Message) -> bool {
@@ -578,8 +577,15 @@ impl ChannelModel {
             .map(|(value, _)| value)
     }
 
+    fn maybe_prune_side_tables(&mut self) {
+        if self.last_side_table_prune.elapsed() >= SIDE_TABLE_PRUNE_INTERVAL {
+            self.prune_side_tables();
+        }
+    }
+
     fn prune_side_tables(&mut self) {
         let now = std::time::Instant::now();
+        self.last_side_table_prune = now;
         if !self.pending_gifts.is_empty() {
             prune_pending_gifts(
                 &mut self.pending_gifts,
@@ -588,16 +594,15 @@ impl ChannelModel {
                 MAX_PENDING_GIFTS,
             );
         }
-        if self.struck_ids.is_empty()
-            && self.struck_authors.is_empty()
-            && self.suspicious_ids.is_empty()
-            && self.cosmetics.is_empty()
-        {
+        let need_ids = !self.struck_ids.is_empty() || !self.suspicious_ids.is_empty();
+        let need_authors = !self.struck_authors.is_empty();
+        let need_users = !self.cosmetics.is_empty();
+        if !need_ids && !need_authors && !need_users {
             return;
         }
-        let mut ids = HashSet::new();
-        let mut authors = HashSet::new();
-        let mut users = HashSet::new();
+        let mut ids: HashSet<(Platform, &str)> = HashSet::new();
+        let mut authors: HashSet<(Platform, Cow<'_, str>)> = HashSet::new();
+        let mut users: HashSet<(Platform, &str)> = HashSet::new();
         let messages = self
             .rows
             .iter()
@@ -609,45 +614,59 @@ impl ChannelModel {
             )
             .chain(self.pins.values().map(|pin| pin.message.as_ref()));
         for msg in messages {
-            ids.insert((msg.platform, msg.id.as_str()));
-            if !self.struck_authors.is_empty() {
-                authors.insert((msg.platform, msg.author.login.to_lowercase()));
+            if need_ids {
+                ids.insert((msg.platform, msg.id.as_str()));
             }
-            users.insert((msg.platform, msg.author.user_id.as_str()));
+            if need_authors {
+                let login = msg.author.login.as_str();
+                let norm = if login.is_ascii() && !login.bytes().any(|b| b.is_ascii_uppercase()) {
+                    Cow::Borrowed(login)
+                } else {
+                    Cow::Owned(login.to_lowercase())
+                };
+                authors.insert((msg.platform, norm));
+            }
+            if need_users {
+                users.insert((msg.platform, msg.author.user_id.as_str()));
+            }
         }
-        let authors: HashSet<_> = authors
-            .iter()
-            .map(|(p, name)| (*p, name.as_str()))
-            .collect();
-        prune_records(
-            &mut self.struck_ids,
-            now,
-            RECORD_GRACE,
-            MAX_PENDING_RECORDS,
-            |platform, key| ids.contains(&(platform, key)),
-        );
-        prune_records(
-            &mut self.struck_authors,
-            now,
-            RECORD_GRACE,
-            MAX_PENDING_RECORDS,
-            |platform, key| authors.contains(&(platform, key)),
-        );
-        prune_records(
-            &mut self.suspicious_ids,
-            now,
-            RECORD_GRACE,
-            MAX_PENDING_RECORDS,
-            |platform, key| ids.contains(&(platform, key)),
-        );
-        // Keep resolved styles at least as long as the bridge deduplicates authors.
-        prune_records(
-            &mut self.cosmetics,
-            now,
-            bks_emotes::COSMETICS_TTL,
-            4096,
-            |platform, key| users.contains(&(platform, key)),
-        );
+        if !self.struck_ids.is_empty() {
+            prune_records(
+                &mut self.struck_ids,
+                now,
+                RECORD_GRACE,
+                MAX_PENDING_RECORDS,
+                |platform, key| ids.contains(&(platform, key)),
+            );
+        }
+        if need_authors {
+            prune_records(
+                &mut self.struck_authors,
+                now,
+                RECORD_GRACE,
+                MAX_PENDING_RECORDS,
+                |platform, key| authors.contains(&(platform, Cow::Borrowed(key))),
+            );
+        }
+        if !self.suspicious_ids.is_empty() {
+            prune_records(
+                &mut self.suspicious_ids,
+                now,
+                RECORD_GRACE,
+                MAX_PENDING_RECORDS,
+                |platform, key| ids.contains(&(platform, key)),
+            );
+        }
+        if need_users {
+            // Keep resolved styles at least as long as the bridge deduplicates authors.
+            prune_records(
+                &mut self.cosmetics,
+                now,
+                bks_emotes::COSMETICS_TTL,
+                4096,
+                |platform, key| users.contains(&(platform, key)),
+            );
+        }
     }
 
     /// Forgets all resolved cosmetics (7TV-cosmetics toggle turned off).
@@ -659,9 +678,9 @@ impl ChannelModel {
 
     // --- Buffer mutations (each emits a ChannelEvent so views reconcile) ---
 
-    fn row_push_back(&mut self, row: Row, cx: &mut Context<Self>) {
+    fn row_push_back(&mut self, row: Row, cx: &mut Context<Self>) -> bool {
         if !self.note_row_key(&row) {
-            return;
+            return false;
         }
         let ix = self.rows.len();
         let msg = row_message(&row);
@@ -676,11 +695,12 @@ impl ChannelModel {
             historical,
             generation: self.rows_generation,
         });
+        true
     }
 
-    fn row_insert(&mut self, ix: usize, row: Row, cx: &mut Context<Self>) {
+    fn row_insert(&mut self, ix: usize, row: Row, cx: &mut Context<Self>) -> bool {
         if !self.note_row_key(&row) {
-            return;
+            return false;
         }
         let msg = row_message(&row);
         let is_message = matches!(row, Row::Message { .. });
@@ -692,6 +712,7 @@ impl ChannelModel {
             is_message,
             generation: self.rows_generation,
         });
+        true
     }
 
     fn row_pop_front(&mut self, cx: &mut Context<Self>) {
@@ -771,7 +792,7 @@ impl ChannelModel {
         msg: Arc<Message>,
         historical: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let key = msg.author.display_name.to_lowercase();
         let recent = self
             .recent_reward_events
@@ -779,8 +800,7 @@ impl ChannelModel {
             .is_some_and(|at| at.elapsed() < REWARD_PAIR_WINDOW);
         if recent {
             self.recent_reward_events.remove(&key);
-            self.insert_message(msg, historical, cx);
-            return;
+            return self.insert_message(msg, historical, cx);
         }
         let msg_id = msg.id.clone();
         self.pending_reward_msgs
@@ -794,12 +814,14 @@ impl ChannelModel {
                 // already-paired redemption's timer cannot prematurely flush a
                 // second redemption from the same user.
                 if let Some((msg, historical)) = model.take_pending_reward_msg_by_id(&key, &msg_id)
+                    && model.insert_message(msg, historical, cx)
                 {
-                    model.insert_message(msg, historical, cx);
+                    cx.notify();
                 }
             });
         })
         .detach();
+        false
     }
 
     fn take_pending_reward_msg_by_id(
@@ -845,11 +867,15 @@ impl ChannelModel {
         msg
     }
 
-    fn insert_message(&mut self, msg: Arc<Message>, historical: bool, cx: &mut Context<Self>) {
+    fn insert_message(
+        &mut self,
+        msg: Arc<Message>,
+        historical: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let historical = historical || msg.historical;
         if !historical {
-            self.row_push_back(Row::Message { msg, historical }, cx);
-            return;
+            return self.row_push_back(Row::Message { msg, historical }, cx);
         }
         match self.historical_insert_ix(msg.timestamp) {
             Some(i) => self.row_insert(i, Row::Message { msg, historical }, cx),
@@ -1026,9 +1052,9 @@ impl ChannelModel {
         &mut self,
         message_id: &str,
         status: bks_platform::AutoModStatus,
-        moderator: String,
+        moderator: &str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         for row in &mut self.rows {
             if let Row::AutoMod {
                 message_id: id,
@@ -1037,14 +1063,15 @@ impl ChannelModel {
             } = row
                 && id == message_id
             {
-                *resolved = Some((status, moderator));
+                *resolved = Some((status, moderator.to_string()));
                 cx.emit(ChannelEvent::RowsChanged(RowChange::Message(
                     Platform::Twitch,
                     message_id.to_string(),
                 )));
-                break;
+                return true;
             }
         }
+        false
     }
 
     /// Schedules a wakeup at the given platform's current timed pin's expiry, which
@@ -1083,135 +1110,71 @@ impl ChannelModel {
     /// of the old `ChatView::push`: everything that is channel state (rows, strikes,
     /// cosmetics, pins, live, emotes, mod status). Per-view concerns (ignore,
     /// mention tint, event-kind filter, panel tailing) are NOT here — views do them.
-    pub fn push(&mut self, delivered: DeliveredEvent, cx: &mut Context<Self>) {
+    ///
+    /// Returns whether any model state changed; callers draining a batch coalesce
+    /// `cx.notify()` once per batch rather than once per event.
+    pub fn push(&mut self, delivered: DeliveredEvent, cx: &mut Context<Self>) -> bool {
         let seed_historical = delivered.historical;
-        let event = match Arc::try_unwrap(delivered.event) {
-            Ok(ev) => ev,
-            Err(arc) => (*arc).clone(),
-        };
-        match event {
+        // Fast path: handle reference-friendly and no-op/duplicate events directly
+        // off `Arc<ChatEvent>` without cloning the shared replay event.
+        let mut changed = match delivered.event.as_ref() {
             ChatEvent::Message(msg) => {
                 // Global ignore drops the message before it ever enters the shared
                 // buffer (so it's gone from every view). Per-tab ignore is separate
                 // and hides at render (the message stays for other tabs). A message
                 // ignored globally can't be un-ignored per-tab, which is intended.
-                if crate::settings::global_ignored(&msg) {
-                    return;
+                if crate::settings::global_ignored(msg) {
+                    return false;
                 }
                 let historical = seed_historical || msg.historical;
                 // A channel-point reward message (Twitch `custom-reward-id`) is
                 // paired with its "X redeemed …" event so it renders under that
                 // header. Hold it here unless the event already showed for this
                 // redeemer (then it renders as a normal row *below* the event).
+                let msg = Arc::clone(msg);
                 if msg.reward_id.is_some() {
-                    self.handle_reward_message(msg, historical, cx);
-                    return;
-                }
-                self.insert_message(msg, historical, cx);
-            }
-            ChatEvent::System(text) => tracing::info!("{text}"),
-            ChatEvent::Notice(text) => self.row_push_back(
-                Row::System {
-                    platform: None,
-                    text,
-                },
-                cx,
-            ),
-            ChatEvent::PlatformNotice { platform, text } => self.row_push_back(
-                Row::System {
-                    platform: Some(platform),
-                    text,
-                },
-                cx,
-            ),
-            ChatEvent::Error(text) => self.row_push_back(Row::Error { text, action: None }, cx),
-            ChatEvent::ActionError(err) => self.row_push_back(
-                Row::Error {
-                    text: err.text,
-                    action: Some((err.action_label, err.action_url)),
-                },
-                cx,
-            ),
-            ChatEvent::Event(ev) => {
-                let bks_platform::EventPayload {
-                    platform,
-                    kind,
-                    text,
-                    timestamp,
-                    message,
-                    details,
-                } = *ev;
-                // An exact replay of a buffered event (a reconnect gap-fill
-                // overlapping rows still shown) is skipped up front: letting it
-                // reach the retained-events push and only then having
-                // `row_push_back`'s dedupe drop the log row would double the
-                // events-panel entry.
-                if self
-                    .row_keys
-                    .contains(&crate::chatview::event_row_key(platform, &timestamp, &text))
-                {
-                    return;
-                }
-                // A backlog replay: timestamp-sorted into the log like a
-                // historical message (faded at render), but deliberately NOT
-                // retained for the events panel — it predates the session, and
-                // the panel would misread it as live activity. Gift grouping
-                // and reward pairing are live/panel concerns, skipped with it.
-                if seed_historical || details.historical {
-                    let donation = details.donation_provider.map(|provider| {
-                        Box::new(crate::chatview::DonationRowDetails {
-                            provider,
-                            amount: details.donation_amount.unwrap_or_default(),
-                            message: details.donation_message,
-                            is_test: details.is_test,
-                        })
-                    });
-                    let row = Row::Event {
-                        platform,
-                        kind,
-                        text,
-                        timestamp,
-                        message,
-                        accent: details.accent,
-                        actor: details.actor,
-                        source: details.source,
-                        donation,
-                        historical: true,
-                    };
-                    match self.historical_insert_ix(timestamp) {
-                        Some(i) => self.row_insert(i, row, cx),
-                        None => self.row_push_back(row, cx),
-                    }
+                    self.handle_reward_message(msg, historical, cx)
                 } else {
-                    self.push_live_event(platform, kind, text, timestamp, message, details, cx);
+                    self.insert_message(msg, historical, cx)
                 }
             }
+            ChatEvent::System(text) => {
+                tracing::info!("{text}");
+                return false;
+            }
+            ChatEvent::LiveRefresh { .. } | ChatEvent::Channel(_) => return false,
             ChatEvent::ClearChat {
                 platform,
                 user,
                 historical,
                 timestamp,
             } => {
-                if let Some(u) = &user {
+                let platform = *platform;
+                let historical = *historical;
+                let timestamp = *timestamp;
+                let mut mutated = false;
+                if let Some(u) = user.as_deref() {
                     self.mark_banned(platform, u, timestamp, cx);
+                    mutated = true;
                 } else if !(seed_historical || historical) {
                     cx.emit(ChannelEvent::Struck {
                         platform,
                         target: StrikeTarget::ClearAll,
                     });
+                    mutated = true;
                 }
                 // The generic "X was timed out / banned" notice is posted only when
                 // no richer source will (`rich_mod_feed`: Twitch's EventSub feed once
                 // live, Kick always — seeded at construction). A historical clear is silent.
                 if !(seed_historical || historical) && !self.rich_mod_feed.contains(&platform) {
-                    let note = match &user {
+                    let note = match user.as_deref() {
                         Some(u) if platform == Platform::YouTube => {
                             format!("{u} was hidden or timed out")
                         }
                         Some(u) => format!("{u} was timed out / banned"),
                         None => "chat was cleared".to_string(),
                     };
-                    self.row_push_back(
+                    mutated |= self.row_push_back(
                         Row::System {
                             platform: None,
                             text: note,
@@ -1219,89 +1182,27 @@ impl ChannelModel {
                         cx,
                     );
                 }
+                mutated
             }
             ChatEvent::ModFeed { platform, active } => {
-                if active {
-                    self.rich_mod_feed.insert(platform);
+                if *active {
+                    self.rich_mod_feed.insert(*platform)
                 } else {
-                    self.rich_mod_feed.remove(&platform);
+                    self.rich_mod_feed.remove(platform)
                 }
-            }
-            ChatEvent::AutoModHeld(ev) => {
-                let bks_platform::AutoModHeldEvent {
-                    historical,
-                    message_id,
-                    user,
-                    text,
-                    reason,
-                    ..
-                } = *ev;
-                let is_hist = seed_historical || historical;
-                if !is_hist {
-                    if crate::settings::automod_sound_enabled() {
-                        crate::sound::play(crate::settings::SoundKind::AutoMod);
-                    }
-                    let title = format!("AutoMod held a message from {user}");
-                    crate::toast::notify(crate::settings::ToastKind::AutoMod, &title, &text);
-                }
-                self.row_push_back(
-                    Row::AutoMod {
-                        historical: is_hist,
-                        message_id,
-                        user,
-                        text,
-                        reason,
-                        resolved: None,
-                    },
-                    cx,
-                );
             }
             ChatEvent::AutoModResolved {
                 message_id,
                 status,
                 moderator,
                 ..
-            } => self.resolve_automod(&message_id, status, moderator, cx),
-            ChatEvent::Suspicious {
-                platform,
-                status,
-                detail,
-                message,
-            } => {
-                // Record the mark first so the row renders marked from its very
-                // first layout when the normal copy hasn't arrived yet.
-                self.suspicious_ids.entry(platform).or_default().insert(
-                    message.id.clone(),
-                    (SuspiciousMark { status, detail }, std::time::Instant::now()),
-                );
-                let already_shown = !message.id.is_empty()
-                    && self
-                        .row_keys
-                        .contains(&crate::chatview::message_row_key(platform, &message.id));
-                if already_shown {
-                    // The monitored user's copy is already in the log — the mark
-                    // adds the corner pill (a height change), so re-measure.
-                    cx.emit(ChannelEvent::RowsChanged(RowChange::Message(
-                        platform,
-                        message.id.clone(),
-                    )));
-                } else if status == SuspiciousStatus::Restricted {
-                    // A restricted user's message is withheld from the normal
-                    // read connection — this carried copy is the only one.
-                    // (`row_keys` dedupes if Twitch ever starts echoing it.)
-                    if !crate::settings::global_ignored(&message) {
-                        let historical = seed_historical || message.historical;
-                        self.insert_message(message, historical, cx);
-                    }
-                }
-                // A monitored copy not yet buffered arrives via the read
-                // connection moments later and renders marked from the start.
-            }
+            } => self.resolve_automod(message_id, *status, moderator, cx),
             ChatEvent::ModStatus {
                 platform,
                 is_mod,
                 is_broadcaster,
             } => {
+                let platform = *platform;
                 // Only a real flip re-measures the log (`RowsChanged` remeasures every
                 // view's list) — Kick re-asserts this from each of our own
                 // messages, and Twitch on every reconnect.
@@ -1311,12 +1212,8 @@ impl ChannelModel {
                 ) {
                     let role = self.mod_roles.entry(platform).or_default();
                     let next = ModRole {
-                        moderator: is_mod,
-                        broadcaster: if platform == Platform::Kick {
-                            role.broadcaster
-                        } else {
-                            is_broadcaster
-                        },
+                        moderator: *is_mod,
+                        broadcaster: *is_broadcaster,
                     };
                     let changed = *role != next;
                     *role = next;
@@ -1327,112 +1224,30 @@ impl ChannelModel {
                 if changed {
                     cx.emit(ChannelEvent::RowsChanged(RowChange::All));
                 }
+                changed
             }
             ChatEvent::DeleteMessage {
                 platform,
                 message_id,
-            } => self.mark_deleted(platform, &message_id, cx),
-            ChatEvent::PinMessage {
-                platform,
-                pinned_by,
-                message,
-                ends_at,
             } => {
-                self.pins.insert(
-                    platform,
-                    ActivePin {
-                        pinned_by,
-                        message,
-                        ends_at,
-                    },
-                );
-                cx.emit(ChannelEvent::PinsChanged);
-                // A timed pin needs a wakeup to clear the banner when it expires,
-                // even if chat is otherwise quiet. The model owns the pins, so it
-                // schedules this itself (not per-view).
-                if ends_at.is_some() {
-                    self.schedule_pin_expiry(platform, cx);
-                }
+                self.mark_deleted(*platform, message_id, cx);
+                true
             }
             ChatEvent::UnpinMessage { platform } => {
-                self.pins.remove(&platform);
-                cx.emit(ChannelEvent::PinsChanged);
-            }
-            ChatEvent::Live(ev) => {
-                let bks_platform::LiveEvent {
-                    platform,
-                    historical,
-                    live,
-                    title,
-                    game,
-                    started_at,
-                    last_stream,
-                    link,
-                } = *ev;
-                let historical = seed_historical || historical;
-                // Post a live/offline *notice row* only when the flag actually
-                // flips (an in-place update — a late start time, or Kick's offline
-                // seed on join — updates state silently).
-                let prev_info = self.live_status.get(&platform);
-                let prev_live = prev_info.map(|p| p.live);
-                let flag_changed = match prev_live {
-                    Some(prev) => prev != live,
-                    None => live,
-                };
-                let (game, started_at, link) = if live && prev_live == Some(true) {
-                    let prev = prev_info.expect("prev_live == Some(true)");
-                    (
-                        if game.is_empty() {
-                            prev.game.clone()
-                        } else {
-                            game
-                        },
-                        started_at.or(prev.started_at),
-                        link.or_else(|| prev.link.clone()),
-                    )
-                } else {
-                    (game, started_at, link)
-                };
-                self.live_status.insert(
-                    platform,
-                    LiveInfo {
-                        live,
-                        title: title.clone(),
-                        game,
-                        started_at,
-                        last_stream,
-                        link,
-                    },
-                );
-                // A stale viewer count makes no sense once offline (the polls
-                // also emit `Viewers(None)`, but push-based transitions don't).
-                if !live {
-                    self.viewer_counts.remove(&platform);
+                let removed = self.pins.remove(platform).is_some();
+                if removed {
+                    cx.emit(ChannelEvent::PinsChanged);
                 }
-                if flag_changed && !historical {
-                    self.row_push_back(
-                        Row::Live {
-                            platform,
-                            live,
-                            title,
-                        },
-                        cx,
-                    );
-                    // Going live (not offline) fans out for the tab-strip flash.
-                    if live {
-                        cx.emit(ChannelEvent::WentLive { platform });
-                    }
-                } else {
-                    cx.emit(ChannelEvent::StatusChanged);
-                }
+                removed
             }
             ChatEvent::Viewers { platform, count } => {
+                let platform = *platform;
                 // Deduped: Twitch's Hermes push re-sends an unchanged number
                 // every ~30s, which must not fan out repaints. A count for a
                 // platform known to be offline is a late frame racing the
                 // offline transition — dropped so it can't resurrect a stale
                 // entry the offline `Live` just cleared.
-                let changed = match count {
+                let changed = match *count {
                     Some(n) => {
                         let live = self.live_status.get(&platform).is_none_or(|s| s.live);
                         live && self.viewer_counts.insert(platform, n) != Some(n)
@@ -1442,9 +1257,11 @@ impl ChannelModel {
                 if changed {
                     cx.emit(ChannelEvent::ViewersChanged);
                 }
+                changed
             }
-            ChatEvent::LiveRefresh { .. } => {}
             ChatEvent::ChatModes { platform, modes } => {
+                let platform = *platform;
+                let modes = *modes;
                 // Deduped: a reconnect's first ROOMSTATE re-emits the snapshot
                 // unconditionally (so a mode toggled while disconnected can't
                 // go stale), which must not fan out repaints when nothing moved.
@@ -1456,71 +1273,332 @@ impl ChannelModel {
                 if changed {
                     cx.emit(ChannelEvent::ChatModesChanged);
                 }
+                changed
             }
             ChatEvent::Emotes { platform, emotes } => {
-                self.emotes.insert(platform, emotes);
+                self.emotes.insert(*platform, Arc::clone(emotes));
                 cx.emit(ChannelEvent::EmotesChanged);
-            }
-            ChatEvent::Cosmetics(ev) => {
-                let bks_platform::CosmeticsEvent {
-                    platform,
-                    user_id,
-                    paint,
-                    badge,
-                } = *ev;
-                self.cosmetics.entry(platform).or_default().insert(
-                    user_id.clone(),
-                    (
-                        bks_emotes::Cosmetics { paint, badge },
-                        std::time::Instant::now(),
-                    ),
-                );
-                cx.emit(ChannelEvent::RowsChanged(RowChange::Author(
-                    platform, user_id,
-                )));
-            }
-            ChatEvent::SourceResolved {
-                platform,
-                source_id,
-            } => {
-                cx.emit(ChannelEvent::RowsChanged(RowChange::Source(
-                    platform, source_id,
-                )));
+                true
             }
             ChatEvent::Activity(ev) => {
-                let bks_platform::ActivityUpdate {
-                    platform,
-                    slot,
-                    activity,
-                } = *ev;
-                let key = (platform, slot);
-                let changed = match activity {
+                let key = (ev.platform, ev.slot);
+                let changed = match &ev.activity {
                     Some(bks_platform::StreamActivity::HypeTrain(ht)) if ht.ended => {
                         self.activities.remove(&key).is_some()
                     }
-                    Some(act) => self.activities.insert(key, act.clone()).as_ref() != Some(&act),
+                    Some(act) => {
+                        if self.activities.get(&key) == Some(act) {
+                            false
+                        } else {
+                            self.activities.insert(key, act.clone());
+                            true
+                        }
+                    }
                     None => self.activities.remove(&key).is_some(),
                 };
                 if changed {
                     cx.emit(ChannelEvent::ActivityChanged);
                 }
+                changed
             }
             ChatEvent::RedemptionsChanged { .. } => {
                 if !seed_historical {
                     cx.emit(ChannelEvent::RedemptionsChanged);
+                    true
+                } else {
+                    false
                 }
             }
-            ChatEvent::Channel(_) => {}
-        }
+            // Skip cloning replay-duplicate events before entering the owned path.
+            ChatEvent::Event(ev)
+                if self.row_keys.contains(&crate::chatview::event_row_key(
+                    ev.platform,
+                    &ev.timestamp,
+                    &ev.text,
+                )) =>
+            {
+                return false;
+            }
+            // Owned-payload variants: unwrap when uniquely owned, else clone once.
+            _ => {
+                let event = match Arc::try_unwrap(delivered.event) {
+                    Ok(ev) => ev,
+                    Err(arc) => (*arc).clone(),
+                };
+                match event {
+                    ChatEvent::Notice(text) => self.row_push_back(
+                        Row::System {
+                            platform: None,
+                            text,
+                        },
+                        cx,
+                    ),
+                    ChatEvent::PlatformNotice { platform, text } => self.row_push_back(
+                        Row::System {
+                            platform: Some(platform),
+                            text,
+                        },
+                        cx,
+                    ),
+                    ChatEvent::Error(text) => {
+                        self.row_push_back(Row::Error { text, action: None }, cx)
+                    }
+                    ChatEvent::ActionError(err) => self.row_push_back(
+                        Row::Error {
+                            text: err.text,
+                            action: Some((err.action_label, err.action_url)),
+                        },
+                        cx,
+                    ),
+                    ChatEvent::Event(ev) => {
+                        let bks_platform::EventPayload {
+                            platform,
+                            kind,
+                            text,
+                            timestamp,
+                            message,
+                            details,
+                        } = *ev;
+                        // A backlog replay: timestamp-sorted into the log like a
+                        // historical message (faded at render), but deliberately NOT
+                        // retained for the events panel — it predates the session, and
+                        // the panel would misread it as live activity. Gift grouping
+                        // and reward pairing are live/panel concerns, skipped with it.
+                        if seed_historical || details.historical {
+                            let donation = details.donation_provider.map(|provider| {
+                                Box::new(crate::chatview::DonationRowDetails {
+                                    provider,
+                                    amount: details.donation_amount.unwrap_or_default(),
+                                    message: details.donation_message,
+                                    is_test: details.is_test,
+                                })
+                            });
+                            let row = Row::Event {
+                                platform,
+                                kind,
+                                text,
+                                timestamp,
+                                message,
+                                accent: details.accent,
+                                actor: details.actor,
+                                source: details.source,
+                                donation,
+                                historical: true,
+                            };
+                            match self.historical_insert_ix(timestamp) {
+                                Some(i) => self.row_insert(i, row, cx),
+                                None => self.row_push_back(row, cx),
+                            }
+                        } else {
+                            self.push_live_event(
+                                platform, kind, text, timestamp, message, details, cx,
+                            );
+                            true
+                        }
+                    }
+                    ChatEvent::AutoModHeld(ev) => {
+                        let bks_platform::AutoModHeldEvent {
+                            historical,
+                            message_id,
+                            user,
+                            text,
+                            reason,
+                            ..
+                        } = *ev;
+                        let is_hist = seed_historical || historical;
+                        if !is_hist {
+                            if crate::settings::automod_sound_enabled() {
+                                crate::sound::play(crate::settings::SoundKind::AutoMod);
+                            }
+                            let title = format!("AutoMod held a message from {user}");
+                            crate::toast::notify(
+                                crate::settings::ToastKind::AutoMod,
+                                &title,
+                                &text,
+                            );
+                        }
+                        self.row_push_back(
+                            Row::AutoMod {
+                                historical: is_hist,
+                                message_id,
+                                user,
+                                text,
+                                reason,
+                                resolved: None,
+                            },
+                            cx,
+                        )
+                    }
+                    ChatEvent::Suspicious {
+                        platform,
+                        status,
+                        detail,
+                        message,
+                    } => {
+                        // Record the mark first so the row renders marked from its very
+                        // first layout when the normal copy hasn't arrived yet.
+                        self.suspicious_ids.entry(platform).or_default().insert(
+                            message.id.clone(),
+                            (SuspiciousMark { status, detail }, std::time::Instant::now()),
+                        );
+                        let already_shown = !message.id.is_empty()
+                            && self
+                                .row_keys
+                                .contains(&crate::chatview::message_row_key(platform, &message.id));
+                        if already_shown {
+                            // The monitored user's copy is already in the log — the mark
+                            // adds the corner pill (a height change), so re-measure.
+                            cx.emit(ChannelEvent::RowsChanged(RowChange::Message(
+                                platform,
+                                message.id.clone(),
+                            )));
+                            true
+                        } else if status == SuspiciousStatus::Restricted {
+                            // A restricted user's message is withheld from the normal
+                            // read connection — this carried copy is the only one.
+                            // (`row_keys` dedupes if Twitch ever starts echoing it.)
+                            if !crate::settings::global_ignored(&message) {
+                                let historical = seed_historical || message.historical;
+                                self.insert_message(message, historical, cx)
+                            } else {
+                                false
+                            }
+                        } else {
+                            // A monitored copy not yet buffered arrives via the read
+                            // connection moments later and renders marked from the start.
+                            false
+                        }
+                    }
+                    ChatEvent::PinMessage {
+                        platform,
+                        pinned_by,
+                        message,
+                        ends_at,
+                    } => {
+                        self.pins.insert(
+                            platform,
+                            ActivePin {
+                                pinned_by,
+                                message,
+                                ends_at,
+                            },
+                        );
+                        cx.emit(ChannelEvent::PinsChanged);
+                        // A timed pin needs a wakeup to clear the banner when it expires,
+                        // even if chat is otherwise quiet. The model owns the pins, so it
+                        // schedules this itself (not per-view).
+                        if ends_at.is_some() {
+                            self.schedule_pin_expiry(platform, cx);
+                        }
+                        true
+                    }
+                    ChatEvent::Live(ev) => {
+                        let bks_platform::LiveEvent {
+                            platform,
+                            historical,
+                            live,
+                            title,
+                            game,
+                            started_at,
+                            last_stream,
+                            link,
+                        } = *ev;
+                        let historical = seed_historical || historical;
+                        // Post a live/offline *notice row* only when the flag actually
+                        // flips (an in-place update — a late start time, or Kick's offline
+                        // seed on join — updates state silently).
+                        let prev_info = self.live_status.get(&platform);
+                        let prev_live = prev_info.map(|p| p.live);
+                        let flag_changed = match prev_live {
+                            Some(prev) => prev != live,
+                            None => live,
+                        };
+                        let (game, started_at, link) = if live && prev_live == Some(true) {
+                            let prev = prev_info.expect("prev_live == Some(true)");
+                            (
+                                if game.is_empty() {
+                                    prev.game.clone()
+                                } else {
+                                    game
+                                },
+                                started_at.or(prev.started_at),
+                                link.or_else(|| prev.link.clone()),
+                            )
+                        } else {
+                            (game, started_at, link)
+                        };
+                        self.live_status.insert(
+                            platform,
+                            LiveInfo {
+                                live,
+                                title: title.clone(),
+                                game,
+                                started_at,
+                                last_stream,
+                                link,
+                            },
+                        );
+                        // A stale viewer count makes no sense once offline (the polls
+                        // also emit `Viewers(None)`, but push-based transitions don't).
+                        if !live {
+                            self.viewer_counts.remove(&platform);
+                        }
+                        if flag_changed && !historical {
+                            self.row_push_back(
+                                Row::Live {
+                                    platform,
+                                    live,
+                                    title,
+                                },
+                                cx,
+                            );
+                            // Going live (not offline) fans out for the tab-strip flash.
+                            if live {
+                                cx.emit(ChannelEvent::WentLive { platform });
+                            }
+                        } else {
+                            cx.emit(ChannelEvent::StatusChanged);
+                        }
+                        true
+                    }
+                    ChatEvent::Cosmetics(ev) => {
+                        let bks_platform::CosmeticsEvent {
+                            platform,
+                            user_id,
+                            paint,
+                            badge,
+                        } = *ev;
+                        self.cosmetics.entry(platform).or_default().insert(
+                            user_id.clone(),
+                            (
+                                bks_emotes::Cosmetics { paint, badge },
+                                std::time::Instant::now(),
+                            ),
+                        );
+                        cx.emit(ChannelEvent::RowsChanged(RowChange::Author(
+                            platform, user_id,
+                        )));
+                        true
+                    }
+                    ChatEvent::SourceResolved {
+                        platform,
+                        source_id,
+                    } => {
+                        cx.emit(ChannelEvent::RowsChanged(RowChange::Source(
+                            platform, source_id,
+                        )));
+                        true
+                    }
+                    _ => unreachable!("handled in reference match above"),
+                }
+            }
+        };
         // Ring-buffer trim (once, in the model).
         while self.rows.len() > MAX_ROWS {
             self.row_pop_front(cx);
+            changed = true;
         }
-        self.retention_tick = (self.retention_tick + 1) % 64;
-        if self.retention_tick == 0 {
-            self.prune_side_tables();
-        }
-        cx.notify();
+        changed
     }
 }
 
@@ -1770,7 +1848,14 @@ fn model_from_connection(
         let drain = cx.spawn(async move |weak: WeakEntity<ChannelModel>, cx| {
             while let Ok(event) = rx.recv().await {
                 let ok = weak.update(cx, |model, cx| {
-                    drain_batch(event, &rx, |event| model.push(event, cx));
+                    let mut changed = false;
+                    drain_batch(event, &rx, |event| {
+                        changed |= model.push(event, cx);
+                    });
+                    model.maybe_prune_side_tables();
+                    if changed {
+                        cx.notify();
+                    }
                 });
                 if ok.is_err() {
                     break; // model dropped (last view closed)
@@ -1796,6 +1881,16 @@ fn model_from_connection(
                 }
             }
         });
+        let mut mod_roles = HashMap::new();
+        if controller.kick_is_broadcaster() {
+            mod_roles.insert(
+                Platform::Kick,
+                ModRole {
+                    moderator: true,
+                    broadcaster: true,
+                },
+            );
+        }
         ChannelModel {
             rows: VecDeque::new(),
             events: VecDeque::new(),
@@ -1807,14 +1902,14 @@ fn model_from_connection(
             struck_authors: HashMap::new(),
             suspicious_ids: HashMap::new(),
             cosmetics: HashMap::new(),
-            retention_tick: 0,
+            last_side_table_prune: std::time::Instant::now(),
             pins: HashMap::new(),
             activities: HashMap::new(),
             live_status: HashMap::new(),
             viewer_counts: HashMap::new(),
             chat_modes: HashMap::new(),
             emotes: HashMap::new(),
-            mod_roles: HashMap::new(),
+            mod_roles,
             // Kick's connector always posts its own rich ban/timeout/unban notices
             // (`kick/connector.rs`), so it's a "rich mod feed" from the start —
             // seeded here so the generic-notice suppression below needn't name it.

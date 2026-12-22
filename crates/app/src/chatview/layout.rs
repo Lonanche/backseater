@@ -37,8 +37,37 @@ impl ChatView {
     /// After any view-side layout mutation: the log's size may have changed, so
     /// re-measure and emit [`LayoutChanged`] for the app to debounce-persist.
     pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.layout_drag_emit = None;
+        self.layout_drag_dirty = false;
         self.remeasure(cx);
         cx.emit(LayoutChanged);
+    }
+
+    /// Schedules a debounced [`LayoutChanged`] emit during a divider drag so
+    /// every mouse-move pixel doesn't fire a full layout persistence event.
+    fn schedule_layout_drag_emit(&mut self, cx: &mut Context<Self>) {
+        self.layout_drag_dirty = true;
+        self.layout_drag_emit = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(200))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.layout_drag_emit = None;
+                if std::mem::take(&mut this.layout_drag_dirty) {
+                    cx.emit(LayoutChanged);
+                }
+            });
+        }));
+    }
+
+    /// Ends an active divider drag and flushes [`LayoutChanged`] immediately
+    /// if the drag actually mutated any shares.
+    fn finish_layout_drag(&mut self, cx: &mut Context<Self>) {
+        self.layout_drag = None;
+        if std::mem::take(&mut self.layout_drag_dirty) {
+            self.layout_drag_emit = None;
+            cx.emit(LayoutChanged);
+        }
     }
 
     /// Moves `kind` one step in the layout grid (a panel header's arrow button).
@@ -72,9 +101,16 @@ impl ChatView {
         let pair = start.0 + start.1;
         let min = tabs::MIN_SHARE.min(pair / 2.0);
         let new_left = (start.0 + delta).clamp(min, pair - min);
+        let new_right = pair - new_left;
+        if (cols[left].share - new_left).abs() < 1e-6
+            && (cols[left + 1].share - new_right).abs() < 1e-6
+        {
+            return;
+        }
         cols[left].share = new_left;
-        cols[left + 1].share = pair - new_left;
-        self.layout_changed(cx);
+        cols[left + 1].share = new_right;
+        self.remeasure_panels_only(cx);
+        self.schedule_layout_drag_emit(cx);
     }
 
     /// Applies a row-divider drag within column `col` (same scheme as
@@ -96,9 +132,16 @@ impl ChatView {
         let pair = start.0 + start.1;
         let min = tabs::MIN_SHARE.min(pair / 2.0);
         let new_top = (start.0 + delta).clamp(min, pair - min);
+        let new_bottom = pair - new_top;
+        if (column.panels[above].share - new_top).abs() < 1e-6
+            && (column.panels[above + 1].share - new_bottom).abs() < 1e-6
+        {
+            return;
+        }
         column.panels[above].share = new_top;
-        column.panels[above + 1].share = pair - new_top;
-        self.layout_changed(cx);
+        column.panels[above + 1].share = new_bottom;
+        self.remeasure_panels_only(cx);
+        self.schedule_layout_drag_emit(cx);
     }
 
     /// The draggable divider between layout columns `left` and `left + 1`.
@@ -143,7 +186,11 @@ impl ChatView {
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.layout_drag = None),
+                cx.listener(|this, _, _, cx| this.finish_layout_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_layout_drag(cx)),
             )
             .into_any_element()
     }
@@ -206,7 +253,11 @@ impl ChatView {
             ))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.layout_drag = None),
+                cx.listener(|this, _, _, cx| this.finish_layout_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_layout_drag(cx)),
             )
             .into_any_element()
     }
@@ -217,6 +268,8 @@ impl ChatView {
         let font_size = self.font_size;
         let hide_msgs = self.config.hide_sub_messages;
         let collapse = self.config.collapse_gift_subs;
+        let snap = render::RenderSnapshot::capture();
+        let row_hover = snap.row_hover;
         // Virtualized like the log: only on-screen event rows are built per
         // frame. The retained buffer holds up to MAX_EVENTS rows, and building
         // them all each frame (the old plain scroll column) re-laid-out — and
@@ -224,6 +277,10 @@ impl ChatView {
         // longer a session ran. Rows come from `events_shown` (this view's
         // filter, applied when each event arrived, not per frame).
         let view = cx.entity();
+        let twitch_mention_click = mention_click_for_platform(&view, bks_core::Platform::Twitch);
+        let kick_mention_click = mention_click_for_platform(&view, bks_core::Platform::Kick);
+        let youtube_mention_click = mention_click_for_platform(&view, bks_core::Platform::YouTube);
+        let tiktok_mention_click = mention_click_for_platform(&view, bks_core::Platform::TikTok);
         let events_list = gpui::list(
             self.events_list_state.clone(),
             move |ix, _window, cx: &mut gpui::App| {
@@ -255,28 +312,46 @@ impl ChatView {
                 // A mass-gift summary can reveal its recipients: the ones sent
                 // inline on the announcement (Kick) plus the collapsed
                 // per-recipient rows grouped under it (Twitch). Only collapse
-                // mode hides those rows, so only it lists them here. The full
-                // recipient list is only *materialized* when the row is actually
-                // expanded; whether any grouped child exists is a flag the store
-                // maintains as children arrive (`has_grouped_children`), so a
-                // gift-heavy panel doesn't rescan the whole buffer every frame.
+                // mode hides those rows, so only it lists them here. The joined
+                // recipient string is cached per summary seq in
+                // `expanded_gift_names` so expanded rows don't rescan up to
+                // 1,000 events and re-join strings on every frame.
                 let is_summary = ev.details.gift_count.is_some();
                 let expandable = is_summary
                     && (!ev.details.recipients.is_empty() || (collapse && ev.has_grouped_children));
                 let expanded = expandable && this.expanded_gifts.contains(&seq);
                 let names = expanded.then(|| {
-                    let mut names = ev.details.recipients.clone();
-                    if collapse {
-                        names.extend(
-                            model
-                                .events
-                                .iter()
-                                .filter(|e| e.group == Some(seq))
-                                .filter_map(|e| e.details.recipient.clone()),
-                        );
-                    }
-                    names
+                    let cached = this.expanded_gift_names.borrow().get(&seq).cloned();
+                    let joined = cached.unwrap_or_else(|| {
+                        let mut parts: Vec<&str> =
+                            ev.details.recipients.iter().map(String::as_str).collect();
+                        if collapse {
+                            parts.extend(
+                                model
+                                    .events
+                                    .iter()
+                                    .filter(|e| e.group == Some(seq))
+                                    .filter_map(|e| e.details.recipient.as_deref()),
+                            );
+                        }
+                        let joined = parts.join(", ");
+                        this.expanded_gift_names
+                            .borrow_mut()
+                            .insert(seq, joined.clone());
+                        joined
+                    });
+                    vec![joined]
                 });
+                let mention_click = if ev.details.donation_provider.is_some() {
+                    None
+                } else {
+                    Some(match ev.platform {
+                        bks_core::Platform::Twitch => twitch_mention_click.clone(),
+                        bks_core::Platform::Kick => kick_mention_click.clone(),
+                        bks_core::Platform::YouTube => youtube_mention_click.clone(),
+                        bks_core::Platform::TikTok => tiktok_mention_click.clone(),
+                    })
+                };
                 let row = render::render_event_compact(
                     render::PanelEvent {
                         platform: ev.platform,
@@ -298,11 +373,7 @@ impl ChatView {
                         },
                         expandable,
                         expanded_names: names,
-                        mention_click: ev
-                            .details
-                            .donation_provider
-                            .is_none()
-                            .then(|| mention_click_for_platform(&view, ev.platform)),
+                        mention_click,
                     },
                     font_size,
                 );
@@ -312,10 +383,12 @@ impl ChatView {
                     wrapper
                         .id(("event-row", seq))
                         .cursor_pointer()
-                        .hover(|s| s.bg(render::row_hover()))
+                        .hover(move |s| s.bg(row_hover))
                         .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
                             view.update(cx, |this, cx| {
-                                if !this.expanded_gifts.remove(&seq) {
+                                if this.expanded_gifts.remove(&seq) {
+                                    this.expanded_gift_names.borrow_mut().remove(&seq);
+                                } else {
                                     this.expanded_gifts.insert(seq);
                                 }
                                 // Look up current index by stable `seq` rather
@@ -788,6 +861,7 @@ impl ChatView {
                     .into_any_element()
             } else {
                 let entity = cx.entity();
+                let snap = render::RenderSnapshot::capture();
                 let content = gpui::list(self.mentions_list_state.clone(), move |ix, _, cx| {
                     let this = entity.read(cx);
                     let Some(msg) = this.mentions_panel.rows.get(ix) else {
@@ -807,7 +881,9 @@ impl ChatView {
                                 cosmetics: model.cosmetics_for(msg.platform, &msg.author.user_id),
                                 struck: model.is_struck(msg),
                                 mentioned: true,
-                                hide_timestamp: !crate::settings::show_timestamps_mentions(),
+                                hide_timestamp: !snap.settings.show_timestamps_mentions,
+                                palette: Some(snap.palette),
+                                snapshot: Some(&snap),
                                 ..Default::default()
                             },
                             font_size,
@@ -877,6 +953,9 @@ impl ChatView {
             // (and visually shrink) the columns — stretch them to full height.
             .items_stretch()
             .relative()
+            .on_drop(cx.listener(|this, _: &PanelDivider, _, cx| {
+                this.finish_layout_drag(cx);
+            }))
             .child(
                 gpui::canvas(move |b, _, _| bounds_cell.set(b), |_, _, _, _| ())
                     .absolute()
