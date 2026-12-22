@@ -257,17 +257,17 @@ pub(crate) fn render_event_with_palette(
         .w_full()
         .min_w_0()
         .items_start()
-        .gap_2()
         .line_height(px(scale.line))
         .when_some(time, |row, time| {
             row.child(
                 line_box(scale)
                     .flex_none()
+                    .mr_1()
                     .text_color(rgb(p.timestamp))
                     .child(time),
             )
         })
-        .child(badge)
+        .child(badge.mr_1())
         .children(
             source
                 .map(|_| source_badge(shared_source.as_deref(), &format!("ev-{row_id}"), scale, p)),
@@ -335,6 +335,7 @@ fn event_kind_color(kind: EventKind) -> u32 {
         EventKind::Announcement => 0x9147ff,
         EventKind::Unlock => 0xf59e0b,
         EventKind::Modiversary => 0x00ad03,
+        EventKind::AdBreak => 0xf59e0b,
         EventKind::Other => 0x8a919e,
     }
 }
@@ -564,27 +565,31 @@ pub fn render_event_compact(ev: PanelEvent<'_>, font_size: f32) -> impl IntoElem
         .w_full()
         .min_w_0()
         .items_start()
-        .gap_1p5()
         .py_0p5()
         .text_size(px(scale.font))
         .line_height(px(scale.line))
         .child(
             image_line_box(scale, dot)
                 .flex_none()
+                .mr_1()
                 .child(div().size(px(dot)).rounded_full().bg(rgb(accent))),
         )
         .when(crate::settings::show_timestamps_events(), |row| {
             row.child(
                 line_box(scale)
                     .flex_none()
+                    .mr_1()
                     .text_color(rgb(p.timestamp))
                     .child(time),
             )
         })
-        .child(match ev.details.donation_provider {
-            Some(provider) => donation_provider_badge(provider, scale, p).flex_none(),
-            None => platform_badge(ev.platform, scale).flex_none(),
-        })
+        .child(
+            match ev.details.donation_provider {
+                Some(provider) => donation_provider_badge(provider, scale, p).flex_none(),
+                None => platform_badge(ev.platform, scale).flex_none(),
+            }
+            .mr_1(),
+        )
         .children(
             ev.details.source.as_ref().map(|_| {
                 source_badge(shared_source.as_deref(), &format!("evc-{row_id}"), scale, p)
@@ -711,5 +716,15 @@ mod tests {
         assert!(has_url_candidate("check https://example.com out"));
         assert!(has_url_candidate("visit http://twitch.tv/foo"));
         assert!(has_url_candidate("go to www.example.org/clip"));
+    }
+
+    #[test]
+    fn ad_break_event_has_amber_accent_and_label() {
+        assert_eq!(
+            super::event_kind_color(bks_platform::EventKind::AdBreak),
+            0xf59e0b
+        );
+        assert_eq!(bks_platform::EventKind::AdBreak.label(), "Ad breaks");
+        assert!(bks_platform::EventKind::ALL.contains(&bks_platform::EventKind::AdBreak));
     }
 }

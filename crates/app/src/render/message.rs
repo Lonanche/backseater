@@ -19,7 +19,7 @@ use super::tokens::{
     RenderCtx, ReplyClick, RowDelegate, RowIds, STRUCK_OPACITY, Scale, SeventvLinkClick,
     SeventvLinkClickAction, ThreadClick, author_badge_elements, confirm_open_url,
     format_local_hhmm, image_line_box, inline_tokens, line_box, name_token, no_strike,
-    platform_badge, push_message_elements, resolved_paint, source_badge,
+    platform_badge, push_message_elements, reply_line_tokens, resolved_paint, source_badge,
 };
 use crate::selectable::Selection;
 
@@ -930,7 +930,10 @@ fn hover_action(
 /// Longest reply-parent body shown inline before it's truncated with an ellipsis.
 const REPLY_PREVIEW_CHARS: usize = 80;
 
-/// The muted "↪ replying to @name: text" line shown above a reply.
+/// The muted "↪ replying to @name: text" line shown above a reply. Renders
+/// inline emotes when the parent carried parsed emote elements (Kick native
+/// `[emote:id:name]` emotes and resolved 3rd-party emotes), falling back to a
+/// plain truncated string otherwise.
 fn reply_line(
     reply: &ReplyParent,
     scale: Scale,
@@ -938,14 +941,52 @@ fn reply_line(
     thread_click: Option<ThreadAction>,
     id_seed: u64,
 ) -> impl IntoElement {
-    let mut preview: String = reply.text.chars().take(REPLY_PREVIEW_CHARS).collect();
-    if reply.text.chars().count() > REPLY_PREVIEW_CHARS {
-        preview.push('…');
-    }
-    let text = SharedString::from(format!("↪ replying to @{}: {preview}", reply.author));
-    let base = div().text_size(px(scale.small)).text_color(rgb(p.reply));
+    let parsed_fallback;
+    let elements: &[MessageElement] = if !reply.elements.is_empty() {
+        &reply.elements
+    } else if reply.text.contains("[emote:") {
+        parsed_fallback = bks_kick::parse_content(&reply.text, None);
+        &parsed_fallback
+    } else {
+        &[]
+    };
+    let has_emote = elements
+        .iter()
+        .any(|el| matches!(el, MessageElement::Emote(_)));
+
+    let content: gpui::Div = if has_emote {
+        let emote_h = (scale.small * 1.45).round().max(14.0);
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .overflow_hidden()
+            .text_size(px(scale.small))
+            .text_color(rgb(p.reply))
+            .child(div().flex_none().mr_1().child(SharedString::from(format!(
+                "↪ replying to @{}:",
+                reply.author
+            ))))
+            .children(reply_line_tokens(
+                elements,
+                emote_h,
+                REPLY_PREVIEW_CHARS,
+                ("reply-line-emote", id_seed),
+            ))
+    } else {
+        let mut preview: String = reply.text.chars().take(REPLY_PREVIEW_CHARS).collect();
+        if reply.text.chars().count() > REPLY_PREVIEW_CHARS {
+            preview.push('…');
+        }
+        let text = SharedString::from(format!("↪ replying to @{}: {preview}", reply.author));
+        div()
+            .text_size(px(scale.small))
+            .text_color(rgb(p.reply))
+            .child(text)
+    };
+
     match thread_click {
-        Some(cb) => base
+        Some(cb) => content
             .id(("reply-thread-line", id_seed as usize))
             .cursor_pointer()
             .hover(|s| s.underline())
@@ -956,9 +997,8 @@ fn reply_line(
                     cb.invoke(ev.position, window, cx)
                 },
             )
-            .child(text)
             .into_any_element(),
-        None => base.child(text).into_any_element(),
+        None => content.into_any_element(),
     }
 }
 
@@ -1332,5 +1372,62 @@ mod tests {
                 "render_message should still emit SelectableText tokens"
             );
         });
+    }
+
+    #[gpui::test]
+    fn kick_reply_line_renders_inline_emotes_for_parsed_and_raw_parents(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let mut msg = base_message();
+        msg.platform = Platform::Kick;
+        msg.reply = Some(Box::new(bks_core::ReplyParent {
+            author: "WarRith".into(),
+            text: "collectiblesdamn".into(),
+            elements: bks_kick::parse_content("[emote:5747877:collectiblesdamn]", None),
+            parent_id: Some("p1".into()),
+            thread_root_id: Some("p1".into()),
+        }));
+
+        let window = cx.add_window(|_, _| PlainTestView {
+            msg: msg.clone(),
+            cosmetics: bks_emotes::Cosmetics::default(),
+            selection: None,
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let bounds = vcx
+            .debug_bounds("plain-row-root")
+            .expect("kick reply row with parsed emote must lay out");
+        assert!(bounds.size.height > gpui::px(0.));
+
+        // Fallback path: raw Kick `[emote:id:name]` text with empty `elements`.
+        let mut fallback_msg = msg;
+        fallback_msg.reply = Some(Box::new(bks_core::ReplyParent {
+            author: "WarRith".into(),
+            text: "[emote:5747877:collectiblesdamn]".into(),
+            elements: Vec::new(),
+            parent_id: Some("p1".into()),
+            thread_root_id: Some("p1".into()),
+        }));
+        let window_fb = cx.add_window(|_, _| PlainTestView {
+            msg: fallback_msg,
+            cosmetics: bks_emotes::Cosmetics::default(),
+            selection: None,
+        });
+        let mut vcx_fb = VisualTestContext::from_window(window_fb.into(), cx);
+        vcx_fb.run_until_parked();
+        vcx_fb.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let fb_bounds = vcx_fb
+            .debug_bounds("plain-row-root")
+            .expect("kick reply row with raw emote fallback must lay out");
+        assert!(fb_bounds.size.height > gpui::px(0.));
     }
 }

@@ -34,6 +34,7 @@ impl ChatView {
             parent: bks_core::ReplyParent {
                 author: msg.author.display_name.clone(),
                 text: msg.raw_text.clone(),
+                elements: msg.elements.clone(),
                 parent_id: Some(msg.id.clone()),
                 thread_root_id: Some(msg.thread_id().to_string()),
             },

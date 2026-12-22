@@ -706,6 +706,7 @@ pub(crate) fn privmsg_to_message(
         Box::new(ReplyParent {
             author: r.sender().name().to_string(),
             text: r.text().to_string(),
+            elements: Vec::new(),
             // `message_id` is the message replied to directly; `thread_parent_message_id`
             // is the thread root — both let the UI reconstruct the whole chain.
             parent_id: Some(r.message_id().to_string()),

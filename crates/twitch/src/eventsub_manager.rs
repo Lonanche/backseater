@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use bks_core::Platform;
+use bks_core::{BoundedSet, Platform};
 use bks_platform::transport::{OutageTracker, ReconnectPolicy, WsKeepalive};
 use bks_platform::{ChatEvent, ChatSink};
 use chrono::Utc;
@@ -206,7 +206,16 @@ struct Channel {
     sub_ids: Vec<String>,
     /// Whether `channel.moderate` is active — gates the `ModFeed` on/off signal.
     moderate_active: bool,
+    /// Last `(title, category_name)` announced by `channel.update` so duplicate
+    /// or metadata-only updates (tags, language, CCL) don't post the same
+    /// "Stream updated" notice twice.
+    last_channel_update: Option<(String, String)>,
 }
+
+/// Capacity of the EventSub notification `message_id` deduplication cache.
+/// Twitch uses at-least-once delivery across WebSocket notifications and
+/// session migrations, so remembering recent ids suppresses redeliveries.
+const SEEN_MESSAGE_IDS_CAP: usize = 512;
 
 impl Channel {
     fn fan_out(&self, event: ChatEvent) {
@@ -226,6 +235,7 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
     let mut channels: HashMap<String, Channel> = HashMap::new();
     let mut whisper_sinks: HashMap<u64, mpsc::UnboundedSender<WhisperEvent>> = HashMap::new();
     let mut whisper_sub_id: Option<String> = None;
+    let mut seen_ids = BoundedSet::new(SEEN_MESSAGE_IDS_CAP);
     let mut outage = OutageTracker::new(ReconnectPolicy::default());
 
     loop {
@@ -244,6 +254,7 @@ async fn socket_task(auth: EventsubAuth, mut commands: mpsc::UnboundedReceiver<C
             &mut channels,
             &mut whisper_sinks,
             &mut whisper_sub_id,
+            &mut seen_ids,
             &mut commands,
         )
         .await;
@@ -519,6 +530,7 @@ async fn run_session(
     channels: &mut HashMap<String, Channel>,
     whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     whisper_sub_id: &mut Option<String>,
+    seen_ids: &mut BoundedSet<String>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
 ) -> SessionOutcome {
     let (ws, _) = match tokio::time::timeout(
@@ -548,6 +560,7 @@ async fn run_session(
         channels,
         whisper_sinks,
         whisper_sub_id,
+        seen_ids,
         commands,
         true,
         |url| async move { migrate_session(&url).await },
@@ -565,6 +578,7 @@ async fn run_session_loop<W, R, M, MFut>(
     channels: &mut HashMap<String, Channel>,
     whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     whisper_sub_id: &mut Option<String>,
+    seen_ids: &mut BoundedSet<String>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     subscribe_initial: bool,
     mut migrate: M,
@@ -642,6 +656,7 @@ where
                                 sinks,
                                 sub_ids: Vec::new(),
                                 moderate_active: false,
+                                last_channel_update: None,
                             },
                         );
                         pending_channels.insert(broadcaster_id.clone());
@@ -753,7 +768,7 @@ where
                 };
                 match frame {
                     WsMessage::Text(t) => {
-                        match handle_frame(&t, channels, whisper_sinks, whisper_sub_id) {
+                        match handle_frame(&t, channels, whisper_sinks, whisper_sub_id, seen_ids) {
                             FrameAction::Continue => {}
                             FrameAction::Reconnect(reconnect_url) => {
                                 // Twitch's session_reconnect protocol: connect to
@@ -878,12 +893,18 @@ fn handle_frame(
     channels: &mut HashMap<String, Channel>,
     whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
     whisper_sub_id: &mut Option<String>,
+    seen_ids: &mut BoundedSet<String>,
 ) -> FrameAction {
     let Ok(frame) = serde_json::from_str::<Frame>(text) else {
         return FrameAction::Continue;
     };
     match frame.metadata.message_type.as_str() {
         "notification" => {
+            if !frame.metadata.message_id.is_empty()
+                && !seen_ids.insert(frame.metadata.message_id.clone())
+            {
+                return FrameAction::Continue;
+            }
             let sub = &frame.payload["subscription"];
             let sub_type = sub["type"].as_str().unwrap_or_default();
             if sub_type == "user.whisper.message" {
@@ -898,8 +919,29 @@ fn handle_frame(
                 .as_str()
                 .or_else(|| frame.payload["event"]["broadcaster_user_id"].as_str())
                 .unwrap_or_default();
-            if let Some(ch) = channels.get(broadcaster_id) {
+            if let Some(ch) = channels.get_mut(broadcaster_id) {
                 let event = &frame.payload["event"];
+                if sub_type == "channel.update" {
+                    let key = (
+                        event["title"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string(),
+                        event["category_name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string(),
+                    );
+                    if ch.last_channel_update.as_ref() == Some(&key) {
+                        ch.fan_out(ChatEvent::LiveRefresh {
+                            platform: Platform::Twitch,
+                        });
+                        return FrameAction::Continue;
+                    }
+                    ch.last_channel_update = Some(key);
+                }
                 for ev in notification_events(sub_type, event, Utc::now()) {
                     ch.fan_out(ev);
                 }
@@ -1210,6 +1252,7 @@ async fn wait_for_new_channel(
                         sinks: HashMap::new(),
                         sub_ids: Vec::new(),
                         moderate_active: false,
+                        last_channel_update: None,
                     })
                     .sinks
                     .insert(id, sink);
@@ -1259,6 +1302,7 @@ async fn wait_for_channel(
                         sinks: HashMap::new(),
                         sub_ids: Vec::new(),
                         moderate_active: false,
+                        last_channel_update: None,
                     })
                     .sinks
                     .insert(id, sink);
@@ -1305,6 +1349,7 @@ async fn sleep_or_shutdown(
                             sinks: HashMap::new(),
                             sub_ids: Vec::new(),
                             moderate_active: false,
+                            last_channel_update: None,
                         })
                         .sinks
                         .insert(id, sink);
@@ -1362,6 +1407,7 @@ mod tests {
                 sinks: HashMap::from([(1, tx)]),
                 sub_ids: vec!["sub-mod".to_string(), "sub-auto".to_string()],
                 moderate_active: true,
+                last_channel_update: None,
             },
         );
         let frame = serde_json::json!({
@@ -1377,12 +1423,14 @@ mod tests {
         .to_string();
         let mut whisper_sinks = HashMap::new();
         let mut whisper_sub_id = None;
+        let mut seen_ids = BoundedSet::new(16);
         assert!(matches!(
             handle_frame(
                 &frame,
                 &mut channels,
                 &mut whisper_sinks,
-                &mut whisper_sub_id
+                &mut whisper_sub_id,
+                &mut seen_ids,
             ),
             FrameAction::Continue
         ));
@@ -1410,11 +1458,13 @@ mod tests {
         .to_string();
         let mut whisper_sinks = HashMap::new();
         let mut whisper_sub_id = None;
+        let mut seen_ids = BoundedSet::new(16);
         match handle_frame(
             &frame,
             &mut channels,
             &mut whisper_sinks,
             &mut whisper_sub_id,
+            &mut seen_ids,
         ) {
             FrameAction::Reconnect(url) => {
                 assert_eq!(url, "wss://eventsub.wss.twitch.tv/ws?k=1");
@@ -1432,6 +1482,7 @@ mod tests {
                 sinks: HashMap::from([(1, tx)]),
                 sub_ids: vec!["migrated-sub".to_string()],
                 moderate_active: true,
+                last_channel_update: None,
             },
         )]);
         let whisper_sinks = HashMap::new();
@@ -1529,6 +1580,7 @@ mod tests {
                 sinks: HashMap::from([(1, sink)]),
                 sub_ids: Vec::new(),
                 moderate_active: false,
+                last_channel_update: None,
             },
         )]);
         let mut whisper_sinks = HashMap::new();
@@ -1548,6 +1600,7 @@ mod tests {
             })
             .unwrap();
 
+        let mut seen_ids = BoundedSet::new(16);
         let outcome = run_session_loop(
             &auth,
             write,
@@ -1557,6 +1610,7 @@ mod tests {
             &mut channels,
             &mut whisper_sinks,
             &mut whisper_sub_id,
+            &mut seen_ids,
             &mut cmd_rx,
             false,
             |_| async { Err(anyhow::anyhow!("unexpected reconnect in test")) },
@@ -1564,5 +1618,108 @@ mod tests {
         .await;
         assert!(matches!(outcome, SessionOutcome::Idle));
         assert!(channels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn channel_update_dedupes_identical_updates_and_duplicate_message_ids() {
+        let (tx, mut rx) = bks_platform::chat_channel();
+        let mut channels = HashMap::from([(
+            "42".to_string(),
+            Channel {
+                sinks: HashMap::from([(1, tx)]),
+                sub_ids: vec!["sub-upd".to_string()],
+                moderate_active: false,
+                last_channel_update: None,
+            },
+        )]);
+        let mut whisper_sinks = HashMap::new();
+        let mut whisper_sub_id = None;
+        let mut seen_ids = BoundedSet::new(16);
+
+        let mk_frame = |id: &str, title: &str, cat: &str| {
+            serde_json::json!({
+                "metadata": { "message_id": id, "message_type": "notification" },
+                "payload": {
+                    "subscription": {
+                        "type": "channel.update",
+                        "condition": { "broadcaster_user_id": "42" }
+                    },
+                    "event": { "title": title, "category_name": cat }
+                }
+            })
+            .to_string()
+        };
+
+        // 1. First update emits Twitch-tagged notice + LiveRefresh.
+        handle_frame(
+            &mk_frame("msg-1", "Ranked grind", "Rust"),
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+            &mut seen_ids,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatEvent::PlatformNotice {
+                platform: Platform::Twitch,
+                text,
+            }) if text == "Stream updated — Ranked grind (Rust)"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // 2. Exact redelivery (same message_id) is dropped completely.
+        handle_frame(
+            &mk_frame("msg-1", "Ranked grind", "Rust"),
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+            &mut seen_ids,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // 3. New message_id with unchanged title+category suppresses duplicate
+        //    notice while still emitting LiveRefresh.
+        handle_frame(
+            &mk_frame("msg-2", "Ranked grind", "Rust"),
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+            &mut seen_ids,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // 4. Changing the title emits a fresh Twitch-tagged notice.
+        handle_frame(
+            &mk_frame("msg-3", "Raids later", "Rust"),
+            &mut channels,
+            &mut whisper_sinks,
+            &mut whisper_sub_id,
+            &mut seen_ids,
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatEvent::PlatformNotice {
+                platform: Platform::Twitch,
+                text,
+            }) if text == "Stream updated — Raids later (Rust)"
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatEvent::LiveRefresh {
+                platform: Platform::Twitch
+            })
+        ));
     }
 }

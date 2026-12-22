@@ -87,7 +87,10 @@ mod tests {
     fn empty_query_matches_all_messages_only() {
         let rows = [
             message_row("1", "alice", "Alice", "hello there"),
-            Row::System("notice".into()),
+            Row::System {
+                platform: None,
+                text: "notice".into(),
+            },
             message_row("2", "bob", "Bob", "hi"),
         ];
         assert_eq!(filter(rows.iter(), &normalize("")).len(), 2);

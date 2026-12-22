@@ -17,18 +17,70 @@ use crate::selectable::Selection;
 /// A connector notice (connected, errors, ...), rendered muted.
 #[allow(dead_code)]
 pub fn render_system(text: &str, font_size: f32) -> impl IntoElement {
-    render_system_with_palette(text, font_size, palette())
+    render_system_with_palette(None, text, font_size, palette())
 }
 
 pub(crate) fn render_system_with_palette(
+    platform: Option<Platform>,
     text: &str,
     font_size: f32,
     p: Palette,
 ) -> impl IntoElement {
-    div()
-        .text_size(px(Scale::new(font_size).small))
-        .text_color(rgb(p.system))
-        .child(SharedString::from(text.to_string()))
+    let scale = Scale::new(font_size);
+    match platform {
+        Some(platform) => {
+            let small_line = (scale.small * 1.35).round();
+            let icon_size = scale.small.round().max(11.0);
+            let badge: gpui::AnyElement = match crate::assets::platform_icon_url(platform) {
+                Some(url) => {
+                    let (w, h) = crate::assets::platform_icon_size(platform, icon_size);
+                    let top = ((small_line - h) / 2.0).floor().max(0.0);
+                    h_flex()
+                        .h(px(small_line))
+                        .items_start()
+                        .pt(px(top))
+                        .flex_none()
+                        .mr_1()
+                        .child(
+                            gpui::img(SharedString::from(url))
+                                .id(SharedString::from(format!("sys-{}", platform.label())))
+                                .w(px(w))
+                                .h(px(h)),
+                        )
+                        .into_any_element()
+                }
+                None => h_flex()
+                    .h(px(small_line))
+                    .items_center()
+                    .flex_none()
+                    .mr_1()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(platform.color().to_u32()))
+                    .child(SharedString::from(crate::assets::platform_glyph(platform)))
+                    .into_any_element(),
+            };
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .text_size(px(scale.small))
+                .line_height(px(small_line))
+                .text_color(rgb(p.system))
+                .child(badge)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(SharedString::from(text.to_string())),
+                )
+                .into_any_element()
+        }
+        None => div()
+            .text_size(px(scale.small))
+            .text_color(rgb(p.system))
+            .child(SharedString::from(text.to_string()))
+            .into_any_element(),
+    }
 }
 
 /// A full-width date band drawn above the first row of each new local calendar
@@ -420,9 +472,9 @@ pub(crate) fn render_live_with_palette(
         .w_full()
         .min_w_0()
         .items_start()
-        .gap_2()
+        .line_height(px(scale.line))
         .text_color(rgb(fg))
         .text_size(px(scale.font))
-        .child(platform_badge(platform, scale).flex_none())
+        .child(platform_badge(platform, scale).flex_none().mr_1())
         .child(div().flex_1().min_w_0().child(SharedString::from(text)))
 }

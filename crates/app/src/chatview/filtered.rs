@@ -237,7 +237,10 @@ mod tests {
         let list = list();
         filtered.rebuild(
             &VecDeque::from([
-                Row::System("notice".into()),
+                Row::System {
+                    platform: None,
+                    text: "notice".into(),
+                },
                 Row::Message {
                     msg: a,
                     historical: false,

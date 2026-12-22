@@ -114,6 +114,7 @@ pub struct WireStyle {
     pub font_family: String,
     pub font_size: f32,
     pub emote_scale: f32,
+    pub message_gap: f32,
     pub text_color: String,
     pub bg_color: String,
     pub name_outline: bool,
@@ -135,6 +136,7 @@ impl From<&OverlayConfig> for WireStyle {
             font_family: cfg.font_family,
             font_size: cfg.font_size,
             emote_scale: cfg.emote_scale,
+            message_gap: cfg.message_gap,
             text_color: format!("#{:06x}", cfg.text_color),
             bg_color: format!("rgba({r}, {g}, {b}, {:.3})", cfg.bg_opacity),
             name_outline: cfg.name_outline,
@@ -369,6 +371,7 @@ mod tests {
             reply: Some(Box::new(ReplyParent {
                 author: "Bob".into(),
                 text: "hey".into(),
+                elements: Vec::new(),
                 parent_id: None,
                 thread_root_id: None,
             })),
@@ -445,13 +448,26 @@ mod tests {
         let style = WireStyle::from(&OverlayConfig {
             bg_color: 0x123456,
             bg_opacity: 0.5,
+            message_gap: 10.0,
             newest_on_top: true,
             ..OverlayConfig::default()
         });
         assert_eq!(style.bg_color, "rgba(18, 52, 86, 0.500)");
         assert_eq!(style.text_color, "#ffffff");
+        assert_eq!(style.message_gap, 10.0);
         assert_eq!(style.max_messages, 20);
         assert_eq!(style.fade_after_secs, Some(30));
         assert!(style.newest_on_top);
+
+        let clamped_low = WireStyle::from(&OverlayConfig {
+            message_gap: -5.0,
+            ..OverlayConfig::default()
+        });
+        assert_eq!(clamped_low.message_gap, 0.0);
+        let clamped_high = WireStyle::from(&OverlayConfig {
+            message_gap: 99.0,
+            ..OverlayConfig::default()
+        });
+        assert_eq!(clamped_high.message_gap, 32.0);
     }
 }

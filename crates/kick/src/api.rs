@@ -446,12 +446,23 @@ pub async fn fetch_channel_info(channel: &str) -> anyhow::Result<ChannelInfo> {
     })
 }
 
-/// Fetches the channel's current concurrent viewer count from the lightweight
-/// v2 livestream endpoint (`/channels/{slug}/livestream` — `data` is null when
-/// offline). `Ok(None)` means *offline*; a live response that lacks the count
-/// (seen transiently right at go-live) is an `Err`, so the polling caller keeps
-/// the previous number instead of blanking a live stream's count.
-pub async fn fetch_viewer_count(channel: &str) -> anyhow::Result<Option<u64>> {
+/// Live status snapshot returned by Kick's `/channels/{slug}/livestream`
+/// endpoint when a channel is broadcasting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LivestreamSnapshot {
+    /// Concurrent viewers, or `None` when the live payload temporarily omits it
+    /// (seen transiently right at go-live).
+    pub viewers: Option<u64>,
+    pub title: String,
+    pub category: String,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Fetches the channel's current live snapshot (viewer count, title, category)
+/// from the lightweight v2 livestream endpoint (`/channels/{slug}/livestream` —
+/// `data` is null when offline). `Ok(None)` means *offline*; `Ok(Some(_))` means
+/// live.
+pub async fn fetch_livestream(channel: &str) -> anyhow::Result<Option<LivestreamSnapshot>> {
     let slug = slugify(channel);
     let resp = kick_get(format!(
         "{CHANNELS_URL}{}/livestream",
@@ -469,10 +480,60 @@ pub async fn fetch_viewer_count(channel: &str) -> anyhow::Result<Option<u64>> {
         .json()
         .await
         .with_context(|| format!("parsing kick livestream response for {slug}"))?;
-    let count = viewer_count_from(&body)
-        .with_context(|| format!("kick livestream response for {slug} has no viewer count"))?;
-    tracing::debug!("kick viewer count for {slug}: {count:?}");
-    Ok(count)
+    let snapshot = livestream_from(&body);
+    tracing::debug!("kick livestream for {slug}: {snapshot:?}");
+    Ok(snapshot)
+}
+
+/// Fetches the channel's current concurrent viewer count from the lightweight
+/// v2 livestream endpoint (`/channels/{slug}/livestream` — `data` is null when
+/// offline). `Ok(None)` means *offline*; a live response that lacks the count
+/// (seen transiently right at go-live) is an `Err`, so the polling caller keeps
+/// the previous number instead of blanking a live stream's count.
+pub async fn fetch_viewer_count(channel: &str) -> anyhow::Result<Option<u64>> {
+    match fetch_livestream(channel).await? {
+        None => Ok(None),
+        Some(snap) => snap
+            .viewers
+            .map(Some)
+            .with_context(|| format!("kick livestream response for {channel} has no viewer count")),
+    }
+}
+
+/// Parses Kick's v2 `/livestream` payload into `None` (offline: `data` is null)
+/// or `Some(LivestreamSnapshot)` (live).
+fn livestream_from(body: &serde_json::Value) -> Option<LivestreamSnapshot> {
+    let data = &body["data"];
+    if data.is_null() || !data.is_object() {
+        return None;
+    }
+    let viewers = data["viewers"].as_u64().or(data["viewer_count"].as_u64());
+    let title = data["session_title"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let category = data["category"]["name"]
+        .as_str()
+        .or_else(|| {
+            data["categories"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|c| c["name"].as_str())
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let started_at = data["created_at"]
+        .as_str()
+        .or_else(|| data["start_time"].as_str())
+        .and_then(parse_kick_time);
+    Some(LivestreamSnapshot {
+        viewers,
+        title,
+        category,
+        started_at,
+    })
 }
 
 /// The viewer count in a v2 livestream response: `Ok(None)` when `data` is null
@@ -480,15 +541,12 @@ pub async fn fetch_viewer_count(channel: &str) -> anyhow::Result<Option<u64>> {
 /// the count field is null/absent. The `/livestream` endpoint names the field
 /// `viewers` (verified live), unlike the channel endpoint's embedded livestream
 /// object (`viewer_count`) — accept both in case Kick ever aligns them.
+#[cfg(test)]
 fn viewer_count_from(body: &serde_json::Value) -> Option<Option<u64>> {
-    let data = &body["data"];
-    if data.is_null() {
-        return Some(None);
+    match livestream_from(body) {
+        None => Some(None),
+        Some(snap) => snap.viewers.map(Some),
     }
-    data["viewers"]
-        .as_u64()
-        .or(data["viewer_count"].as_u64())
-        .map(Some)
 }
 
 /// Fetches the channel's most recent past broadcast from the VODs endpoint
@@ -883,6 +941,30 @@ mod tests {
         let no_count: serde_json::Value =
             serde_json::from_str(r#"{ "data": { "id": 5, "viewers": null } }"#).unwrap();
         assert_eq!(viewer_count_from(&no_count), None);
+    }
+
+    #[test]
+    fn livestream_snapshot_extracts_title_category_and_viewers() {
+        let single_cat: serde_json::Value = serde_json::from_str(
+            r#"{ "data": { "id": 5, "viewers": 420, "session_title": "  Late night Rust  ", "category": { "name": "Rust" } } }"#,
+        )
+        .unwrap();
+        let snap = livestream_from(&single_cat).expect("live snapshot");
+        assert_eq!(snap.viewers, Some(420));
+        assert_eq!(snap.title, "Late night Rust");
+        assert_eq!(snap.category, "Rust");
+
+        let array_cat: serde_json::Value = serde_json::from_str(
+            r#"{ "data": { "id": 5, "viewer_count": 77, "session_title": "Chilling", "categories": [{ "name": "Just Chatting" }] } }"#,
+        )
+        .unwrap();
+        let snap = livestream_from(&array_cat).expect("live snapshot");
+        assert_eq!(snap.viewers, Some(77));
+        assert_eq!(snap.title, "Chilling");
+        assert_eq!(snap.category, "Just Chatting");
+
+        let offline: serde_json::Value = serde_json::from_str(r#"{ "data": null }"#).unwrap();
+        assert_eq!(livestream_from(&offline), None);
     }
 
     #[test]

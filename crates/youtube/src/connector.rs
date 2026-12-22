@@ -239,18 +239,19 @@ async fn watch_live_chat(
         return Ok(Outcome::Stopped);
     }
     *went_live = true;
+    let watch_link = Some(format!("https://www.youtube.com/watch?v={video_id}"));
     let _ = tx
         .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
             platform: Platform::YouTube,
             historical: false,
             live: true,
-            title,
+            title: title.clone(),
             game: String::new(),
             started_at,
             last_stream: None,
             // The stream's own watch link — a YouTube live is a specific video, so
             // the tab tooltip can open it directly instead of the channel page.
-            link: Some(format!("https://www.youtube.com/watch?v={video_id}")),
+            link: watch_link.clone(),
         })))
         .await;
 
@@ -265,7 +266,7 @@ async fn watch_live_chat(
     crate::seen::set_live_video(source, Some(video_id));
     let _live_guard = LiveVideoGuard(source);
 
-    // Run viewer-count polling concurrently so a slow `updated_metadata` call
+    // Run metadata polling concurrently so a slow `updated_metadata` call
     // never stalls live chat message delivery. `JoinSet` aborts the poller on
     // drop if `watch_live_chat` is cancelled.
     let mut viewer_tasks = tokio::task::JoinSet::new();
@@ -274,17 +275,18 @@ async fn watch_live_chat(
         let source = source.to_string();
         let video_id = video_id.to_string();
         let tx = tx.clone();
+        let mut current_title = title;
         viewer_tasks.spawn(async move {
             let mut viewers: Option<u64> = None;
             loop {
-                let Some(result) = until_closed(&tx, fetch_viewer_count(&ctx, &video_id)).await
+                let Some(result) = until_closed(&tx, fetch_live_metadata(&ctx, &video_id)).await
                 else {
                     break;
                 };
-                if let Some(fetched) = result {
-                    tracing::debug!("youtube viewer count for {source}: {fetched:?}");
-                    if viewers != fetched {
-                        viewers = fetched;
+                if let Some((fetched_viewers, fetched_title)) = result {
+                    tracing::debug!("youtube viewer count for {source}: {fetched_viewers:?}");
+                    if viewers != fetched_viewers {
+                        viewers = fetched_viewers;
                         if tx
                             .send(ChatEvent::Viewers {
                                 platform: Platform::YouTube,
@@ -294,6 +296,39 @@ async fn watch_live_chat(
                             .is_err()
                         {
                             break;
+                        }
+                    }
+                    if let Some(new_title) = fetched_title {
+                        if current_title.is_empty() {
+                            current_title = new_title;
+                        } else if new_title != current_title {
+                            current_title = new_title.clone();
+                            if tx
+                                .send(ChatEvent::PlatformNotice {
+                                    platform: Platform::YouTube,
+                                    text: format!("Stream title updated — {new_title}"),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if tx
+                                .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
+                                    platform: Platform::YouTube,
+                                    historical: false,
+                                    live: true,
+                                    title: new_title,
+                                    game: String::new(),
+                                    started_at,
+                                    last_stream: None,
+                                    link: watch_link.clone(),
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -622,11 +657,13 @@ async fn player_started_at(
         .and_then(bks_core::parse_rfc3339)
 }
 
-/// The live stream's concurrent viewer count from the `updated_metadata`
-/// endpoint. The outer `Option` is the *request*: `None` = it failed (keep the
-/// previous count). The inner is the count: `Some(n)` watching now, `None` = the
-/// response carries no viewership (clear the shown count).
-async fn fetch_viewer_count(ctx: &InnertubeContext, video_id: &str) -> Option<Option<u64>> {
+/// The live stream's concurrent viewer count and current title from the
+/// `updated_metadata` endpoint. The outer `Option` is the *request*: `None` =
+/// it failed (keep previous values).
+async fn fetch_live_metadata(
+    ctx: &InnertubeContext,
+    video_id: &str,
+) -> Option<(Option<u64>, Option<String>)> {
     let resp = ctx
         .post(
             UPDATED_METADATA_URL,
@@ -635,7 +672,18 @@ async fn fetch_viewer_count(ctx: &InnertubeContext, video_id: &str) -> Option<Op
         )
         .await
         .ok()?;
-    Some(viewership_count(&resp))
+    Some((viewership_count(&resp), updated_title(&resp)))
+}
+
+/// The current stream title in an `updated_metadata` response's
+/// `updateTitleAction`. `None` when absent or empty.
+fn updated_title(resp: &Value) -> Option<String> {
+    let title = resp["actions"].as_array()?.iter().find_map(|a| {
+        let t = &a["updateTitleAction"]["title"];
+        (!t.is_null()).then_some(t)
+    })?;
+    let text = parse_runs_text(title);
+    (!text.is_empty()).then_some(text)
 }
 
 /// The number in an `updated_metadata` response's `updateViewershipAction`
@@ -907,5 +955,31 @@ mod tests {
             }]
         });
         assert_eq!(initial_continuation(&live), Some("LIVE_TOKEN".to_string()));
+    }
+
+    #[test]
+    fn updated_title_reads_runs_and_simple_text() {
+        let with_runs = json!({
+            "actions": [
+                { "updateTitleAction": { "title": { "runs": [{ "text": "  New Stream Title  " }] } } }
+            ]
+        });
+        assert_eq!(
+            updated_title(&with_runs).as_deref(),
+            Some("New Stream Title")
+        );
+
+        let with_simple = json!({
+            "actions": [
+                { "updateTitleAction": { "title": { "simpleText": "Boss Attempts" } } }
+            ]
+        });
+        assert_eq!(
+            updated_title(&with_simple).as_deref(),
+            Some("Boss Attempts")
+        );
+
+        let absent = json!({ "actions": [] });
+        assert_eq!(updated_title(&absent), None);
     }
 }

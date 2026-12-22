@@ -67,8 +67,12 @@
     }
     const fontSize = Number(style.font_size) || 18;
     const emoteScale = Number(style.emote_scale) || 1.5;
+    const messageGap = Number.isFinite(Number(style.message_gap))
+      ? Math.max(0, Number(style.message_gap))
+      : 4;
     root.setProperty("--font-size", fontSize + "px");
     root.setProperty("--emote-h", (fontSize * emoteScale).toFixed(1) + "px");
+    root.setProperty("--message-gap", messageGap + "px");
     root.setProperty("--text-color", style.text_color || "#ffffff");
     root.setProperty("--bg-color", style.bg_color || "rgba(0,0,0,0)");
 

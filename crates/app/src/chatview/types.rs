@@ -120,7 +120,10 @@ pub(crate) enum Row {
         msg: std::sync::Arc<Message>,
         historical: bool,
     },
-    System(String),
+    System {
+        platform: Option<bks_core::Platform>,
+        text: String,
+    },
     /// A user-facing error (login/send/moderation failure, a bad command, ...),
     /// shown as a distinct, selectable, copyable row so it can be pasted into a bug
     /// report. Carries the full error text and an optional `(label, url)` button.

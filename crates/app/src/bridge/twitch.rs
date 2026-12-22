@@ -526,6 +526,24 @@ fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEv
 fn resolve_message(msg: &mut bks_core::Message, registry: &EmoteRegistry, badges: &BadgeMap) {
     if !registry.is_empty() {
         msg.elements = registry.resolve_elements(&msg.channel, std::mem::take(&mut msg.elements));
+        if let Some(reply) = msg.reply.as_deref_mut()
+            && reply.elements.is_empty()
+            && !reply.text.is_empty()
+        {
+            let resolved = registry.resolve_elements(
+                &msg.channel,
+                vec![bks_core::MessageElement::Text {
+                    text: reply.text.clone(),
+                    color: None,
+                }],
+            );
+            if resolved
+                .iter()
+                .any(|el| matches!(el, bks_core::MessageElement::Emote(_)))
+            {
+                reply.elements = resolved;
+            }
+        }
     }
     resolve_badges(msg, badges);
 }

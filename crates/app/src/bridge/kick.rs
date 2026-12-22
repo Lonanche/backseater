@@ -19,34 +19,105 @@ use crate::source_hub::EventSink as Sink;
 /// going live is push-based (Pusher), so only the first *count* waits this long.
 const KICK_OFFLINE_POLL_SECS: u64 = 120;
 
-/// Polls Kick's concurrent viewer count every [`LIVE_POLL_SECS`], emitting a
-/// `Viewers` event on a change. Only the *count* is polled — Kick's live/offline
-/// transitions stay push-based (Pusher) — because Kick has no viewer-count push
-/// event. `Ok(None)` (offline) clears the count; a failed request keeps the
-/// previous one.
+/// Formats a Kick title/category change notice when at least one field changed.
+fn kick_stream_update_notice(
+    prev_title: &str,
+    prev_cat: &str,
+    title: &str,
+    category: &str,
+) -> Option<String> {
+    let title_changed = !title.is_empty() && title != prev_title;
+    let cat_changed = !category.is_empty() && category != prev_cat;
+    match (title_changed, cat_changed) {
+        (true, true) => Some(format!("Stream updated — {title} ({category})")),
+        (true, false) => Some(format!("Stream title updated — {title}")),
+        (false, true) => Some(format!("Stream category updated — {category}")),
+        (false, false) => None,
+    }
+}
+
+/// Polls Kick's `/livestream` endpoint every [`LIVE_POLL_SECS`], emitting
+/// `Viewers` on viewer-count changes and a Kick-badged `PlatformNotice` + live
+/// metadata refresh whenever the stream title or category changes while live.
 pub(super) async fn poll_kick_viewers(channel: String, tx: Sink) {
-    let mut prev: Option<Option<u64>> = None;
+    let mut prev_viewers: Option<Option<u64>> = None;
+    let mut prev_meta: Option<(String, String)> = None;
     loop {
         if tx.is_closed() {
             break;
         }
-        let mut offline = matches!(prev, Some(None));
-        match bks_kick::fetch_viewer_count(&channel).await {
-            Ok(count) => {
-                offline = count.is_none();
-                if prev != Some(count) {
-                    prev = Some(count);
+        let mut offline = matches!(prev_viewers, Some(None));
+        match bks_kick::fetch_livestream(&channel).await {
+            Ok(None) => {
+                offline = true;
+                prev_meta = None;
+                if prev_viewers != Some(None) {
+                    prev_viewers = Some(None);
                     let event = ChatEvent::Viewers {
                         platform: bks_core::Platform::Kick,
-                        count,
+                        count: None,
                     };
                     if tx.send(event).await.is_err() {
                         break;
                     }
                 }
             }
+            Ok(Some(snap)) => {
+                offline = false;
+                if let Some(count) = snap.viewers
+                    && prev_viewers != Some(Some(count))
+                {
+                    prev_viewers = Some(Some(count));
+                    let event = ChatEvent::Viewers {
+                        platform: bks_core::Platform::Kick,
+                        count: Some(count),
+                    };
+                    if tx.send(event).await.is_err() {
+                        break;
+                    }
+                }
+                if !snap.title.is_empty() || !snap.category.is_empty() {
+                    let next_meta = (snap.title.clone(), snap.category.clone());
+                    if let Some((prev_title, prev_cat)) = &prev_meta
+                        && let Some(notice) = kick_stream_update_notice(
+                            prev_title,
+                            prev_cat,
+                            &snap.title,
+                            &snap.category,
+                        )
+                    {
+                        if tx
+                            .send(ChatEvent::PlatformNotice {
+                                platform: bks_core::Platform::Kick,
+                                text: notice,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if tx
+                            .send(ChatEvent::Live(Box::new(bks_platform::LiveEvent {
+                                platform: bks_core::Platform::Kick,
+                                historical: false,
+                                live: true,
+                                title: snap.title,
+                                game: snap.category,
+                                started_at: snap.started_at,
+                                last_stream: None,
+                                link: None,
+                            })))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    prev_meta = Some(next_meta);
+                }
+            }
             Err(err) => {
-                tracing::warn!("kick viewer-count check failed for {channel}: {err:#}");
+                tracing::warn!("kick livestream poll failed for {channel}: {err:#}");
             }
         }
         let secs = if offline {
@@ -113,12 +184,7 @@ pub(super) async fn run_kick(
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
                     emit_emotes(bks_core::Platform::Kick, merged, &tx).await;
                 }
-                let resolved = Arc::make_mut(&mut msg);
-                if !registry.is_empty() {
-                    let els = std::mem::take(&mut resolved.elements);
-                    resolved.elements = registry.resolve_elements(&resolved.channel, els);
-                }
-                resolve_kick_badges(resolved);
+                resolve_kick_message(Arc::make_mut(&mut msg), &registry);
                 ChatEvent::Message(msg)
             }
             ChatEvent::Channel(meta) => {
@@ -158,12 +224,7 @@ pub(super) async fn run_kick(
                 mut message,
                 ends_at,
             } => {
-                let resolved = Arc::make_mut(&mut message);
-                if !registry.is_empty() {
-                    let els = std::mem::take(&mut resolved.elements);
-                    resolved.elements = registry.resolve_elements(&resolved.channel, els);
-                }
-                resolve_kick_badges(resolved);
+                resolve_kick_message(Arc::make_mut(&mut message), &registry);
                 ChatEvent::PinMessage {
                     platform,
                     pinned_by,
@@ -173,12 +234,7 @@ pub(super) async fn run_kick(
             }
             ChatEvent::Event(mut ev) => {
                 if let Some(msg) = &mut ev.message {
-                    let resolved = Arc::make_mut(msg);
-                    if !registry.is_empty() {
-                        let els = std::mem::take(&mut resolved.elements);
-                        resolved.elements = registry.resolve_elements(&resolved.channel, els);
-                    }
-                    resolve_kick_badges(resolved);
+                    resolve_kick_message(Arc::make_mut(msg), &registry);
                 }
                 ChatEvent::Event(ev)
             }
@@ -188,6 +244,22 @@ pub(super) async fn run_kick(
             break;
         }
     }
+}
+
+/// Resolves 3rd-party emotes on a Kick message (including its reply parent's
+/// preview tokens) and fills bundled Kick standard badges.
+fn resolve_kick_message(msg: &mut bks_core::Message, registry: &EmoteRegistry) {
+    if !registry.is_empty() {
+        let els = std::mem::take(&mut msg.elements);
+        msg.elements = registry.resolve_elements(&msg.channel, els);
+        if let Some(reply) = msg.reply.as_deref_mut()
+            && !reply.elements.is_empty()
+        {
+            let r_els = std::mem::take(&mut reply.elements);
+            reply.elements = registry.resolve_elements(&msg.channel, r_els);
+        }
+    }
+    resolve_kick_badges(msg);
 }
 
 /// Fills Kick standard badges with their bundled asset path and drops any with no
@@ -229,4 +301,30 @@ fn resolve_kick_badges(msg: &mut bks_core::Message) {
         }
     }
     msg.author.badges = resolved;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kick_stream_update_notice;
+
+    #[test]
+    fn kick_stream_update_notice_formats_title_and_category_diffs() {
+        assert_eq!(
+            kick_stream_update_notice("Old", "Rust", "New", "Just Chatting").as_deref(),
+            Some("Stream updated — New (Just Chatting)")
+        );
+        assert_eq!(
+            kick_stream_update_notice("Old", "Rust", "New", "Rust").as_deref(),
+            Some("Stream title updated — New")
+        );
+        assert_eq!(
+            kick_stream_update_notice("Same", "Rust", "Same", "Just Chatting").as_deref(),
+            Some("Stream category updated — Just Chatting")
+        );
+        assert_eq!(
+            kick_stream_update_notice("Same", "Rust", "Same", "Rust"),
+            None
+        );
+        assert_eq!(kick_stream_update_notice("Old", "Rust", "", ""), None);
+    }
 }

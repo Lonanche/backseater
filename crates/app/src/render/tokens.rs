@@ -267,15 +267,15 @@ pub(super) fn donation_provider_badge(
 ) -> gpui::Div {
     let slot = px(crate::assets::platform_icon_slot_width(scale.icon));
     let accent = provider.accent_color();
-    let badge_h = (scale.icon * 1.12).round().max(15.0).min(scale.line - 2.0);
-    let badge_font = (scale.font * 0.68).round().max(10.0);
+    let badge_h = (scale.icon * 1.08).round().max(14.0).min(scale.line - 2.0);
+    let badge_font = (scale.icon * 0.56).round().clamp(8.0, 12.0);
     image_line_box(scale, badge_h)
         .w(slot)
         .justify_center()
         .child(
             div()
+                .w(slot)
                 .h(px(badge_h))
-                .px(px(3.0))
                 .pb(px(1.0))
                 .rounded_sm()
                 .flex()
@@ -1680,6 +1680,102 @@ pub(super) fn inline_tokens(
                         .child(SharedString::from(link.display().to_string()))
                         .into_any_element(),
                 );
+            }
+        }
+    }
+    tokens
+}
+
+/// Renders a truncated inline preview of a reply parent's elements (words +
+/// compact emotes) for the muted "↪ replying to @name:" line above a reply.
+/// Text and emote names count against `max_chars`; once reached, a trailing `…`
+/// is appended and remaining elements are skipped.
+pub(super) fn reply_line_tokens(
+    elements: &[MessageElement],
+    emote_height: f32,
+    max_chars: usize,
+    seed: (&'static str, u64),
+) -> Vec<gpui::AnyElement> {
+    let mut tokens: Vec<gpui::AnyElement> = Vec::new();
+    let mut emote_index = 0u64;
+    let mut remaining = max_chars;
+    let mut truncated = false;
+
+    let push_text_slice = |tokens: &mut Vec<gpui::AnyElement>,
+                           s: &str,
+                           remaining: &mut usize,
+                           truncated: &mut bool| {
+        if *truncated {
+            return;
+        }
+        let mut taken = String::new();
+        for ch in s.chars() {
+            if *remaining == 0 {
+                *truncated = true;
+                break;
+            }
+            taken.push(ch);
+            *remaining -= 1;
+        }
+        if *truncated {
+            let trimmed = taken.trim_end();
+            taken = format!("{trimmed}…");
+        }
+        for word in split_words(&taken) {
+            if word.trim().is_empty() {
+                continue;
+            }
+            let mut token = div()
+                .flex_none()
+                .child(SharedString::from(word.to_string()));
+            if word.ends_with(char::is_whitespace) {
+                token = token.mr(px(-WORD_TIGHTEN));
+            }
+            tokens.push(token.into_any_element());
+        }
+    };
+
+    for element in elements {
+        if truncated {
+            break;
+        }
+        match element {
+            MessageElement::Text { text, .. } => {
+                push_text_slice(&mut tokens, text, &mut remaining, &mut truncated);
+            }
+            MessageElement::Emote(emote) => {
+                if remaining == 0 {
+                    tokens.push(div().flex_none().child("…").into_any_element());
+                    break;
+                }
+                remaining = remaining.saturating_sub(emote.name.chars().count().max(1));
+                tokens.push(
+                    div()
+                        .flex_none()
+                        .mx_px()
+                        .child(animated_img(
+                            (seed.0, seed.1.wrapping_add(emote_index)),
+                            emote.url.clone(),
+                            px(emote_height),
+                        ))
+                        .into_any_element(),
+                );
+                emote_index += 1;
+            }
+            MessageElement::Gif(gif) => {
+                let caption = if gif.text.is_empty() {
+                    "[GIF]"
+                } else {
+                    &gif.text
+                };
+                push_text_slice(&mut tokens, caption, &mut remaining, &mut truncated);
+            }
+            MessageElement::Mention { login } => {
+                let mention = format!("@{login}");
+                push_text_slice(&mut tokens, &mention, &mut remaining, &mut truncated);
+            }
+            MessageElement::Link(link) => {
+                push_text_slice(&mut tokens, link.display(), &mut remaining, &mut truncated);
             }
         }
     }

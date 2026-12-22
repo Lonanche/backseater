@@ -578,6 +578,23 @@ impl SettingsView {
             cx,
         );
 
+        let message_gap_ctrl = Self::stepper_control(
+            "overlay-message-gap",
+            format!("{:.0} px", cfg.message_gap),
+            (cfg.message_gap <= 0.0, cfg.message_gap >= 32.0),
+            |this, cx| {
+                this.update_tab_overlay(cx, |cfg| {
+                    cfg.message_gap = (cfg.message_gap - 1.0).max(0.0);
+                });
+            },
+            |this, cx| {
+                this.update_tab_overlay(cx, |cfg| {
+                    cfg.message_gap = (cfg.message_gap + 1.0).min(32.0);
+                });
+            },
+            cx,
+        );
+
         let bg_opacity_pct = (cfg.bg_opacity * 100.0).round() as i32;
         let bg_opacity_ctrl = Self::stepper_control(
             "overlay-bg-opacity",
@@ -612,6 +629,12 @@ impl SettingsView {
             .child(setting_row("Font size", None, font_size_ctrl))
             .child(card_divider())
             .child(setting_row("Emote scale", None, emote_scale_ctrl))
+            .child(card_divider())
+            .child(setting_row(
+                "Line spacing",
+                Some("Vertical space between messages in the overlay."),
+                message_gap_ctrl,
+            ))
             .child(card_divider())
             .child(switch_row(
                 "overlay-show-badges",

@@ -646,11 +646,12 @@ impl Render for LogView {
                     )
                     .into_any_element()
                 }
-                Row::System(_) if !chat_filter.allows_non_chat_row() => {
+                Row::System { .. } if !chat_filter.allows_non_chat_row() => {
                     return divider_only(&divider, &trailing);
                 }
-                Row::System(text) => {
-                    render::render_system_with_palette(text, font_size, pal).into_any_element()
+                Row::System { platform, text } => {
+                    render::render_system_with_palette(*platform, text, font_size, pal)
+                        .into_any_element()
                 }
                 Row::Error { .. }
                     if pane == crate::tabs::ChatPane::Split

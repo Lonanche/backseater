@@ -215,6 +215,26 @@ pub fn parse_content(content: &str, text_color: Option<Color>) -> Vec<MessageEle
     bks_core::mentionize(bks_core::linkify(elements))
 }
 
+/// Flattens parsed elements into human-readable text (replacing Kick's
+/// `[emote:id:name]` markers with bare emote names) for plain-text fallbacks
+/// like the OBS overlay or legacy reply previews.
+fn plain_text_from_elements(elements: &[MessageElement]) -> String {
+    let mut out = String::new();
+    for el in elements {
+        match el {
+            MessageElement::Text { text, .. } => out.push_str(text),
+            MessageElement::Emote(emote) => out.push_str(&emote.name),
+            MessageElement::Gif(gif) => out.push_str(&gif.text),
+            MessageElement::Mention { login } => {
+                out.push('@');
+                out.push_str(login);
+            }
+            MessageElement::Link(link) => out.push_str(link.display()),
+        }
+    }
+    out
+}
+
 /// The subscriber badge image for `months` of tenure: the highest tier whose
 /// `months` threshold the chatter meets. `None` if no tier qualifies.
 fn subscriber_badge_url(badges: &[SubscriberBadge], months: u64) -> Option<&str> {
@@ -376,13 +396,16 @@ pub fn build_message(
     let thread_parent_id = msg.thread_parent_id.filter(|id| !id.is_empty());
     let reply = msg.metadata.and_then(|m| {
         let author = bks_core::normalize_username(&m.original_sender?.username).to_string();
-        let (text, parent_id) = m
+        let (raw_content, parent_id) = m
             .original_message
             .map(|o| (o.content, o.id))
             .unwrap_or_default();
+        let reply_elements = parse_content(&raw_content, None);
+        let text = plain_text_from_elements(&reply_elements);
         Some(Box::new(ReplyParent {
             author,
             text,
+            elements: reply_elements,
             // Best-effort hint only (see above); falls back to the direct parent.
             thread_root_id: thread_parent_id.or_else(|| parent_id.clone()),
             parent_id,
@@ -545,6 +568,25 @@ mod tests {
         assert_eq!(reply.parent_id.as_deref(), Some("m0"));
         // No `thread_parent_id` here → the direct parent id doubles as the root.
         assert_eq!(reply.thread_root_id.as_deref(), Some("m0"));
+    }
+
+    #[test]
+    fn reply_metadata_parses_inline_kick_emotes() {
+        let data = r#"{
+            "id": "m2",
+            "content": "haha",
+            "sender": { "id": 6, "username": "alissa_199" },
+            "metadata": {
+                "original_sender": { "username": "WarRith" },
+                "original_message": { "id": "m1", "content": "[emote:5747877:collectiblesdamn]" }
+            }
+        }"#;
+        let chat: KickChatMessage = serde_json::from_str(data).unwrap();
+        let msg = build_message("chan", &[], chat);
+        let reply = msg.reply.expect("reply parent");
+        assert_eq!(reply.author, "WarRith");
+        assert_eq!(reply.text, "collectiblesdamn");
+        assert_eq!(kinds(&reply.elements), vec!["E:collectiblesdamn:5747877"]);
     }
 
     #[test]

@@ -42,13 +42,15 @@ pub enum EventKind {
     Unlock,
     /// A Twitch moderator anniversary (`modiversary` USERNOTICE).
     Modiversary,
+    /// A stream ad break (scheduled or manually started).
+    AdBreak,
     /// Anything else (rituals, bits-badge tiers, ...).
     Other,
 }
 
 impl EventKind {
     /// Every kind, for building a default "all enabled" checklist.
-    pub const ALL: [EventKind; 11] = [
+    pub const ALL: [EventKind; 12] = [
         EventKind::Sub,
         EventKind::Gift,
         EventKind::Raid,
@@ -59,6 +61,7 @@ impl EventKind {
         EventKind::Announcement,
         EventKind::Unlock,
         EventKind::Modiversary,
+        EventKind::AdBreak,
         EventKind::Other,
     ];
 
@@ -75,6 +78,7 @@ impl EventKind {
             EventKind::Announcement => "Announcements",
             EventKind::Unlock => "Chests / Unlocks",
             EventKind::Modiversary => "Mod anniversaries",
+            EventKind::AdBreak => "Ad breaks",
             EventKind::Other => "Other",
         }
     }
@@ -298,6 +302,10 @@ pub enum ChatEvent {
     /// ...). Shown as a muted system row, unlike [`ChatEvent::System`] (status
     /// chatter, log-only) and [`ChatEvent::Error`] (problems, highlighted).
     Notice(String),
+    /// A platform-scoped informational notice (e.g. stream title/category
+    /// updates) shown as a muted system row prefixed with `platform`'s icon so
+    /// multi-platform tabs make clear which platform changed.
+    PlatformNotice { platform: Platform, text: String },
     /// A public channel event (sub, resub, gift sub, raid, ...). Boxed to keep
     /// `ChatEvent` compact on hot queues.
     Event(Box<EventPayload>),

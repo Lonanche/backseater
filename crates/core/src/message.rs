@@ -339,6 +339,11 @@ pub struct ReplyParent {
     pub author: String,
     /// The parent message's text (already stripped of any reply mention prefix).
     pub text: String,
+    /// Renderable tokens for the parent preview (text + inline emotes). Empty
+    /// when a connector only had plain text or when deserializing older data;
+    /// the renderer falls back to `text` when empty.
+    #[serde(default)]
+    pub elements: Vec<MessageElement>,
     /// Id of the message this reply points at directly. `None` when the connector
     /// couldn't provide it (older serialized data, or a platform that omits it).
     /// This is the reliable link thread reconstruction walks.

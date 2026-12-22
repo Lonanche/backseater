@@ -37,6 +37,7 @@ macro_rules! event_toggles {
             pub announcement: bool,
             pub unlock: bool,
             pub modiversary: bool,
+            pub ad_break: bool,
             pub other: bool,
         }
 
@@ -53,6 +54,7 @@ macro_rules! event_toggles {
                     announcement: $default,
                     unlock: $default,
                     modiversary: $default,
+                    ad_break: $default,
                     other: $default,
                 }
             }
@@ -72,6 +74,7 @@ macro_rules! event_toggles {
                     EventKind::Announcement => self.announcement,
                     EventKind::Unlock => self.unlock,
                     EventKind::Modiversary => self.modiversary,
+                    EventKind::AdBreak => self.ad_break,
                     EventKind::Other => self.other,
                 }
             }
@@ -89,6 +92,7 @@ macro_rules! event_toggles {
                     EventKind::Announcement => &mut self.announcement,
                     EventKind::Unlock => &mut self.unlock,
                     EventKind::Modiversary => &mut self.modiversary,
+                    EventKind::AdBreak => &mut self.ad_break,
                     EventKind::Other => &mut self.other,
                 }
             }
@@ -474,6 +478,7 @@ pub struct OverlayConfig {
     pub font_family: String,
     pub font_size: f32,
     pub emote_scale: f32,
+    pub message_gap: f32,
     pub text_color: u32,
     pub name_outline: bool,
     pub bg_color: u32,
@@ -499,6 +504,7 @@ impl Default for OverlayConfig {
             font_family: String::new(),
             font_size: 18.0,
             emote_scale: 1.5,
+            message_gap: 4.0,
             text_color: 0xffffff,
             name_outline: true,
             bg_color: 0x000000,
@@ -518,6 +524,7 @@ impl OverlayConfig {
         out.fade_after_secs = out.fade_after_secs.map(|s| s.clamp(5, 3600));
         out.font_size = out.font_size.clamp(10.0, 64.0);
         out.emote_scale = out.emote_scale.clamp(1.0, 3.0);
+        out.message_gap = out.message_gap.clamp(0.0, 32.0);
         out.bg_opacity = out.bg_opacity.clamp(0.0, 1.0);
         out.text_color &= 0x00ff_ffff;
         out.bg_color &= 0x00ff_ffff;
@@ -838,6 +845,11 @@ mod tests {
         assert!(legacy.show_test_donations);
         assert!(legacy.event_kinds.enabled(EventKind::Donation));
         assert!(!legacy.event_sounds.enabled(EventKind::Donation));
+        assert!(legacy.event_kinds.enabled(EventKind::AdBreak));
+        assert!(!legacy.event_sounds.enabled(EventKind::AdBreak));
+        let mut toggled = legacy.event_kinds;
+        *toggled.toggle_mut(EventKind::AdBreak) = false;
+        assert!(!toggled.enabled(EventKind::AdBreak));
         let serialized = serde_json::to_string(&legacy).unwrap();
         assert!(
             !serialized.contains("donation_key"),

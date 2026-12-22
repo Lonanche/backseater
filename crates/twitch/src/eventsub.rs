@@ -243,6 +243,8 @@ pub(crate) struct Frame {
 
 #[derive(Deserialize)]
 pub(crate) struct Metadata {
+    #[serde(default)]
+    pub(crate) message_id: String,
     pub(crate) message_type: String,
 }
 
@@ -895,7 +897,10 @@ fn channel_update_events(event: &Value) -> Vec<ChatEvent> {
         (false, false) => None,
     };
     if let Some(notice) = notice {
-        out.push(ChatEvent::Notice(notice));
+        out.push(ChatEvent::PlatformNotice {
+            platform: Platform::Twitch,
+            text: notice,
+        });
     }
     out.push(ChatEvent::LiveRefresh {
         platform: Platform::Twitch,
@@ -1032,7 +1037,7 @@ fn ad_break_event(event: &Value, now: DateTime<Utc>) -> Option<ChatEvent> {
         .unwrap_or(now);
     Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
         platform: Platform::Twitch,
-        kind: bks_platform::EventKind::Other,
+        kind: bks_platform::EventKind::AdBreak,
         text,
         timestamp,
         message: None,
@@ -1582,7 +1587,10 @@ mod tests {
             )
             .as_slice(),
             [
-                ChatEvent::Notice(t),
+                ChatEvent::PlatformNotice {
+                    platform: Platform::Twitch,
+                    text: t,
+                },
                 ChatEvent::LiveRefresh { platform: Platform::Twitch }
             ] if t == "Stream updated — Just Chatting (Software)"
         ));
@@ -1594,7 +1602,10 @@ mod tests {
             )
             .as_slice(),
             [
-                ChatEvent::Notice(t),
+                ChatEvent::PlatformNotice {
+                    platform: Platform::Twitch,
+                    text: t,
+                },
                 ChatEvent::LiveRefresh { platform: Platform::Twitch }
             ] if t == "Stream title updated — New Title"
         ));
@@ -1606,7 +1617,10 @@ mod tests {
             )
             .as_slice(),
             [
-                ChatEvent::Notice(t),
+                ChatEvent::PlatformNotice {
+                    platform: Platform::Twitch,
+                    text: t,
+                },
                 ChatEvent::LiveRefresh { platform: Platform::Twitch }
             ] if t == "Stream category updated — Science"
         ));
@@ -1725,7 +1739,22 @@ mod tests {
         });
         assert!(matches!(
             notification_events("channel.ad_break.begin", &ad, now).as_slice(),
-            [ChatEvent::Event(ev)] if ev.text == "Host started a 90s ad break"
+            [ChatEvent::Event(ev)]
+                if ev.kind == bks_platform::EventKind::AdBreak
+                    && ev.text == "Host started a 90s ad break"
+        ));
+
+        let scheduled_ad = json!({
+            "duration_seconds": 180,
+            "is_automatic": true,
+            "requester_user_name": "Host",
+            "requester_user_login": "host"
+        });
+        assert!(matches!(
+            notification_events("channel.ad_break.begin", &scheduled_ad, now).as_slice(),
+            [ChatEvent::Event(ev)]
+                if ev.kind == bks_platform::EventKind::AdBreak
+                    && ev.text == "Scheduled 180s ad break started"
         ));
 
         let bits_pu = json!({

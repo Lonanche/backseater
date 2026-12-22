@@ -1110,7 +1110,20 @@ impl ChannelModel {
                 self.insert_message(msg, historical, cx);
             }
             ChatEvent::System(text) => tracing::info!("{text}"),
-            ChatEvent::Notice(text) => self.row_push_back(Row::System(text), cx),
+            ChatEvent::Notice(text) => self.row_push_back(
+                Row::System {
+                    platform: None,
+                    text,
+                },
+                cx,
+            ),
+            ChatEvent::PlatformNotice { platform, text } => self.row_push_back(
+                Row::System {
+                    platform: Some(platform),
+                    text,
+                },
+                cx,
+            ),
             ChatEvent::Error(text) => self.row_push_back(Row::Error { text, action: None }, cx),
             ChatEvent::ActionError(err) => self.row_push_back(
                 Row::Error {
@@ -1198,7 +1211,13 @@ impl ChannelModel {
                         Some(u) => format!("{u} was timed out / banned"),
                         None => "chat was cleared".to_string(),
                     };
-                    self.row_push_back(Row::System(note), cx);
+                    self.row_push_back(
+                        Row::System {
+                            platform: None,
+                            text: note,
+                        },
+                        cx,
+                    );
                 }
             }
             ChatEvent::ModFeed { platform, active } => {
@@ -1354,10 +1373,25 @@ impl ChannelModel {
                 // Post a live/offline *notice row* only when the flag actually
                 // flips (an in-place update — a late start time, or Kick's offline
                 // seed on join — updates state silently).
-                let prev_live = self.live_status.get(&platform).map(|p| p.live);
+                let prev_info = self.live_status.get(&platform);
+                let prev_live = prev_info.map(|p| p.live);
                 let flag_changed = match prev_live {
                     Some(prev) => prev != live,
                     None => live,
+                };
+                let (game, started_at, link) = if live && prev_live == Some(true) {
+                    let prev = prev_info.expect("prev_live == Some(true)");
+                    (
+                        if game.is_empty() {
+                            prev.game.clone()
+                        } else {
+                            game
+                        },
+                        started_at.or(prev.started_at),
+                        link.or_else(|| prev.link.clone()),
+                    )
+                } else {
+                    (game, started_at, link)
                 };
                 self.live_status.insert(
                     platform,

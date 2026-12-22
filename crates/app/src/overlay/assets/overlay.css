@@ -2,6 +2,7 @@
   --font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-size: 18px;
   --emote-h: 27px;
+  --message-gap: 4px;
   --text-color: #ffffff;
   --bg-color: rgba(0, 0, 0, 0);
   --fade-after: 30s;
@@ -32,7 +33,7 @@ body {
   width: 100%;
   height: 100%;
   padding: 8px 10px;
-  gap: 4px;
+  gap: var(--message-gap);
   overflow: hidden;
   background: var(--bg-color);
   contain: layout style;

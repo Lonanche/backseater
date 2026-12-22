@@ -125,6 +125,7 @@ mod tests {
             Box::new(ReplyParent {
                 author: "someone".into(),
                 text: "parent".into(),
+                elements: Vec::new(),
                 parent_id: Some(pid.into()),
                 thread_root_id: Some(root.into()),
             })

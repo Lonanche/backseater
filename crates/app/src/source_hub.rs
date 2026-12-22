@@ -317,7 +317,10 @@ impl SourceHub {
             }
         } else if !matches!(
             &*event.event,
-            ChatEvent::System(_) | ChatEvent::Notice(_) | ChatEvent::RedemptionsChanged { .. }
+            ChatEvent::System(_)
+                | ChatEvent::Notice(_)
+                | ChatEvent::PlatformNotice { .. }
+                | ChatEvent::RedemptionsChanged { .. }
         ) {
             // Routine notices have no historical flag and would create false
             // unread activity on join. Source errors remain visible in replay:

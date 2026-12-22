@@ -205,7 +205,7 @@ pub fn platform_icon_size(platform: bks_core::Platform, nominal: f32) -> (f32, f
         bks_core::Platform::Twitch => (nominal * 55.0 / 64.0, nominal),
         bks_core::Platform::Kick => (nominal * 0.92, nominal * 0.92),
         bks_core::Platform::YouTube => {
-            let h = nominal * 0.84;
+            let h = nominal * 0.78;
             (h * 57.0 / 41.0, h)
         }
         _ => (nominal, nominal),

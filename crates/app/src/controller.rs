@@ -658,6 +658,21 @@ impl Controller {
         }
     }
 
+    /// Posts a muted confirmation row tagged with `platform`'s icon.
+    fn confirm_platform(&self, platform: bks_core::Platform, msg: impl Into<String>) {
+        if let Err(smol::channel::TrySendError::Full(delivered)) =
+            self.events.try_send(ChatEvent::PlatformNotice {
+                platform,
+                text: msg.into(),
+            })
+        {
+            let sink = self.events.clone();
+            self.rt.spawn(async move {
+                let _ = sink.send_delivered(delivered).await;
+            });
+        }
+    }
+
     /// Posts a muted confirmation row (a successful command with no other
     /// visible effect — warn/shoutout/raid). Errors go through [`Self::notice`].
     fn confirm(&self, msg: impl Into<String>) {
@@ -1799,12 +1814,24 @@ impl Controller {
                         Err(err) => (Err(err), None),
                     }
                 }
-                TwitchCmd::Title(title) => (
-                    actions.update_channel_title(&title).await,
-                    Some(format!("stream title updated to \"{title}\"")),
-                ),
+                TwitchCmd::Title(title) => {
+                    let res = actions.update_channel_title(&title).await;
+                    if res.is_ok() {
+                        this.confirm_platform(
+                            bks_core::Platform::Twitch,
+                            format!("stream title updated to \"{title}\""),
+                        );
+                    }
+                    (res, None)
+                }
                 TwitchCmd::Game(query) => match actions.update_channel_game(&query).await {
-                    Ok(name) => (Ok(()), Some(format!("stream category updated to {name}"))),
+                    Ok(name) => {
+                        this.confirm_platform(
+                            bks_core::Platform::Twitch,
+                            format!("stream category updated to {name}"),
+                        );
+                        (Ok(()), None)
+                    }
                     Err(err) => (Err(err), None),
                 },
                 TwitchCmd::Marker(desc) => {
