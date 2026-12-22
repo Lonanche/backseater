@@ -135,7 +135,7 @@ impl ChatView {
         let host = cx.entity();
         child_window::ChildWindowSlot::open_or_focus(
             self,
-            |this| &mut this.search,
+            |this| &mut this.owned_windows.search,
             child_window::ChildWindowSpec {
                 title,
                 size: SEARCH_WINDOW_SIZE,
@@ -171,8 +171,8 @@ impl ChatView {
 
     pub(super) fn update_search_options(&self, refilter: bool, cx: &mut Context<Self>) {
         let title = format!("Search - {}", self.config.display_name());
-        self.search.set_title(&title, cx);
-        if let Some(view) = self.search.view() {
+        self.owned_windows.search.set_title(&title, cx);
+        if let Some(view) = self.owned_windows.search.view() {
             view.update(cx, |view, cx| view.update_options(self, refilter, cx));
         }
     }

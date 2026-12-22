@@ -698,45 +698,45 @@ pub struct RuntimeSnapshot {
 
 impl Default for RuntimeSnapshot {
     fn default() -> Self {
-        Self {
-            mod_button_mode: ModButtonMode::Always,
-            mod_buttons: Arc::new(Vec::new()),
-            mention_sound: false,
-            whisper_sound: true,
-            automod_sound: false,
-            custom_sounds: CustomSounds::default(),
-            desktop_toasts: ToastSettings::default(),
-            streamer_mute_sounds: true,
-            suppressed_opacity: DEFAULT_SUPPRESSED_OPACITY,
-            font_size: DEFAULT_FONT_SIZE,
-            show_pinned_twitch: true,
-            show_pinned_kick: true,
-            show_status_bar: true,
-            chat_modes_placement: ChatModesPlacement::Top,
-            show_timestamps_chat: true,
-            show_timestamps_events: true,
-            show_timestamps_mentions: true,
-            pause_chat_on_hover: false,
-            compact_chat: false,
-            auto_expand_activity_cards: false,
-            link_preview_mode: LinkPreviewMode::Tooltip,
-            streamer_hide_thumbnails: true,
-            show_7tv_emote_notices: true,
-            global_ignore: None,
-        }
+        let mut snap = Self::from_settings(&Settings::default());
+        snap.global_ignore = None;
+        snap
     }
 }
 
 impl RuntimeSnapshot {
     fn from_settings(settings: &Settings) -> Self {
-        let mut snap = Self::default();
-        snap.apply_visibility(settings);
-        snap.apply_sound(settings);
-        snap.apply_mod_buttons(settings);
-        snap.global_ignore = Some(Arc::new(bks_core::IgnoreList::new(
-            settings.ignored_terms.iter().cloned(),
-        )));
-        snap
+        Self {
+            mod_button_mode: settings.mod_button_mode,
+            mod_buttons: Arc::new(settings.mod_buttons.clone()),
+            mention_sound: settings.mention_sound,
+            whisper_sound: settings.whisper_sound,
+            automod_sound: settings.automod_sound,
+            custom_sounds: settings.custom_sounds.clone(),
+            desktop_toasts: settings.desktop_toasts.clone(),
+            streamer_mute_sounds: settings.streamer_mute_sounds,
+            suppressed_opacity: settings.suppressed_opacity.clamp(
+                *SUPPRESSED_OPACITY_RANGE.start(),
+                *SUPPRESSED_OPACITY_RANGE.end(),
+            ),
+            font_size: settings.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+            show_pinned_twitch: settings.show_pinned_twitch,
+            show_pinned_kick: settings.show_pinned_kick,
+            show_status_bar: settings.show_status_bar,
+            chat_modes_placement: settings.chat_modes_placement,
+            show_timestamps_chat: settings.show_timestamps_chat,
+            show_timestamps_events: settings.show_timestamps_events,
+            show_timestamps_mentions: settings.show_timestamps_mentions,
+            pause_chat_on_hover: settings.pause_chat_on_hover,
+            compact_chat: settings.compact_chat,
+            auto_expand_activity_cards: settings.auto_expand_activity_cards,
+            link_preview_mode: settings.link_preview_mode,
+            streamer_hide_thumbnails: settings.streamer_hide_thumbnails,
+            show_7tv_emote_notices: settings.show_7tv_emote_notices,
+            global_ignore: Some(Arc::new(bks_core::IgnoreList::new(
+                settings.ignored_terms.iter().cloned(),
+            ))),
+        }
     }
 
     fn apply_visibility(&mut self, settings: &Settings) {
@@ -985,5 +985,61 @@ mod tests {
         assert!(snap1.global_ignored(&test_msg("hello spamword")));
         assert!(!snap2.compact_chat);
         assert!(!snap2.global_ignored(&test_msg("hello spamword")));
+    }
+
+    #[test]
+    fn runtime_snapshot_default_matches_settings_default() {
+        let defaults = Settings::default();
+        let snap = RuntimeSnapshot::default();
+        let from_defaults = RuntimeSnapshot::from_settings(&defaults);
+
+        assert_eq!(*snap.mod_buttons, default_mod_buttons());
+        assert_eq!(*snap.mod_buttons, *from_defaults.mod_buttons);
+        assert_eq!(snap.mod_button_mode, from_defaults.mod_button_mode);
+        assert_eq!(snap.mention_sound, from_defaults.mention_sound);
+        assert_eq!(snap.whisper_sound, from_defaults.whisper_sound);
+        assert_eq!(snap.automod_sound, from_defaults.automod_sound);
+        assert_eq!(snap.custom_sounds, from_defaults.custom_sounds);
+        assert_eq!(snap.desktop_toasts, from_defaults.desktop_toasts);
+        assert_eq!(
+            snap.streamer_mute_sounds,
+            from_defaults.streamer_mute_sounds
+        );
+        assert_eq!(snap.suppressed_opacity, from_defaults.suppressed_opacity);
+        assert_eq!(snap.font_size, from_defaults.font_size);
+        assert_eq!(snap.show_pinned_twitch, from_defaults.show_pinned_twitch);
+        assert_eq!(snap.show_pinned_kick, from_defaults.show_pinned_kick);
+        assert_eq!(snap.show_status_bar, from_defaults.show_status_bar);
+        assert_eq!(
+            snap.chat_modes_placement,
+            from_defaults.chat_modes_placement
+        );
+        assert_eq!(
+            snap.show_timestamps_chat,
+            from_defaults.show_timestamps_chat
+        );
+        assert_eq!(
+            snap.show_timestamps_events,
+            from_defaults.show_timestamps_events
+        );
+        assert_eq!(
+            snap.show_timestamps_mentions,
+            from_defaults.show_timestamps_mentions
+        );
+        assert_eq!(snap.pause_chat_on_hover, from_defaults.pause_chat_on_hover);
+        assert_eq!(snap.compact_chat, from_defaults.compact_chat);
+        assert_eq!(
+            snap.auto_expand_activity_cards,
+            from_defaults.auto_expand_activity_cards
+        );
+        assert_eq!(snap.link_preview_mode, from_defaults.link_preview_mode);
+        assert_eq!(
+            snap.streamer_hide_thumbnails,
+            from_defaults.streamer_hide_thumbnails
+        );
+        assert_eq!(
+            snap.show_7tv_emote_notices,
+            from_defaults.show_7tv_emote_notices
+        );
     }
 }

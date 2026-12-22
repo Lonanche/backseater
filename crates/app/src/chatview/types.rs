@@ -736,3 +736,88 @@ impl Render for PanelDivider {
         gpui::Empty
     }
 }
+
+/// Grouped transient overlay / popover state owned by [`ChatView`].
+/// (`filter_popup` remains directly on `ChatView` for sibling-module access.)
+#[derive(Default)]
+pub(super) struct PopupState {
+    /// The open emote-info popup, if any. Opened by clicking an emote in chat;
+    /// closed by clicking anywhere outside it.
+    pub(super) emote_popup: Option<EmotePopup>,
+    /// The link whose hover preview tooltip is armed/showing, if any.
+    pub(super) link_preview: Option<LinkPreviewHover>,
+    /// Generation guard so stale show/hide timers no-op.
+    pub(super) link_preview_gen: u64,
+    /// The right-click message menu, while open.
+    pub(super) row_menu: Option<RowMenu>,
+}
+
+/// Grouped layout-divider drag state owned by [`ChatView`].
+pub(super) struct LayoutDragState {
+    /// Active divider drag, if any.
+    pub(super) active: Option<LayoutDrag>,
+    /// Whether a divider drag mutated shares not yet emitted via [`LayoutChanged`].
+    pub(super) dirty: bool,
+    /// Debounced [`LayoutChanged`] emitter task.
+    pub(super) emit_task: Option<gpui::Task<()>>,
+    /// The layout grid's last-prepainted bounds (written by a measuring `canvas`),
+    /// converting pointer deltas into share fractions.
+    pub(super) grid_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
+}
+
+impl Default for LayoutDragState {
+    fn default() -> Self {
+        Self {
+            active: None,
+            dirty: false,
+            emit_task: None,
+            grid_bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
+        }
+    }
+}
+
+/// Grouped reply-thread panel + scroll + reconstruction cache owned by [`ChatView`].
+/// (`replying_to`, `scroll_to_newest`, and `scroll_to_newest_attempts` remain
+/// directly on `ChatView` for sibling-module access.)
+pub(super) struct ThreadState {
+    /// Open thread panel anchored above the clicked "replying to" line, if any.
+    pub(super) panel: Option<ThreadPanel>,
+    /// Memoized last reconstructed thread keyed by `(seed_id, rows_generation)`.
+    pub(super) cache: std::cell::RefCell<Option<(String, u64, Option<crate::thread::Thread>)>>,
+    /// Scroll position of the thread panel's message list.
+    pub(super) panel_scroll: gpui::ScrollHandle,
+    /// Scroll position of the reply bar's thread chain.
+    pub(super) reply_chain_scroll: gpui::ScrollHandle,
+}
+
+impl Default for ThreadState {
+    fn default() -> Self {
+        Self {
+            panel: None,
+            cache: std::cell::RefCell::new(None),
+            panel_scroll: gpui::ScrollHandle::new(),
+            reply_chain_scroll: gpui::ScrollHandle::new(),
+        }
+    }
+}
+
+/// Grouped mention-jump flash & aged-out notice state owned by [`ChatView`].
+#[derive(Default)]
+pub(super) struct JumpFlashState {
+    /// Message row briefly flashed after jumping to it.
+    pub(super) target: Option<FlashTarget>,
+    /// Coalescing flag so only one flash/note fade timer is pending at a time.
+    pub(super) tick_pending: bool,
+    /// Transient note shown when a jumped-to message has aged out of the buffer.
+    pub(super) note: Option<(SharedString, std::time::Instant)>,
+}
+
+/// Grouped child-window slots owned exclusively by `chatview/{card,search_view}.rs`.
+/// (`viewer_list` and `stream_tools` remain directly on `ChatView` for
+/// sibling-module access.)
+#[derive(Default)]
+pub(super) struct OwnedChildWindows {
+    pub(super) usercard:
+        crate::child_window::ChildWindowSlot<super::card::UserCardView, crate::usercard::UserCard>,
+    pub(super) search: crate::child_window::ChildWindowSlot<super::search_view::SearchView>,
+}

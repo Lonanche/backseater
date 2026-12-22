@@ -7,64 +7,23 @@
 //! `re:<regex>`, or `user:[platform/]<name>` to hide everything a user sends
 //! (optionally on one platform only).
 
-use crate::message::Message;
-use crate::term_rules::TermRules;
-
-/// A compiled set of ignore rules. Cheap to clone (regexes are `Arc`-backed
-/// internally); rebuild it when the settings list changes.
-#[derive(Clone, Default)]
-pub struct IgnoreList(TermRules);
-
-impl IgnoreList {
-    /// Builds the list from raw settings entries. Blank entries, invalid
-    /// regexes, and malformed user rules are skipped (so a typo can't crash or
-    /// silently swallow everything).
-    pub fn new(entries: impl IntoIterator<Item = String>) -> Self {
-        Self(TermRules::new(entries))
-    }
-
-    /// Whether the message matches any ignore rule — its text against the
-    /// phrase/regex rules, or its author against the `user:` rules — so it
-    /// should be hidden.
-    pub fn matches_message(&self, msg: &Message) -> bool {
-        self.0.matches_message(msg)
-    }
-
-    /// Whether the list has no rules (so the UI can skip building/applying it).
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
+crate::term_rules::define_term_rule_list! {
+    /// A compiled set of ignore rules. Cheap to clone (regexes are `Arc`-backed
+    /// internally); rebuild it when the settings list changes.
+    pub struct IgnoreList;
+    new_doc = "Builds the list from raw settings entries. Blank entries, invalid \
+        regexes, and malformed user rules are skipped (so a typo can't crash or \
+        silently swallow everything).";
+    match_doc = "Whether the message matches any ignore rule — its text against the \
+        phrase/regex rules, or its author against the `user:` rules — so it \
+        should be hidden.";
 }
 
 #[cfg(test)]
 mod tests {
     use super::IgnoreList;
-    use crate::message::{Author, Message, Platform};
-
-    fn msg(platform: Platform, login: &str, text: &str) -> Message {
-        Message {
-            id: String::new(),
-            platform,
-            channel: String::new(),
-            timestamp: chrono::Utc::now(),
-            author: Author {
-                login: login.into(),
-                display_name: login.into(),
-                ..Default::default()
-            },
-            elements: Vec::new(),
-            raw_text: text.into(),
-            reply: None,
-            first_message: false,
-            highlighted: false,
-            historical: false,
-            is_action: false,
-            returning_chatter: false,
-            effect: None,
-            reward_id: None,
-            source: None,
-        }
-    }
+    use crate::message::Platform;
+    use crate::term_rules::test_message as msg;
 
     #[test]
     fn matches_message_on_text_or_author() {

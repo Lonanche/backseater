@@ -317,6 +317,17 @@ pub const COMMANDS: &[CommandDef] = &[
         implicit_target: None,
     },
     CommandDef {
+        name: "monitor",
+        twitch_scopes: SCOPE_SUSPICIOUS,
+        aliases: &[],
+        usage: "/monitor <user>",
+        description: "Mark a user as a monitored suspicious user",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
+    },
+    CommandDef {
         name: "pin",
         twitch_scopes: &["user:write:chat", "moderator:manage:chat_messages"],
         aliases: &[],
@@ -337,6 +348,17 @@ pub const COMMANDS: &[CommandDef] = &[
         broadcaster_only: true,
         mod_only: true,
         implicit_target: None,
+    },
+    CommandDef {
+        name: "restrict",
+        twitch_scopes: SCOPE_SUSPICIOUS,
+        aliases: &[],
+        usage: "/restrict <user>",
+        description: "Restrict a suspicious user (their messages are held for mod review)",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
         name: "shoutout",
@@ -482,6 +504,17 @@ pub const COMMANDS: &[CommandDef] = &[
         implicit_target: Some(ImplicitTarget::User),
     },
     CommandDef {
+        name: "unmonitor",
+        twitch_scopes: SCOPE_SUSPICIOUS,
+        aliases: &["unrestrict"],
+        usage: "/unmonitor <user>",
+        description: "Remove a user's suspicious-user treatment",
+        platforms: TWITCH,
+        broadcaster_only: false,
+        mod_only: true,
+        implicit_target: Some(ImplicitTarget::User),
+    },
+    CommandDef {
         name: "unpin",
         twitch_scopes: SCOPE_CHAT_MESSAGES,
         aliases: &[],
@@ -565,39 +598,6 @@ pub const COMMANDS: &[CommandDef] = &[
         aliases: &[],
         usage: "/warn <user> <reason>",
         description: "Warn a user (they must acknowledge it)",
-        platforms: TWITCH,
-        broadcaster_only: false,
-        mod_only: true,
-        implicit_target: Some(ImplicitTarget::User),
-    },
-    CommandDef {
-        name: "monitor",
-        twitch_scopes: SCOPE_SUSPICIOUS,
-        aliases: &[],
-        usage: "/monitor <user>",
-        description: "Mark a user as a monitored suspicious user",
-        platforms: TWITCH,
-        broadcaster_only: false,
-        mod_only: true,
-        implicit_target: Some(ImplicitTarget::User),
-    },
-    CommandDef {
-        name: "restrict",
-        twitch_scopes: SCOPE_SUSPICIOUS,
-        aliases: &[],
-        usage: "/restrict <user>",
-        description: "Restrict a suspicious user (their messages are held for mod review)",
-        platforms: TWITCH,
-        broadcaster_only: false,
-        mod_only: true,
-        implicit_target: Some(ImplicitTarget::User),
-    },
-    CommandDef {
-        name: "unmonitor",
-        twitch_scopes: SCOPE_SUSPICIOUS,
-        aliases: &["unrestrict"],
-        usage: "/unmonitor <user>",
-        description: "Remove a user's suspicious-user treatment",
         platforms: TWITCH,
         broadcaster_only: false,
         mod_only: true,
@@ -821,6 +821,18 @@ fn substitute_placeholders(input: &str, user: &str, msg_id: Option<&str>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_are_sorted_alphabetically() {
+        for pair in COMMANDS.windows(2) {
+            assert!(
+                pair[0].name < pair[1].name,
+                "COMMANDS out of alphabetical order: {:?} before {:?}",
+                pair[0].name,
+                pair[1].name
+            );
+        }
+    }
 
     #[test]
     fn implicit_target_follows_the_usage_shape() {

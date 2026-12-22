@@ -44,7 +44,7 @@ impl ChatView {
         // message (chat order) with older ones scrollable above. A *fresh* scroll
         // handle each open starts with zero bounds, so `open_at_bottom`'s
         // laid-out check isn't fooled by a previous open's stale bounds.
-        self.reply_chain_scroll = gpui::ScrollHandle::new();
+        self.thread.reply_chain_scroll = gpui::ScrollHandle::new();
         self.scroll_to_newest.reply_chain = true;
         self.scroll_to_newest_attempts[1] = 0;
         self.input.update(cx, |this, cx| this.focus(window, cx));
@@ -60,14 +60,14 @@ impl ChatView {
         anchor: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.thread_panel = Some(ThreadPanel {
+        self.thread.panel = Some(ThreadPanel {
             seed_id: msg_id.to_string(),
             anchor,
         });
         // Open at the newest message, older ones scrollable above. A *fresh*
         // scroll handle each open starts with zero bounds, so `open_at_bottom`'s
         // laid-out check isn't fooled by a previous open's stale bounds.
-        self.thread_scroll = gpui::ScrollHandle::new();
+        self.thread.panel_scroll = gpui::ScrollHandle::new();
         self.scroll_to_newest.panel = true;
         self.scroll_to_newest_attempts[0] = 0;
         cx.notify();
@@ -75,7 +75,7 @@ impl ChatView {
 
     /// Closes the thread panel.
     pub(super) fn close_thread_panel(&mut self, cx: &mut Context<Self>) {
-        self.thread_panel = None;
+        self.thread.panel = None;
         self.scroll_to_newest.panel = false;
         self.scroll_to_newest_attempts[0] = 0;
         cx.notify();
@@ -359,7 +359,7 @@ impl ChatView {
                 })
                 .collect();
             // Open the chain at the newest message, older ones scrollable above.
-            let scroll = self.reply_chain_scroll.clone();
+            let scroll = self.thread.reply_chain_scroll.clone();
             self.open_at_bottom(ScrollTarget::ReplyChain, &scroll, cx);
             let count = thread.len();
             let body = v_flex()
@@ -439,7 +439,7 @@ impl ChatView {
         let generation = model.rows_generation();
         // Serve from cache when the seed + buffer are unchanged (including
         // cached `None` so an aged-out seed doesn't rescan all rows per frame).
-        if let Some((cached_seed, cached_gen, thread)) = self.thread_cache.borrow().as_ref()
+        if let Some((cached_seed, cached_gen, thread)) = self.thread.cache.borrow().as_ref()
             && cached_seed == seed_id
             && *cached_gen == generation
         {
@@ -450,7 +450,7 @@ impl ChatView {
             _ => None,
         });
         let thread = crate::thread::reconstruct(messages, seed_id);
-        *self.thread_cache.borrow_mut() = Some((seed_id.to_string(), generation, thread.clone()));
+        *self.thread.cache.borrow_mut() = Some((seed_id.to_string(), generation, thread.clone()));
         thread
     }
 
@@ -468,7 +468,8 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let (seed_id, anchor) = self
-            .thread_panel
+            .thread
+            .panel
             .as_ref()
             .map(|t| (t.seed_id.clone(), t.anchor))?;
         let thread = self.build_thread(&seed_id, cx)?;
@@ -597,6 +598,7 @@ impl ChatView {
         const GAP: f32 = 8.;
         let card = v_flex()
             .id("thread-panel")
+            .debug_selector(|| "thread-panel-card".to_string())
             .w(px(CARD_W))
             .h(px(CARD_H))
             .bg(cx.theme().popover)
@@ -614,65 +616,35 @@ impl ChatView {
                     .min_h_0()
                     .py_1()
                     .overflow_y_scroll()
-                    .track_scroll(&self.thread_scroll)
+                    .track_scroll(&self.thread.panel_scroll)
                     .children(rows),
             );
 
         // Open at the newest message: snap to the bottom on the first render(s)
         // after opening, until the list has laid out and the scroll takes (a
         // just-built list reports max_offset 0 for a frame).
-        let scroll = self.thread_scroll.clone();
+        let scroll = self.thread.panel_scroll.clone();
         self.open_at_bottom(ScrollTarget::Panel, &scroll, cx);
 
         // Place the card above the clicked line (its bottom GAP px above the
         // click), flipping below only when it won't fit; clamp to the viewport.
-        // Positioned in exact window coordinates via `gpui::anchored()`.
-        let viewport = window.viewport_size();
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let ax = f32::from(anchor.x);
-        let ay = f32::from(anchor.y);
-        // Center horizontally on the click, clamped into the viewport.
-        let x = (ax - CARD_W / 2.).min(vw - CARD_W - 8.).max(8.);
-        // The click sits mid-line; the line is ~one chat line tall.
-        let half_line = self.font_size * 0.9;
-        let line_top = ay - half_line;
-        let line_bottom = ay + half_line;
-        let top = if line_top - GAP - CARD_H >= 8. {
-            line_top - GAP - CARD_H
-        } else {
-            (line_bottom + GAP).min(vh - CARD_H - 8.).max(8.)
-        };
+        let pos = flip_above_or_below(
+            anchor,
+            window.viewport_size(),
+            CARD_W,
+            CARD_H,
+            self.font_size * 0.9,
+            GAP,
+            8.,
+        );
 
-        // A full-window transparent layer catches an outside click to dismiss; the
-        // card sits on top (its own clicks occluded so they don't dismiss).
-        let layer = div()
-            .id("thread-backdrop")
-            .absolute()
-            .inset_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.close_thread_panel(cx)),
-            )
-            .child(
-                gpui::anchored()
-                    .position(gpui::point(px(x), px(top)))
-                    .child(
-                        div()
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {})
-                            .child(card),
-                    ),
-            );
-
-        Some(
-            gpui::deferred(
-                gpui::image_cache(self.image_cache.clone())
-                    .absolute()
-                    .inset_0()
-                    .child(layer),
-            )
-            .into_any_element(),
-        )
+        Some(anchored_overlay(
+            "thread-backdrop",
+            pos,
+            None,
+            Some(self.image_cache.clone()),
+            cx.listener(|this, _, _, cx| this.close_thread_panel(cx)),
+            card,
+        ))
     }
 }

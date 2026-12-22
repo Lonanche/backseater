@@ -7,7 +7,8 @@ use gpui_component::input::{Input, InputState};
 use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 
 use super::ChatView;
-use super::activity::inline_option_bar;
+use super::activity::{poll_card_body, prediction_card_body};
+use super::bars::duration_chip;
 use crate::channel_store::{ChannelEvent, ChannelModel};
 use crate::child_window;
 use crate::controller::Controller;
@@ -302,30 +303,6 @@ impl StreamToolsView {
         let mut col = v_flex().gap_4().w_full();
         if let Some(poll) = active_poll {
             let total: u64 = poll.choices.iter().map(|c| c.votes).sum();
-            let pid_end = poll.id.clone();
-            let pid_arch = poll.id.clone();
-            let choices_ui: Vec<_> = poll
-                .choices
-                .iter()
-                .map(|c| {
-                    let ratio = if total > 0 {
-                        c.votes as f32 / total as f32
-                    } else {
-                        0.0
-                    };
-                    let pct = (ratio * 100.0).round();
-                    inline_option_bar(
-                        ratio,
-                        cx.theme().primary,
-                        false,
-                        c.title.clone(),
-                        format!("{pct:.0}% · {}", c.votes),
-                        None,
-                        cx,
-                    )
-                })
-                .collect();
-
             col = col.child(
                 v_flex().gap_2().child(section_title("Live Poll")).child(
                     setting_card()
@@ -339,42 +316,27 @@ impl StreamToolsView {
                                     div()
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child(SharedString::from(poll.title)),
+                                        .child(SharedString::from(poll.title.clone())),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(SharedString::from(format!("{total} votes"))),
+                                        .child(SharedString::from(format!(
+                                            "{total} {}",
+                                            bks_core::plural(total, "vote", "votes")
+                                        ))),
                                 ),
                         )
-                        .children(choices_ui)
-                        .child(
-                            h_flex()
-                                .justify_end()
-                                .gap_2()
-                                .pt_1()
-                                .child(
-                                    Button::new("st-end-poll")
-                                        .label("End Poll")
-                                        .outline()
-                                        .xsmall()
-                                        .compact()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.controller.end_poll(pid_end.clone(), false);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("st-arch-poll")
-                                        .label("Archive")
-                                        .ghost()
-                                        .xsmall()
-                                        .compact()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            this.controller.end_poll(pid_arch.clone(), true);
-                                        })),
-                                ),
-                        ),
+                        .child(poll_card_body(
+                            &poll,
+                            &self.controller,
+                            "st-poll",
+                            true,
+                            None,
+                            false,
+                            cx,
+                        )),
                 ),
             );
         }
@@ -384,12 +346,12 @@ impl StreamToolsView {
         for secs in durations {
             let selected = self.poll_duration == secs;
             dur_row = dur_row.child(
-                duration_chip(("st-poll-dur", secs), secs, selected, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                duration_chip(("st-poll-dur", secs), format!("{secs}s"), selected, cx).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.poll_duration = secs;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             );
         }
 
@@ -495,76 +457,6 @@ impl StreamToolsView {
         let mut col = v_flex().gap_4().w_full();
         if let Some(pred) = active_pred {
             let total_pts: u64 = pred.outcomes.iter().map(|o| o.channel_points).sum();
-            let pid_lock = pred.id.clone();
-            let pid_cancel = pred.id.clone();
-            let outcomes_ui: Vec<_> = pred
-                .outcomes
-                .iter()
-                .enumerate()
-                .map(|(ix, o)| {
-                    let color_hex = match o.color.as_str() {
-                        "PINK" => 0xF5009B,
-                        "BLUE" => 0x387AFF,
-                        _ if ix % 2 == 0 => 0x387AFF,
-                        _ => 0xF5009B,
-                    };
-                    let fill: gpui::Hsla = gpui::rgb(color_hex).into();
-                    let ratio = if total_pts > 0 {
-                        o.channel_points as f32 / total_pts as f32
-                    } else {
-                        0.0
-                    };
-                    inline_option_bar(
-                        ratio,
-                        fill,
-                        false,
-                        o.title.clone(),
-                        format!("{} pts · {} users", o.channel_points, o.users),
-                        Some(fill),
-                        cx,
-                    )
-                })
-                .collect();
-
-            let mut actions = h_flex().justify_end().gap_1p5().flex_wrap().pt_1();
-            if pred.status == PredictionStatus::Active {
-                actions = actions.child(
-                    Button::new("st-lock-pred")
-                        .label("Lock Submissions")
-                        .outline()
-                        .xsmall()
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.controller.lock_prediction(pid_lock.clone());
-                        })),
-                );
-            } else {
-                for (ix, o) in pred.outcomes.iter().enumerate() {
-                    let pid = pred.id.clone();
-                    let oid = o.id.clone();
-                    actions = actions.child(
-                        Button::new(("st-win-pred", ix))
-                            .label(format!("Winner: {}", o.title))
-                            .outline()
-                            .xsmall()
-                            .compact()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.controller.resolve_prediction(pid.clone(), oid.clone());
-                            })),
-                    );
-                }
-            }
-            actions = actions.child(
-                Button::new("st-cancel-pred")
-                    .label("Refund")
-                    .danger()
-                    .xsmall()
-                    .compact()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.controller.cancel_prediction(pid_cancel.clone());
-                    })),
-            );
-
             col = col.child(
                 v_flex()
                     .gap_2()
@@ -585,7 +477,7 @@ impl StreamToolsView {
                                         div()
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .child(SharedString::from(pred.title)),
+                                            .child(SharedString::from(pred.title.clone())),
                                     )
                                     .child(
                                         div()
@@ -594,8 +486,15 @@ impl StreamToolsView {
                                             .child(SharedString::from(format!("{total_pts} pts"))),
                                     ),
                             )
-                            .children(outcomes_ui)
-                            .child(actions),
+                            .child(prediction_card_body(
+                                &pred,
+                                &self.controller,
+                                "st-pred",
+                                true,
+                                None,
+                                false,
+                                cx,
+                            )),
                     ),
             );
         }
@@ -605,12 +504,12 @@ impl StreamToolsView {
         for secs in windows {
             let selected = self.pred_window == secs;
             win_row = win_row.child(
-                duration_chip(("st-pred-win", secs), secs, selected, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                duration_chip(("st-pred-win", secs), format!("{secs}s"), selected, cx).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         this.pred_window = secs;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             );
         }
 
@@ -914,29 +813,6 @@ impl Render for StreamToolsView {
         .bg(gpui::rgb(render::panel_bg()))
         .text_color(cx.theme().foreground)
     }
-}
-
-fn duration_chip(
-    id: (&'static str, u32),
-    secs: u32,
-    selected: bool,
-    cx: &gpui::App,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px_2()
-        .py_0p5()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .text_size(px(12.))
-        .cursor_pointer()
-        .when(selected, |d| {
-            d.bg(cx.theme().accent)
-                .text_color(cx.theme().accent_foreground)
-        })
-        .hover(|d| d.bg(cx.theme().accent.opacity(0.7)))
-        .child(SharedString::from(format!("{secs}s")))
 }
 
 impl ChatView {

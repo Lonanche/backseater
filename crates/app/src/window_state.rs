@@ -3,18 +3,18 @@
 //! `<config>/backseater/windows.json`).
 //!
 //! Observers ([`main_changed`] / [`child_changed`]) record every move/resize
-//! into a process-wide snapshot; disk writes are debounced (a drag fires a
-//! burst of bounds events) and [`flush`]ed when a window closes so nothing is
-//! lost to an in-flight debounce at quit. Saved bounds whose center is no
-//! longer on any connected display are ignored at open (monitor unplugged) —
-//! the window falls back to its default placement.
+//! into a process-wide snapshot; disk writes are debounced via a single
+//! replaceable GPUI [`Task`] (a drag fires a burst of bounds events) and routed
+//! through [`crate::storage::save_async`], then [`flush`]ed when a window closes
+//! so nothing is lost to an in-flight debounce at quit. Saved bounds whose
+//! center is no longer on any connected display are ignored at open (monitor
+//! unplugged) — the window falls back to its default placement.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use gpui::{App, Bounds, Pixels, Point, Size, WindowBounds, WindowOptions, px};
+use gpui::{App, Bounds, Global, Pixels, Point, Size, Task, WindowBounds, WindowOptions, px};
 use gpui_component::TitleBar;
 use serde::{Deserialize, Serialize};
 
@@ -77,30 +77,46 @@ struct WindowStates {
     children: HashMap<String, SavedBounds>,
 }
 
-static STATE: OnceLock<Mutex<WindowStates>> = OnceLock::new();
-/// Bumped per change; a debounced save task only writes if it's still the
-/// latest, so a burst schedules many tasks but lands one write.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Highest [`GENERATION`] confirmed written to disk under [`SAVE_LOCK`].
-static PERSISTED_GEN: AtomicU64 = AtomicU64::new(0);
+struct WindowStateStore {
+    states: WindowStates,
+    dirty: bool,
+}
 
-fn state() -> &'static Mutex<WindowStates> {
-    STATE.get_or_init(|| {
-        Mutex::new(
-            crate::storage::load(STORE_NAME)
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-        )
-    })
+static STATE: OnceLock<Mutex<WindowStateStore>> = OnceLock::new();
+
+#[derive(Default)]
+struct DebouncedSaveSlot {
+    task: Option<Task<()>>,
+}
+
+impl Global for DebouncedSaveSlot {}
+
+fn lock_state() -> MutexGuard<'static, WindowStateStore> {
+    STATE
+        .get_or_init(|| {
+            let states = match crate::storage::load::<WindowStates>(STORE_NAME) {
+                Ok(Some(states)) => states,
+                Ok(None) => WindowStates::default(),
+                Err(err) => {
+                    tracing::warn!("failed to load window bounds (using defaults): {err:#}");
+                    WindowStates::default()
+                }
+            };
+            Mutex::new(WindowStateStore {
+                states,
+                dirty: false,
+            })
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// `WindowOptions` for opening the main window: the saved bounds (and maximized
 /// state) when they're still on a connected display, else the defaults.
 pub fn main_window_options(cx: &mut App) -> WindowOptions {
     let (saved, maximized) = {
-        let s = state().lock().unwrap();
-        (s.main, s.main_maximized)
+        let s = lock_state();
+        (s.states.main, s.states.main_maximized)
     };
     // Transparent OS caption + a min size: the kit `TitleBar` draws our own
     // caption (login status + gear), and on Windows still hands the min/max/close
@@ -133,7 +149,7 @@ pub fn main_window_options(cx: &mut App) -> WindowOptions {
 /// The saved rect for the child window `key`, if it's still on a connected
 /// display.
 pub fn child_bounds(key: &str, cx: &App) -> Option<Bounds<Pixels>> {
-    let saved = *state().lock().unwrap().children.get(key)?;
+    let saved = *lock_state().states.children.get(key)?;
     Some(saved.to_bounds()).filter(|b| on_screen(b, cx))
 }
 
@@ -156,12 +172,13 @@ pub fn main_changed(wb: WindowBounds, cx: &mut App) {
     };
     let saved = SavedBounds::from(bounds);
     {
-        let mut s = state().lock().unwrap();
-        if s.main == Some(saved) && s.main_maximized == maximized {
+        let mut s = lock_state();
+        if s.states.main == Some(saved) && s.states.main_maximized == maximized {
             return;
         }
-        s.main = Some(saved);
-        s.main_maximized = maximized;
+        s.states.main = Some(saved);
+        s.states.main_maximized = maximized;
+        s.dirty = true;
     }
     save_soon(cx);
 }
@@ -170,63 +187,88 @@ pub fn main_changed(wb: WindowBounds, cx: &mut App) {
 pub fn child_changed(key: &'static str, bounds: Bounds<Pixels>, cx: &mut App) {
     let saved = SavedBounds::from(bounds);
     {
-        let mut s = state().lock().unwrap();
-        if s.children.get(key) == Some(&saved) {
+        let mut s = lock_state();
+        if s.states.children.get(key) == Some(&saved) {
             return;
         }
-        s.children.insert(key.to_string(), saved);
+        s.states.children.insert(key.to_string(), saved);
+        s.dirty = true;
     }
     save_soon(cx);
 }
 
-/// Serializes disk writes so a debounced background save never races `flush()` on quit.
-static SAVE_LOCK: Mutex<()> = Mutex::new(());
-
-fn save_soon(cx: &mut App) {
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-    cx.spawn(async move |cx| {
-        cx.background_executor().timer(SAVE_DEBOUNCE).await;
-        if GENERATION.load(Ordering::Acquire) == generation
-            && PERSISTED_GEN.load(Ordering::Acquire) < generation
-        {
-            cx.background_executor()
-                .spawn(async move {
-                    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                    // Abort if a newer move/flush landed while waiting for SAVE_LOCK.
-                    if GENERATION.load(Ordering::Acquire) != generation
-                        || PERSISTED_GEN.load(Ordering::Acquire) >= generation
-                    {
-                        return;
-                    }
-                    let snapshot = state().lock().unwrap().clone();
-                    match crate::storage::save_sync(STORE_NAME, &snapshot) {
-                        Ok(()) => PERSISTED_GEN.store(generation, Ordering::Release),
-                        Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
-                    }
-                })
-                .await;
+fn enqueue_if_dirty() {
+    let snapshot = {
+        let mut s = lock_state();
+        if !s.dirty {
+            return;
         }
-    })
-    .detach();
+        s.dirty = false;
+        s.states.clone()
+    };
+    if let Err(err) = crate::storage::save_async(STORE_NAME, &snapshot) {
+        tracing::warn!("failed to save window bounds: {err:#}");
+        lock_state().dirty = true;
+    }
 }
 
-/// Writes the snapshot to disk now if anything changed since the last completed
-/// write, waiting under [`SAVE_LOCK`] for any in-flight background save first.
-/// Called on every window close so a close (or the quit it triggers) can't
-/// outrun the debounce.
+fn save_soon(cx: &mut App) {
+    // Replace any pending debounce task so a continuous drag keeps at most one
+    // timer alive instead of detaching a new 750ms task per pixel.
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(SAVE_DEBOUNCE).await;
+        cx.update(|cx| {
+            if cx.has_global::<DebouncedSaveSlot>() {
+                cx.global_mut::<DebouncedSaveSlot>().task = None;
+            }
+        });
+        enqueue_if_dirty();
+    });
+    if !cx.has_global::<DebouncedSaveSlot>() {
+        cx.set_global(DebouncedSaveSlot::default());
+    }
+    cx.global_mut::<DebouncedSaveSlot>().task = Some(task);
+}
+
+/// Enqueues the latest snapshot immediately if anything changed since the last
+/// queued write, bypassing the debounce timer. Called on every window close (and
+/// before restart) ahead of [`crate::storage::flush_all`] so a close or quit
+/// can't outrun the debounce.
 pub fn flush() {
-    let target = GENERATION.load(Ordering::Acquire);
-    if PERSISTED_GEN.load(Ordering::Acquire) >= target {
-        return;
+    enqueue_if_dirty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_bounds_round_trip_preserves_geometry() {
+        let orig = Bounds {
+            origin: Point {
+                x: px(120.5),
+                y: px(-40.0),
+            },
+            size: Size {
+                width: px(1280.0),
+                height: px(720.0),
+            },
+        };
+        let saved = SavedBounds::from(orig);
+        assert_eq!(saved.to_bounds(), orig);
     }
-    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let latest = GENERATION.load(Ordering::Acquire);
-    if PERSISTED_GEN.load(Ordering::Acquire) >= latest {
-        return;
-    }
-    let snapshot = state().lock().unwrap().clone();
-    match crate::storage::save_sync(STORE_NAME, &snapshot) {
-        Ok(()) => PERSISTED_GEN.store(latest, Ordering::Release),
-        Err(err) => tracing::warn!("failed to save window bounds: {err:#}"),
+
+    #[gpui::test]
+    fn save_soon_replaces_single_debounce_task(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            save_soon(cx);
+            assert!(cx.global::<DebouncedSaveSlot>().task.is_some());
+            // Calling again replaces the previous task rather than accumulating detached tasks.
+            save_soon(cx);
+            assert!(cx.global::<DebouncedSaveSlot>().task.is_some());
+            // Cancelling the slot leaves no pending task.
+            cx.global_mut::<DebouncedSaveSlot>().task = None;
+            assert!(cx.global::<DebouncedSaveSlot>().task.is_none());
+        });
     }
 }

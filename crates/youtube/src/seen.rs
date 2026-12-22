@@ -6,10 +6,7 @@
 //!   differ from InnerTube's — a delete re-finds the message in
 //!   `liveChatMessages.list` by author + time;
 //! - chatter login → channel id (bans key on the `UC…` id), and each author's
-//!   moderator/owner role (the app's YouTube mod-status signal);
-//! - which sources currently read chat from the official API (the InnerTube
-//!   reader then keeps polling for live status and viewers but shows no chat),
-//!   and the newest chat line InnerTube showed (where the official feed picks up).
+//!   moderator/owner role (the app's YouTube mod-status signal).
 //!
 //! Bounded: the oldest messages fall out past [`MAX_MESSAGES`].
 
@@ -28,8 +25,6 @@ pub struct SeenMessage {
     pub author_channel_id: String,
     pub timestamp: DateTime<Utc>,
     pub text: String,
-    /// Came from the official API, so its id is the Data API's own.
-    pub official: bool,
 }
 
 /// A chat author's standing in one channel's chat.
@@ -48,8 +43,6 @@ struct Seen {
     names: BoundedMap<String, String>,
     /// Keyed by (source, author channel id): a mod in one chat isn't in another.
     roles: BoundedMap<(String, String), AuthorRoles>,
-    official_chat: BoundedMap<String, ()>,
-    last_chat: BoundedMap<String, DateTime<Utc>>,
 }
 
 impl Default for Seen {
@@ -66,49 +59,21 @@ impl Seen {
             logins: HashMap::new(),
             names: BoundedMap::new(max_messages),
             roles: BoundedMap::new(max_messages),
-            official_chat: BoundedMap::new(max_channels),
-            last_chat: BoundedMap::new(max_channels),
         }
     }
 
     fn set_live_video(&mut self, source: &str, video_id: Option<&str>) {
         match video_id {
             Some(id) => {
-                let (_, evicted) = self
-                    .live_videos
-                    .insert_returning_evicted(source.to_string(), id.to_string());
-                if let Some((old_source, _)) = evicted {
-                    self.official_chat.remove(&old_source);
-                    self.last_chat.remove(&old_source);
-                }
+                self.live_videos.insert(source.to_string(), id.to_string());
             }
             None => {
                 self.live_videos.remove(source);
-                self.official_chat.remove(source);
-                self.last_chat.remove(source);
             }
         }
     }
 
-    fn set_official_chat(&mut self, source: &str, on: bool) {
-        if on {
-            self.official_chat.insert(source.to_string(), ());
-        } else {
-            self.official_chat.remove(source);
-        }
-    }
-
-    fn note_shown(&mut self, source: &str, at: DateTime<Utc>) {
-        if let Some(existing) = self.last_chat.get_mut(source) {
-            if at > *existing {
-                *existing = at;
-            }
-        } else {
-            self.last_chat.insert(source.to_string(), at);
-        }
-    }
-
-    fn insert(&mut self, msg: &bks_core::Message, roles: AuthorRoles, official: bool) {
+    fn insert(&mut self, msg: &bks_core::Message, roles: AuthorRoles) {
         if msg.id.is_empty() || msg.author.user_id.is_empty() {
             return;
         }
@@ -137,7 +102,6 @@ impl Seen {
             author_channel_id: msg.author.user_id.clone(),
             timestamp: msg.timestamp,
             text: msg.raw_text.clone(),
-            official,
         };
         self.messages.insert(msg.id.clone(), entry);
     }
@@ -158,32 +122,8 @@ pub fn live_video(source: &str) -> Option<String> {
     lock_seen().live_videos.get(source).cloned()
 }
 
-/// Turns official-API chat on or off for `source`; while on, the InnerTube
-/// reader stops emitting chat items.
-pub fn set_official_chat(source: &str, on: bool) {
-    lock_seen().set_official_chat(source, on);
-}
-
-pub(crate) fn official_chat(source: &str) -> bool {
-    lock_seen().official_chat.contains_key(source)
-}
-
-/// The publish time of the newest chat line the InnerTube reader showed for
-/// `source` (the official feed drops anything at or before it).
-pub fn last_chat_time(source: &str) -> Option<DateTime<Utc>> {
-    lock_seen().last_chat.get(source).copied()
-}
-
-pub(crate) fn note_shown(source: &str, at: DateTime<Utc>) {
-    lock_seen().note_shown(source, at);
-}
-
 pub(crate) fn record(msg: &bks_core::Message, roles: AuthorRoles) {
-    lock_seen().insert(msg, roles, false);
-}
-
-pub(crate) fn record_official(msg: &bks_core::Message, roles: AuthorRoles) {
-    lock_seen().insert(msg, roles, true);
+    lock_seen().insert(msg, roles);
 }
 
 pub fn message(id: &str) -> Option<SeenMessage> {
@@ -269,18 +209,12 @@ mod tests {
                 moderator: true,
                 owner: false,
             },
-            false,
         );
-        seen.insert(
-            &make_msg("m2", "c1", "UC2", "Bob"),
-            AuthorRoles::default(),
-            false,
-        );
+        seen.insert(&make_msg("m2", "c1", "UC2", "Bob"), AuthorRoles::default());
         // Rename Alice -> AliceNew before eviction; old login must be removed.
         seen.insert(
             &make_msg("m2b", "c1", "UC1", "AliceNew"),
             AuthorRoles::default(),
-            false,
         );
         assert_eq!(seen.logins.get("alice"), None);
         assert_eq!(seen.logins.get("alicenew").map(String::as_str), Some("UC1"));
@@ -289,7 +223,6 @@ mod tests {
         seen.insert(
             &make_msg("m3", "c1", "UC3", "Carol"),
             AuthorRoles::default(),
-            false,
         );
         assert_eq!(seen.names.len(), 2);
         assert_eq!(seen.names.get("UC1"), None);
@@ -300,39 +233,25 @@ mod tests {
         assert!(seen.messages.get("m1").is_none());
         assert_eq!(seen.roles.len(), 2);
 
-        // Channel maps are capped at max_channels=2.
-        let t1 = Utc::now();
-        seen.set_official_chat("ch1", true);
-        seen.set_official_chat("ch2", true);
-        seen.set_official_chat("ch3", true);
-        assert_eq!(seen.official_chat.len(), 2);
-        assert!(!seen.official_chat.contains_key("ch1"));
-
-        seen.note_shown("ch1", t1);
-        seen.note_shown("ch2", t1);
-        seen.note_shown("ch3", t1);
-        assert_eq!(seen.last_chat.len(), 2);
-        assert!(seen.last_chat.get("ch1").is_none());
+        // Live-video channel map is capped at max_channels=2.
+        seen.set_live_video("ch1", Some("v1"));
+        seen.set_live_video("ch2", Some("v2"));
+        seen.set_live_video("ch3", Some("v3"));
+        assert_eq!(seen.live_videos.len(), 2);
+        assert!(seen.live_videos.get("ch1").is_none());
     }
 
     #[test]
     fn clearing_live_video_cleans_up_channel_state() {
         let mut seen = Seen::with_capacities(16, 16);
-        let now = Utc::now();
         seen.set_live_video("@chan", Some("dQw4w9WgXcQ"));
-        seen.set_official_chat("@chan", true);
-        seen.note_shown("@chan", now);
 
         assert_eq!(
             seen.live_videos.get("@chan").map(String::as_str),
             Some("dQw4w9WgXcQ")
         );
-        assert!(seen.official_chat.contains_key("@chan"));
-        assert_eq!(seen.last_chat.get("@chan"), Some(&now));
 
         seen.set_live_video("@chan", None);
         assert!(seen.live_videos.get("@chan").is_none());
-        assert!(!seen.official_chat.contains_key("@chan"));
-        assert!(seen.last_chat.get("@chan").is_none());
     }
 }

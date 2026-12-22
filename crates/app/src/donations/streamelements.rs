@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use bks_core::Platform;
 use bks_platform::DonationProvider;
+use bks_platform::transport::{KeepaliveAction, WsKeepalive};
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
 use tokio::sync::watch;
@@ -25,7 +26,8 @@ use crate::source_hub::EventSink;
 
 const SE_CHANNELS_ME_URL: &str = "https://api.streamelements.com/kappa/v2/channels/me";
 const SE_ASTRO_WS_URL: &str = "wss://astro.streamelements.com";
-const ASTRO_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const ASTRO_IDLE_PING: Duration = Duration::from_secs(60);
+const ASTRO_PONG_GRACE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChannelIdentity {
@@ -472,13 +474,13 @@ pub(crate) async fn run(
                 reconnect_token: next_tok,
             } => {
                 reconnect_token = next_tok;
+                if started.elapsed() >= Duration::from_secs(30) {
+                    backoff = Duration::from_secs(2);
+                }
                 tracing::warn!(
                     "StreamElements Astro disconnected ({reason}); retrying in {}s",
                     backoff.as_secs()
                 );
-                if started.elapsed() >= Duration::from_secs(30) {
-                    backoff = Duration::from_secs(2);
-                }
                 update_provider_status(
                     &status_tx,
                     DonationProvider::StreamElements,
@@ -534,7 +536,9 @@ async fn run_once(
     let mut sub_ok_count = 0u8;
     let mut sub_err_count = 0u8;
     let mut auth_err: Option<String> = None;
-    let mut idle_deadline = tokio::time::Instant::now() + ASTRO_IDLE_TIMEOUT;
+    let mut keepalive = WsKeepalive::new(ASTRO_IDLE_PING, ASTRO_PONG_GRACE);
+    let keepalive_sleep = keepalive.sleep();
+    tokio::pin!(keepalive_sleep);
 
     loop {
         while let Some(msg) = pending_outgoing.pop_front() {
@@ -553,7 +557,7 @@ async fn run_once(
                 return SessionOutcome::Closed;
             }
             frame = ws.next() => {
-                idle_deadline = tokio::time::Instant::now() + ASTRO_IDLE_TIMEOUT;
+                keepalive.on_activity();
                 let Some(frame) = frame else {
                     return SessionOutcome::Reconnect {
                         reason: "socket closed".into(),
@@ -643,11 +647,18 @@ async fn run_once(
                     }
                 }
             }
-            _ = tokio::time::sleep_until(idle_deadline) => {
-                return SessionOutcome::Reconnect {
-                    reason: "heartbeat timed out".into(),
-                    reconnect_token: next_reconnect_token,
-                };
+            _ = keepalive.wait_pinned(keepalive_sleep.as_mut()) => {
+                match keepalive.on_timeout() {
+                    KeepaliveAction::SendPing => {
+                        pending_outgoing.push_back(WsMessage::Ping(Default::default()));
+                    }
+                    KeepaliveAction::TimedOut => {
+                        return SessionOutcome::Reconnect {
+                            reason: "heartbeat timed out".into(),
+                            reconnect_token: next_reconnect_token,
+                        };
+                    }
+                }
             }
         }
     }

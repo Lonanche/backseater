@@ -510,6 +510,64 @@ fn is_auth_failure(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Bundles an IRC socket with its keepalive tracker and optional async
+/// replacement reconnect future so read/write teardown paths stay unified.
+struct SocketSlot {
+    client: Option<IrcClient>,
+    keepalive: Option<WsKeepalive>,
+    reconnect: Option<ReconnectFuture>,
+}
+
+impl SocketSlot {
+    fn new(client: Option<IrcClient>, idle_ping: Duration, pong_grace: Duration) -> Self {
+        let keepalive = client
+            .is_some()
+            .then(|| WsKeepalive::new(idle_ping, pong_grace));
+        Self {
+            client,
+            keepalive,
+            reconnect: None,
+        }
+    }
+
+    fn install(&mut self, client: IrcClient, idle_ping: Duration, pong_grace: Duration) {
+        self.client = Some(client);
+        self.keepalive = Some(WsKeepalive::new(idle_ping, pong_grace));
+    }
+
+    fn start_reconnect(&mut self, auth: &Option<TwitchAuth>, label: &str) {
+        if self.reconnect.is_none() {
+            tracing::info!("Twitch IRC {label} received RECONNECT; reconnecting asynchronously");
+            let auth_clone = auth.clone();
+            self.reconnect = Some(Box::pin(
+                async move { IrcClient::connect(auth_clone).await },
+            ));
+        }
+    }
+
+    /// Drops the active socket if a replacement reconnect is already in flight,
+    /// otherwise promotes `err` to `SessionOutcome::Transient`.
+    fn handle_error(&mut self, err: anyhow::Error) -> Result<(), SessionOutcome> {
+        if self.reconnect.is_some() {
+            self.client = None;
+            self.keepalive = None;
+            Ok(())
+        } else {
+            Err(SessionOutcome::Transient(err))
+        }
+    }
+}
+
+fn handle_read_error(
+    read: &mut SocketSlot,
+    next_join_at: &mut Option<tokio::time::Instant>,
+    err: anyhow::Error,
+) -> Result<(), SessionOutcome> {
+    read.handle_error(err)?;
+    *next_join_at = None;
+    Ok(())
+}
+
 /// Runs one connection session: connect the read (and, when authed, write)
 /// client, JOIN every registered channel, then pump incoming messages + commands
 /// until a socket dies or the command channel closes.
@@ -532,7 +590,7 @@ async fn run_session(
     // a second, write client: sends go out on it, and it also
     // receives USERSTATE/NOTICE responses to our sends. Anonymous connections have
     // no write client (sending errors upstream before reaching here).
-    let mut read = tokio::select! {
+    let read_client = tokio::select! {
         biased;
         _ = wait_shutdown(shutdown) => return SessionOutcome::Shutdown,
         res = connect(auth) => match res.context("connecting to Twitch (read)") {
@@ -541,7 +599,7 @@ async fn run_session(
             Err(err) => return SessionOutcome::Transient(err),
         },
     };
-    let mut write = if auth.is_some() {
+    let write_client = if auth.is_some() {
         tokio::select! {
             biased;
             _ = wait_shutdown(shutdown) => return SessionOutcome::Shutdown,
@@ -555,10 +613,18 @@ async fn run_session(
         None
     };
 
+    // Proactive IRC keepalive: if a socket is completely silent for 180s
+    // (quiet channel, lurking write socket, or half-open TCP after OS sleep),
+    // send a PING and reconnect if Twitch doesn't answer within 30s.
+    const IDLE_PING: Duration = Duration::from_secs(180);
+    const PONG_GRACE: Duration = Duration::from_secs(30);
+    let mut read = SocketSlot::new(read_client, IDLE_PING, PONG_GRACE);
+    let mut write = SocketSlot::new(write_client, IDLE_PING, PONG_GRACE);
+
     let mut join_bucket = JoinBucket::new();
     let mut pending_joins: VecDeque<String> = channels.keys().cloned().collect();
     let mut next_join_at = match pump_joins(
-        read.as_mut().expect("read connected"),
+        read.client.as_mut().expect("read connected"),
         &mut pending_joins,
         &mut join_bucket,
         channels,
@@ -569,33 +635,19 @@ async fn run_session(
         Err(err) => return SessionOutcome::Transient(err),
     };
 
-    // Proactive IRC keepalive: if a socket is completely silent for 180s
-    // (quiet channel, lurking write socket, or half-open TCP after OS sleep),
-    // send a PING and reconnect if Twitch doesn't answer within 30s.
-    const IDLE_PING: Duration = Duration::from_secs(180);
-    const PONG_GRACE: Duration = Duration::from_secs(30);
-    let mut read_keepalive = Some(WsKeepalive::new(IDLE_PING, PONG_GRACE));
-    let mut write_keepalive = write
-        .is_some()
-        .then(|| WsKeepalive::new(IDLE_PING, PONG_GRACE));
     let read_ka_sleep = tokio::time::sleep_until(
-        read_keepalive
+        read.keepalive
             .as_ref()
             .expect("read keepalive active")
             .deadline(),
     );
     tokio::pin!(read_ka_sleep);
-    let write_ka_sleep = tokio::time::sleep_until(write_keepalive.as_ref().map_or_else(
+    let write_ka_sleep = tokio::time::sleep_until(write.keepalive.as_ref().map_or_else(
         || tokio::time::Instant::now() + IDLE_PING,
         WsKeepalive::deadline,
     ));
     tokio::pin!(write_ka_sleep);
 
-    // Non-blocking in-flight reconnect futures triggered by Twitch `RECONNECT`
-    // messages so reconnecting one socket never stalls command handling or the
-    // sibling socket inside `select!`.
-    let mut read_reconnect: Option<ReconnectFuture> = None;
-    let mut write_reconnect: Option<ReconnectFuture> = None;
     let mut pending_sends: VecDeque<(String, String, Option<String>)> = VecDeque::new();
 
     loop {
@@ -612,16 +664,12 @@ async fn run_session(
                         if !pending_joins.iter().any(|c| c == &channel) {
                             pending_joins.push_back(channel);
                         }
-                        if let Some(r) = read.as_mut() {
+                        if let Some(r) = read.client.as_mut() {
                             match pump_joins(r, &mut pending_joins, &mut join_bucket, channels).await {
                                 Ok(due) => next_join_at = due,
                                 Err(err) => {
-                                    if read_reconnect.is_some() {
-                                        read = None;
-                                        read_keepalive = None;
-                                        next_join_at = None;
-                                    } else {
-                                        return SessionOutcome::Transient(err);
+                                    if let Err(outcome) = handle_read_error(&mut read, &mut next_join_at, err) {
+                                        return outcome;
                                     }
                                 }
                             }
@@ -663,7 +711,7 @@ async fn run_session(
                         if pending_joins.is_empty() {
                             next_join_at = None;
                         }
-                        if !was_pending && let Some(r) = read.as_mut() {
+                        if !was_pending && let Some(r) = read.client.as_mut() {
                             let clean: String = channel
                                 .chars()
                                 .filter(|&c| !matches!(c, '\r' | '\n' | ' '))
@@ -677,21 +725,18 @@ async fn run_session(
                     }
                 }
                 Some(Command::Send { channel, text, reply_parent_id }) => {
-                    if let Some(w) = write.as_mut() {
+                    if let Some(w) = write.client.as_mut() {
                         if let Err(err) = send_message(
                             w, channels, &channel, &text,
                             reply_parent_id.as_deref(),
-                        ).await {
-                            if write_reconnect.is_some() {
-                                write = None;
-                                write_keepalive = None;
-                            } else {
-                                return SessionOutcome::Transient(
-                                    err.context("Twitch IRC write connection failed"),
-                                );
-                            }
+                        ).await
+                            && let Err(outcome) = write.handle_error(
+                                err.context("Twitch IRC write connection failed"),
+                            )
+                        {
+                            return outcome;
                         }
-                    } else if write_reconnect.is_some() {
+                    } else if write.reconnect.is_some() {
                         if pending_sends.len() < MAX_PENDING_SENDS {
                             pending_sends.push_back((channel, text, reply_parent_id));
                         } else if let Some(ch) = channels.get_mut(&channel_key(&channel)) {
@@ -705,13 +750,12 @@ async fn run_session(
                     }
                 }
             },
-            res = poll_reconnect(&mut read_reconnect) => {
-                read_reconnect = None;
+            res = poll_reconnect(&mut read.reconnect) => {
+                read.reconnect = None;
                 match res.context("reconnecting") {
                     Ok(fresh) => {
                         tracing::info!("Twitch IRC read reconnected cleanly");
-                        read = Some(fresh);
-                        read_keepalive = Some(WsKeepalive::new(IDLE_PING, PONG_GRACE));
+                        read.install(fresh, IDLE_PING, PONG_GRACE);
                         for ch in channels.values_mut() {
                             for s in ch.sinks.values_mut() {
                                 s.channel_meta_sent = false;
@@ -721,7 +765,7 @@ async fn run_session(
                         pending_joins.clear();
                         pending_joins.extend(channels.keys().cloned());
                         match pump_joins(
-                            read.as_mut().expect("read just set"),
+                            read.client.as_mut().expect("read just set"),
                             &mut pending_joins,
                             &mut join_bucket,
                             channels,
@@ -736,16 +780,15 @@ async fn run_session(
                     Err(err) => return SessionOutcome::Transient(err),
                 }
             }
-            res = poll_reconnect(&mut write_reconnect) => {
-                write_reconnect = None;
+            res = poll_reconnect(&mut write.reconnect) => {
+                write.reconnect = None;
                 match res.context("reconnecting (write)") {
                     Ok(fresh) => {
                         tracing::info!("Twitch IRC write reconnected cleanly");
-                        write = Some(fresh);
-                        write_keepalive = Some(WsKeepalive::new(IDLE_PING, PONG_GRACE));
+                        write.install(fresh, IDLE_PING, PONG_GRACE);
                         while let Some((channel, text, reply_parent_id)) = pending_sends.pop_front() {
                             if let Err(err) = send_message(
-                                write.as_mut().expect("write just set"),
+                                write.client.as_mut().expect("write just set"),
                                 channels,
                                 &channel,
                                 &text,
@@ -763,103 +806,75 @@ async fn run_session(
                     Err(err) => return SessionOutcome::Transient(err),
                 }
             }
-            _ = sleep_until_opt(read.as_ref().and(next_join_at)) => {
-                if let Some(r) = read.as_mut() {
+            _ = sleep_until_opt(read.client.as_ref().and(next_join_at)) => {
+                if let Some(r) = read.client.as_mut() {
                     match pump_joins(r, &mut pending_joins, &mut join_bucket, channels).await {
                         Ok(due) => next_join_at = due,
                         Err(err) => {
-                            if read_reconnect.is_some() {
-                                read = None;
-                                read_keepalive = None;
-                                next_join_at = None;
-                            } else {
-                                return SessionOutcome::Transient(err);
+                            if let Err(outcome) = handle_read_error(&mut read, &mut next_join_at, err) {
+                                return outcome;
                             }
                         }
                     }
                 }
             }
-            ev = recv_opt(read.as_mut()) => {
-                if let Some(ka) = read_keepalive.as_mut() {
+            ev = recv_opt(read.client.as_mut()) => {
+                if let Some(ka) = read.keepalive.as_mut() {
                     ka.on_activity();
                 }
                 match ev.context("receiving message") {
                     Ok(IrcEvent::WsPing(data)) => {
-                        if let Err(err) = read.as_mut().expect("read active").ws_pong(data).await {
-                            if read_reconnect.is_some() {
-                                read = None;
-                                read_keepalive = None;
-                                next_join_at = None;
-                            } else {
-                                return SessionOutcome::Transient(err);
-                            }
+                        if let Err(err) = read.client.as_mut().expect("read active").ws_pong(data).await
+                            && let Err(outcome) = handle_read_error(&mut read, &mut next_join_at, err)
+                        {
+                            return outcome;
                         }
                     }
                     Ok(IrcEvent::Message(msg)) => {
-                        match handle_read(read.as_mut().expect("read active"), &msg, channels).await {
-                            Ok(true) => {
-                                if read_reconnect.is_none() {
-                                    tracing::info!("Twitch IRC read received RECONNECT; reconnecting asynchronously");
-                                    let auth_clone = auth.clone();
-                                    read_reconnect = Some(Box::pin(async move {
-                                        IrcClient::connect(auth_clone).await
-                                    }));
-                                }
-                            }
+                        match handle_read(read.client.as_mut().expect("read active"), &msg, channels).await {
+                            Ok(true) => read.start_reconnect(auth, "read"),
                             Ok(false) => {}
                             Err(err) if is_auth_failure(&err) => {
                                 return SessionOutcome::AuthFailed(err);
                             }
                             Err(err) => {
-                                if read_reconnect.is_some() {
-                                    read = None;
-                                    read_keepalive = None;
-                                    next_join_at = None;
-                                } else {
-                                    return SessionOutcome::Transient(err);
+                                if let Err(outcome) = handle_read_error(&mut read, &mut next_join_at, err) {
+                                    return outcome;
                                 }
                             }
                         }
                     }
                     Err(err) => {
-                        if read_reconnect.is_some() {
-                            // Old read socket closed while replacement is connecting.
-                            read = None;
-                            read_keepalive = None;
-                            next_join_at = None;
-                        } else {
-                            return SessionOutcome::Transient(err);
+                        if let Err(outcome) = handle_read_error(&mut read, &mut next_join_at, err) {
+                            return outcome;
                         }
                     }
                 }
             }
-            _ = keepalive_wait_opt(read_keepalive.as_ref(), read_ka_sleep.as_mut()) => {
-                if let Some(ka) = read_keepalive.as_mut() {
+            _ = keepalive_wait_opt(read.keepalive.as_ref(), read_ka_sleep.as_mut()) => {
+                if let Some(ka) = read.keepalive.as_mut() {
                     match ka.on_timeout() {
                         KeepaliveAction::SendPing => {
-                            if let Some(r) = read.as_mut()
+                            if let Some(r) = read.client.as_mut()
                                 && let Err(err) = r.send_raw("PING :backseater\r\n").await
+                                && let Err(outcome) = handle_read_error(
+                                    &mut read,
+                                    &mut next_join_at,
+                                    err.context("sending IRC keepalive PING"),
+                                )
                             {
-                                if read_reconnect.is_some() {
-                                    read = None;
-                                    read_keepalive = None;
-                                    next_join_at = None;
-                                } else {
-                                    return SessionOutcome::Transient(
-                                        err.context("sending IRC keepalive PING"),
-                                    );
-                                }
+                                return outcome;
                             }
                         }
                         KeepaliveAction::TimedOut => {
-                            if read_reconnect.is_some() {
-                                read = None;
-                                read_keepalive = None;
-                                next_join_at = None;
-                            } else {
-                                return SessionOutcome::Transient(anyhow::anyhow!(
+                            if let Err(outcome) = handle_read_error(
+                                &mut read,
+                                &mut next_join_at,
+                                anyhow::anyhow!(
                                     "Twitch IRC read connection timed out waiting for PONG"
-                                ));
+                                ),
+                            ) {
+                                return outcome;
                             }
                         }
                     }
@@ -867,81 +882,57 @@ async fn run_session(
             }
             // Drain the write client's incoming stream (USERSTATE/NOTICE/PONG
             // responses). `recv_opt` never resolves when there's no write client.
-            ev = recv_opt(write.as_mut()) => {
-                if let Some(ka) = write_keepalive.as_mut() {
+            ev = recv_opt(write.client.as_mut()) => {
+                if let Some(ka) = write.keepalive.as_mut() {
                     ka.on_activity();
                 }
                 match ev.context("receiving message (write)") {
                     Ok(IrcEvent::WsPing(data)) => {
-                        if let Err(err) = write.as_mut().expect("write active").ws_pong(data).await {
-                            if write_reconnect.is_some() {
-                                write = None;
-                                write_keepalive = None;
-                            } else {
-                                return SessionOutcome::Transient(err);
-                            }
+                        if let Err(err) = write.client.as_mut().expect("write active").ws_pong(data).await
+                            && let Err(outcome) = write.handle_error(err)
+                        {
+                            return outcome;
                         }
                     }
                     Ok(IrcEvent::Message(msg)) => {
-                        match handle_write(write.as_mut().expect("write active"), &msg, channels).await {
-                            Ok(true) => {
-                                if write_reconnect.is_none() {
-                                    tracing::info!("Twitch IRC write received RECONNECT; reconnecting asynchronously");
-                                    let auth_clone = auth.clone();
-                                    write_reconnect = Some(Box::pin(async move {
-                                        IrcClient::connect(auth_clone).await
-                                    }));
-                                }
-                            }
+                        match handle_write(write.client.as_mut().expect("write active"), &msg, channels).await {
+                            Ok(true) => write.start_reconnect(auth, "write"),
                             Ok(false) => {}
                             Err(err) if is_auth_failure(&err) => {
                                 return SessionOutcome::AuthFailed(err);
                             }
                             Err(err) => {
-                                if write_reconnect.is_some() {
-                                    write = None;
-                                    write_keepalive = None;
-                                } else {
-                                    return SessionOutcome::Transient(err);
+                                if let Err(outcome) = write.handle_error(err) {
+                                    return outcome;
                                 }
                             }
                         }
                     }
                     Err(err) => {
-                        if write_reconnect.is_some() {
-                            write = None;
-                            write_keepalive = None;
-                        } else {
-                            return SessionOutcome::Transient(err);
+                        if let Err(outcome) = write.handle_error(err) {
+                            return outcome;
                         }
                     }
                 }
             }
-            _ = keepalive_wait_opt(write_keepalive.as_ref(), write_ka_sleep.as_mut()) => {
-                if let Some(ka) = write_keepalive.as_mut() {
+            _ = keepalive_wait_opt(write.keepalive.as_ref(), write_ka_sleep.as_mut()) => {
+                if let Some(ka) = write.keepalive.as_mut() {
                     match ka.on_timeout() {
                         KeepaliveAction::SendPing => {
-                            if let Some(w) = write.as_mut()
+                            if let Some(w) = write.client.as_mut()
                                 && let Err(err) = w.send_raw("PING :backseater\r\n").await
+                                && let Err(outcome) = write.handle_error(
+                                    err.context("sending IRC write keepalive PING"),
+                                )
                             {
-                                if write_reconnect.is_some() {
-                                    write = None;
-                                    write_keepalive = None;
-                                } else {
-                                    return SessionOutcome::Transient(
-                                        err.context("sending IRC write keepalive PING"),
-                                    );
-                                }
+                                return outcome;
                             }
                         }
                         KeepaliveAction::TimedOut => {
-                            if write_reconnect.is_some() {
-                                write = None;
-                                write_keepalive = None;
-                            } else {
-                                return SessionOutcome::Transient(anyhow::anyhow!(
-                                    "Twitch IRC write connection timed out waiting for PONG"
-                                ));
+                            if let Err(outcome) = write.handle_error(anyhow::anyhow!(
+                                "Twitch IRC write connection timed out waiting for PONG"
+                            )) {
+                                return outcome;
                             }
                         }
                     }

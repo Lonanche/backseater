@@ -193,6 +193,35 @@ impl Drop for TaskGuard {
     }
 }
 
+async fn seed_activity<T, Fut>(
+    enabled: bool,
+    label: &str,
+    slot: bks_platform::ActivitySlot,
+    fetch: impl FnOnce() -> Fut,
+    wrap: impl FnOnce(T) -> bks_platform::StreamActivity,
+    tx: &bks_platform::ChatSink,
+) where
+    Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
+{
+    if !enabled {
+        return;
+    }
+    match fetch().await {
+        Ok(opt) => {
+            let _ = tx
+                .send(ChatEvent::Activity(Box::new(
+                    bks_platform::ActivityUpdate {
+                        platform: bks_core::Platform::Twitch,
+                        slot,
+                        activity: opt.map(wrap),
+                    },
+                )))
+                .await;
+        }
+        Err(err) => tracing::debug!("twitch {label} seed skipped: {err:#}"),
+    }
+}
+
 /// Seeds Twitch channel state (pinned message, shared chat, poll, prediction,
 /// creator goal, charity campaign) concurrently via `tokio::join!`.
 /// Sends into `tx` (`run_twitch`'s side-feed channel) so seeded pins pass
@@ -219,98 +248,46 @@ async fn seed_twitch_helix_state(
             Err(err) => tracing::debug!("twitch pinned-message seed skipped: {err:#}"),
         }
     };
-    let shared_chat_fut = async {
-        match bks_twitch::fetch_shared_chat_session(&auth, &channel_id).await {
-            Ok(opt) => {
-                let _ = tx
-                    .send(ChatEvent::Activity(Box::new(
-                        bks_platform::ActivityUpdate {
-                            platform: bks_core::Platform::Twitch,
-                            slot: bks_platform::ActivitySlot::SharedChat,
-                            activity: opt.map(bks_platform::StreamActivity::SharedChat),
-                        },
-                    )))
-                    .await;
-            }
-            Err(err) => tracing::debug!("twitch shared-chat seed skipped: {err:#}"),
-        }
-    };
-    let poll_fut = async {
-        if !auth.wants_polls(&channel_id) {
-            return;
-        }
-        match bks_twitch::fetch_active_poll(&auth, &channel_id).await {
-            Ok(opt) => {
-                let _ = tx
-                    .send(ChatEvent::Activity(Box::new(
-                        bks_platform::ActivityUpdate {
-                            platform: bks_core::Platform::Twitch,
-                            slot: bks_platform::ActivitySlot::Poll,
-                            activity: opt.map(bks_platform::StreamActivity::Poll),
-                        },
-                    )))
-                    .await;
-            }
-            Err(err) => tracing::debug!("twitch poll seed skipped: {err:#}"),
-        }
-    };
-    let prediction_fut = async {
-        if !auth.wants_predictions(&channel_id) {
-            return;
-        }
-        match bks_twitch::fetch_active_prediction(&auth, &channel_id).await {
-            Ok(opt) => {
-                let _ = tx
-                    .send(ChatEvent::Activity(Box::new(
-                        bks_platform::ActivityUpdate {
-                            platform: bks_core::Platform::Twitch,
-                            slot: bks_platform::ActivitySlot::Prediction,
-                            activity: opt.map(bks_platform::StreamActivity::Prediction),
-                        },
-                    )))
-                    .await;
-            }
-            Err(err) => tracing::debug!("twitch prediction seed skipped: {err:#}"),
-        }
-    };
-    let goal_fut = async {
-        if !auth.wants_goals(&channel_id) {
-            return;
-        }
-        match bks_twitch::fetch_creator_goal(&auth, &channel_id).await {
-            Ok(opt) => {
-                let _ = tx
-                    .send(ChatEvent::Activity(Box::new(
-                        bks_platform::ActivityUpdate {
-                            platform: bks_core::Platform::Twitch,
-                            slot: bks_platform::ActivitySlot::Goal,
-                            activity: opt.map(bks_platform::StreamActivity::Goal),
-                        },
-                    )))
-                    .await;
-            }
-            Err(err) => tracing::debug!("twitch goal seed skipped: {err:#}"),
-        }
-    };
-    let charity_fut = async {
-        if !auth.wants_charity(&channel_id) {
-            return;
-        }
-        match bks_twitch::fetch_charity_campaign(&auth, &channel_id).await {
-            Ok(opt) => {
-                let _ = tx
-                    .send(ChatEvent::Activity(Box::new(
-                        bks_platform::ActivityUpdate {
-                            platform: bks_core::Platform::Twitch,
-                            slot: bks_platform::ActivitySlot::Charity,
-                            activity: opt.map(bks_platform::StreamActivity::Charity),
-                        },
-                    )))
-                    .await;
-            }
-            Err(err) => tracing::debug!("twitch charity seed skipped: {err:#}"),
-        }
-    };
+    let shared_chat_fut = seed_activity(
+        true,
+        "shared-chat",
+        bks_platform::ActivitySlot::SharedChat,
+        || bks_twitch::fetch_shared_chat_session(&auth, &channel_id),
+        bks_platform::StreamActivity::SharedChat,
+        &tx,
+    );
+    let poll_fut = seed_activity(
+        auth.wants_polls(&channel_id),
+        "poll",
+        bks_platform::ActivitySlot::Poll,
+        || bks_twitch::fetch_active_poll(&auth, &channel_id),
+        bks_platform::StreamActivity::Poll,
+        &tx,
+    );
+    let prediction_fut = seed_activity(
+        auth.wants_predictions(&channel_id),
+        "prediction",
+        bks_platform::ActivitySlot::Prediction,
+        || bks_twitch::fetch_active_prediction(&auth, &channel_id),
+        bks_platform::StreamActivity::Prediction,
+        &tx,
+    );
+    let goal_fut = seed_activity(
+        auth.wants_goals(&channel_id),
+        "goal",
+        bks_platform::ActivitySlot::Goal,
+        || bks_twitch::fetch_creator_goal(&auth, &channel_id),
+        bks_platform::StreamActivity::Goal,
+        &tx,
+    );
+    let charity_fut = seed_activity(
+        auth.wants_charity(&channel_id),
+        "charity",
+        bks_platform::ActivitySlot::Charity,
+        || bks_twitch::fetch_charity_campaign(&auth, &channel_id),
+        bks_platform::StreamActivity::Charity,
+        &tx,
+    );
     tokio::join!(
         pinned_fut,
         shared_chat_fut,

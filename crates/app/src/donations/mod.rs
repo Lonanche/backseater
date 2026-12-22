@@ -10,9 +10,7 @@ pub mod store;
 mod streamelements;
 mod streamlabs;
 
-use std::collections::{HashSet, VecDeque};
-
-use bks_core::Platform;
+use bks_core::{BoundedSet, Platform};
 use bks_platform::{ChatEvent, DonationProvider, EventDetails, EventKind, EventPayload};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -195,29 +193,19 @@ pub(crate) fn donation_to_chat_event(platform: Platform, ev: DonationEvent) -> C
 
 /// Bounded set of recently-seen external donation IDs so reconnect replays never
 /// double-post into the events panel.
-#[derive(Default)]
-pub(crate) struct SeenIds {
-    set: HashSet<String>,
-    order: VecDeque<String>,
+pub(crate) struct SeenIds(BoundedSet<String>);
+
+impl Default for SeenIds {
+    fn default() -> Self {
+        Self(BoundedSet::new(Self::CAP))
+    }
 }
 
 impl SeenIds {
     const CAP: usize = 256;
 
     pub(crate) fn insert(&mut self, id: &str) -> bool {
-        if id.is_empty() {
-            return true;
-        }
-        if !self.set.insert(id.to_string()) {
-            return false;
-        }
-        self.order.push_back(id.to_string());
-        while self.order.len() > Self::CAP {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
-        }
-        true
+        id.is_empty() || self.0.insert(id.to_string())
     }
 }
 
@@ -259,16 +247,7 @@ pub fn format_currency(amount: f64, currency: &str) -> String {
 
 /// Minimal RFC 3986 percent-encoder for query parameters (tokens/reconnect tokens).
 pub(crate) fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
+    bks_core::encode_url_component(input)
 }
 
 /// Manages the live Streamlabs and StreamElements background workers for one

@@ -1,12 +1,10 @@
 use gpui::prelude::*;
-use gpui::{Context, MouseButton, SharedString, div, px};
-use gpui_component::scroll::ScrollableElement;
+use gpui::{App, Context, Entity, MouseButton, SharedString, div, px};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Icon, IconName, h_flex, v_flex};
 
 use super::ChatView;
 use super::log;
-use super::popups::{mention_click_for, mention_click_for_platform, name_click_for};
 use super::types::*;
 use crate::{render, tabs};
 
@@ -37,8 +35,8 @@ impl ChatView {
     /// After any view-side layout mutation: the log's size may have changed, so
     /// re-measure and emit [`LayoutChanged`] for the app to debounce-persist.
     pub(super) fn layout_changed(&mut self, cx: &mut Context<Self>) {
-        self.layout_drag_emit = None;
-        self.layout_drag_dirty = false;
+        self.layout_drag.emit_task = None;
+        self.layout_drag.dirty = false;
         self.remeasure(cx);
         cx.emit(LayoutChanged);
     }
@@ -46,14 +44,14 @@ impl ChatView {
     /// Schedules a debounced [`LayoutChanged`] emit during a divider drag so
     /// every mouse-move pixel doesn't fire a full layout persistence event.
     fn schedule_layout_drag_emit(&mut self, cx: &mut Context<Self>) {
-        self.layout_drag_dirty = true;
-        self.layout_drag_emit = Some(cx.spawn(async move |weak, cx| {
+        self.layout_drag.dirty = true;
+        self.layout_drag.emit_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(200))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                this.layout_drag_emit = None;
-                if std::mem::take(&mut this.layout_drag_dirty) {
+                this.layout_drag.emit_task = None;
+                if std::mem::take(&mut this.layout_drag.dirty) {
                     cx.emit(LayoutChanged);
                 }
             });
@@ -63,9 +61,9 @@ impl ChatView {
     /// Ends an active divider drag and flushes [`LayoutChanged`] immediately
     /// if the drag actually mutated any shares.
     fn finish_layout_drag(&mut self, cx: &mut Context<Self>) {
-        self.layout_drag = None;
-        if std::mem::take(&mut self.layout_drag_dirty) {
-            self.layout_drag_emit = None;
+        self.layout_drag.active = None;
+        if std::mem::take(&mut self.layout_drag.dirty) {
+            self.layout_drag.emit_task = None;
             cx.emit(LayoutChanged);
         }
     }
@@ -162,7 +160,7 @@ impl ChatView {
                     let (Some(l), Some(r)) = (cols.get(left), cols.get(left + 1)) else {
                         return;
                     };
-                    this.layout_drag = Some(LayoutDrag::Column {
+                    this.layout_drag.active = Some(LayoutDrag::Column {
                         left,
                         start: (l.share, r.share),
                         x: ev.position.x,
@@ -173,13 +171,14 @@ impl ChatView {
             .on_drag(PanelDivider, |_, _, _, cx| cx.new(|_| PanelDivider))
             .on_drag_move(cx.listener(
                 move |this, ev: &gpui::DragMoveEvent<PanelDivider>, _, cx| {
-                    let Some(LayoutDrag::Column { left: l, start, x }) = this.layout_drag else {
+                    let Some(LayoutDrag::Column { left: l, start, x }) = this.layout_drag.active
+                    else {
                         return;
                     };
                     if l != left {
                         return;
                     }
-                    let width = f32::from(this.grid_bounds.get().size.width).max(1.0);
+                    let width = f32::from(this.layout_drag.grid_bounds.get().size.width).max(1.0);
                     let delta = f32::from(ev.event.position.x - x) / width;
                     this.resize_columns(left, start, delta, cx);
                 },
@@ -222,7 +221,7 @@ impl ChatView {
                     else {
                         return;
                     };
-                    this.layout_drag = Some(LayoutDrag::Row {
+                    this.layout_drag.active = Some(LayoutDrag::Row {
                         col,
                         above,
                         start: (t.share, b.share),
@@ -239,14 +238,14 @@ impl ChatView {
                         above: a,
                         start,
                         y,
-                    }) = this.layout_drag
+                    }) = this.layout_drag.active
                     else {
                         return;
                     };
                     if c != col || a != above {
                         return;
                     }
-                    let height = f32::from(this.grid_bounds.get().size.height).max(1.0);
+                    let height = f32::from(this.layout_drag.grid_bounds.get().size.height).max(1.0);
                     let delta = f32::from(ev.event.position.y - y) / height;
                     this.resize_rows(col, above, start, delta, cx);
                 },
@@ -262,222 +261,6 @@ impl ChatView {
             .into_any_element()
     }
 
-    pub(super) fn render_events_panel(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        /// How far past a one-sub summary to look for its single recipient row.
-        const SINGLE_GIFT_LOOKAHEAD: u64 = 32;
-        let font_size = self.font_size;
-        let hide_msgs = self.config.hide_sub_messages;
-        let collapse = self.config.collapse_gift_subs;
-        let snap = render::RenderSnapshot::capture();
-        let row_hover = snap.row_hover;
-        // Virtualized like the log: only on-screen event rows are built per
-        // frame. The retained buffer holds up to MAX_EVENTS rows, and building
-        // them all each frame (the old plain scroll column) re-laid-out — and
-        // kept animating — every off-screen row too, which grew choppier the
-        // longer a session ran. Rows come from `events_shown` (this view's
-        // filter, applied when each event arrived, not per frame).
-        let view = cx.entity();
-        let twitch_mention_click = mention_click_for_platform(&view, bks_core::Platform::Twitch);
-        let kick_mention_click = mention_click_for_platform(&view, bks_core::Platform::Kick);
-        let youtube_mention_click = mention_click_for_platform(&view, bks_core::Platform::YouTube);
-        let tiktok_mention_click = mention_click_for_platform(&view, bks_core::Platform::TikTok);
-        let events_list = gpui::list(
-            self.events_list_state.clone(),
-            move |ix, _window, cx: &mut gpui::App| {
-                let this = view.read(cx);
-                let model = this.channel.read(cx);
-                let Some(&seq) = this.events_shown.get(ix) else {
-                    return div().into_any_element();
-                };
-                let Some(ev) = model.event_at(seq) else {
-                    return div().into_any_element();
-                };
-                // A one-sub "batch" (Twitch sends "gifted 1 sub" + its single
-                // "gifted a sub to Y") reads like a plain gift: show the
-                // recipient's row in the summary's place, not a collapsible
-                // summary hiding one name. Its child lands close to the summary
-                // (before or after), so a short neighborhood scan suffices.
-                let ev = if collapse && ev.details.gift_count == Some(1) && ev.has_grouped_children
-                {
-                    let lo = seq.saturating_sub(SINGLE_GIFT_LOOKAHEAD);
-                    let hi = seq.saturating_add(SINGLE_GIFT_LOOKAHEAD);
-                    (lo..=hi)
-                        .filter(|&s| s != seq)
-                        .filter_map(|s| model.event_at(s))
-                        .find(|e| e.group == Some(seq))
-                        .unwrap_or(ev)
-                } else {
-                    ev
-                };
-                // A mass-gift summary can reveal its recipients: the ones sent
-                // inline on the announcement (Kick) plus the collapsed
-                // per-recipient rows grouped under it (Twitch). Only collapse
-                // mode hides those rows, so only it lists them here. The joined
-                // recipient string is cached per summary seq in
-                // `expanded_gift_names` so expanded rows don't rescan up to
-                // 1,000 events and re-join strings on every frame.
-                let is_summary = ev.details.gift_count.is_some();
-                let expandable = is_summary
-                    && (!ev.details.recipients.is_empty() || (collapse && ev.has_grouped_children));
-                let expanded = expandable && this.expanded_gifts.contains(&seq);
-                let names = expanded.then(|| {
-                    let cached = this.expanded_gift_names.borrow().get(&seq).cloned();
-                    let joined = cached.unwrap_or_else(|| {
-                        let mut parts: Vec<&str> =
-                            ev.details.recipients.iter().map(String::as_str).collect();
-                        if collapse {
-                            parts.extend(
-                                model
-                                    .events
-                                    .iter()
-                                    .filter(|e| e.group == Some(seq))
-                                    .filter_map(|e| e.details.recipient.as_deref()),
-                            );
-                        }
-                        let joined = parts.join(", ");
-                        this.expanded_gift_names
-                            .borrow_mut()
-                            .insert(seq, joined.clone());
-                        joined
-                    });
-                    vec![joined]
-                });
-                let mention_click = if ev.details.donation_provider.is_some() {
-                    None
-                } else {
-                    Some(match ev.platform {
-                        bks_core::Platform::Twitch => twitch_mention_click.clone(),
-                        bks_core::Platform::Kick => kick_mention_click.clone(),
-                        bks_core::Platform::YouTube => youtube_mention_click.clone(),
-                        bks_core::Platform::TikTok => tiktok_mention_click.clone(),
-                    })
-                };
-                let row = render::render_event_compact(
-                    render::PanelEvent {
-                        platform: ev.platform,
-                        kind: ev.kind,
-                        text: &ev.text,
-                        timestamp: ev.timestamp,
-                        details: &ev.details,
-                        message: if hide_msgs {
-                            None
-                        } else {
-                            ev.message.as_deref()
-                        },
-                        cosmetics: if hide_msgs {
-                            None
-                        } else {
-                            ev.message
-                                .as_deref()
-                                .and_then(|m| model.cosmetics_for(m.platform, &m.author.user_id))
-                        },
-                        expandable,
-                        expanded_names: names,
-                        mention_click,
-                    },
-                    font_size,
-                );
-                let wrapper = div().w_full().min_w_0().px(px(6.0));
-                if expandable {
-                    let view = view.clone();
-                    wrapper
-                        .id(("event-row", seq))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(row_hover))
-                        .on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                if this.expanded_gifts.remove(&seq) {
-                                    this.expanded_gift_names.borrow_mut().remove(&seq);
-                                } else {
-                                    this.expanded_gifts.insert(seq);
-                                }
-                                // Look up current index by stable `seq` rather
-                                // than a render-time `ix` that may have shifted
-                                // on EventsTrimmed or filter changes.
-                                if let Some(cur_ix) =
-                                    this.events_shown.iter().position(|&s| s == seq)
-                                {
-                                    this.events_list_state.remeasure_items(cur_ix..cur_ix + 1);
-                                }
-                                cx.notify();
-                            });
-                        })
-                        .child(row)
-                        .into_any_element()
-                } else {
-                    wrapper.child(row).into_any_element()
-                }
-            },
-        )
-        .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-        .size_full();
-
-        // The header stays pinned; only the events list below it scrolls. Same
-        // shape as `panel_scroll_list`, but the overlay scrollbar drives the
-        // `ListState` instead of a `ScrollHandle`; tailing is the list's native
-        // `FollowMode::Tail`.
-        let body = if self.events_shown.is_empty() {
-            let any_donations = self.channel.read(cx).donation_status.any_active();
-            div()
-                .flex_1()
-                .min_h_0()
-                .px_2()
-                .pt_1()
-                .text_size(px(font_size * 0.82))
-                .text_color(cx.theme().muted_foreground)
-                .child(if any_donations {
-                    "Listening for channel events & donations…"
-                } else {
-                    "No events yet."
-                })
-                .into_any_element()
-        } else {
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    gpui::image_cache(self.image_cache.clone())
-                        .size_full()
-                        .text_size(px(font_size))
-                        .child(events_list),
-                )
-                // Mounted only while scrolled off the bottom, like the chat log's —
-                // tail-follow offset changes otherwise keep the bar visible.
-                .when(!self.events_list_state.is_following_tail(), |d| {
-                    d.vertical_scrollbar(&self.events_list_state)
-                })
-                .into_any_element()
-        };
-        self.aux_panel("events-panel", "Events", tabs::PanelKind::Events, body, cx)
-    }
-
-    /// The shared chrome of an aux panel (events/mentions): a full-size column
-    /// on the chat log's (lighter) background — so the panels read as one
-    /// surface with it — with the pinned [`panel_header`](Self::panel_header)
-    /// above `body`. Horizontal insets live on the rows container (see
-    /// [`panel_scroll_list`](Self::panel_scroll_list)) so the scrollbar sits
-    /// flush at the panel edge; only the header needs its own left padding.
-    pub(super) fn aux_panel(
-        &self,
-        id: &'static str,
-        label: impl Into<SharedString>,
-        kind: tabs::PanelKind,
-        body: gpui::AnyElement,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        v_flex()
-            .id(id)
-            .size_full()
-            .min_h_0()
-            .py_2()
-            .gap_1()
-            .bg(gpui::rgb(render::chat_bg()))
-            .child(self.panel_header(label, kind, cx))
-            .child(body)
-            .into_any_element()
-    }
-
     /// One arrow button of a panel header: moves `kind` one step through the
     /// layout grid. Impossible moves are no-ops in [`tabs::Layout::move_panel`].
     pub(super) fn move_button(
@@ -488,13 +271,7 @@ impl ChatView {
         tip: &'static str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        self.header_chip(format!("move-{kind:?}-{dir:?}"), glyph, cx)
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.move_panel(kind, dir, cx)),
-            )
-            .into_any_element()
+        move_button_for(&cx.entity(), self.font_size, kind, dir, glyph, tip, cx)
     }
 
     /// The shared styling of a panel header's small clickable glyphs (the
@@ -505,148 +282,7 @@ impl ChatView {
         glyph: &'static str,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(id.into())
-            .px_1()
-            .rounded_sm()
-            .cursor_pointer()
-            .text_size(px(self.font_size * 0.72))
-            .text_color(cx.theme().muted_foreground)
-            .hover(|s| s.bg(cx.theme().secondary))
-            .child(SharedString::from(glyph))
-    }
-
-    /// Compact donation-feed status pills rendered in the Events panel header
-    /// when Streamlabs and/or StreamElements tokens are active on this tab.
-    /// Clicking opens Tab Settings directly to the Donations page.
-    fn events_donation_pills(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        use crate::donations::ProviderConnectionState;
-        use bks_platform::DonationProvider;
-
-        let status = self.channel.read(cx).donation_status.clone();
-        if !status.any_active() {
-            return None;
-        }
-        let mut row = h_flex().items_center().gap_1();
-        for provider in DonationProvider::ALL {
-            let state = status.get(provider);
-            if matches!(state, ProviderConnectionState::Disconnected) {
-                continue;
-            }
-            let (dot_color, tip) = match state {
-                ProviderConnectionState::Connected { detail } => {
-                    let detail = detail
-                        .as_deref()
-                        .map(|d| format!(" ({d})"))
-                        .unwrap_or_default();
-                    (
-                        gpui::rgb(render::live_text()),
-                        format!(
-                            "{}: Connected{detail} — click to configure",
-                            provider.label()
-                        ),
-                    )
-                }
-                ProviderConnectionState::Connecting => (
-                    gpui::rgb(0xf59e0b),
-                    format!("{}: Connecting… — click to configure", provider.label()),
-                ),
-                ProviderConnectionState::Error(err) => (
-                    gpui::rgb(render::highlight_error().1),
-                    format!("{}: {err} — click to configure", provider.label()),
-                ),
-                ProviderConnectionState::Disconnected => continue,
-            };
-            row = row.child(
-                h_flex()
-                    .id(SharedString::from(format!(
-                        "events-don-pill-{}",
-                        provider.short_tag()
-                    )))
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(render::chrome_hover()))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.emit(DonationSettingsRequested)),
-                    )
-                    .child(div().size(px(6.)).rounded_full().bg(dot_color))
-                    .child(
-                        div()
-                            .text_size(px((self.font_size * 0.62).clamp(9.5, 11.5)))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(SharedString::from(provider.short_tag())),
-                    ),
-            );
-        }
-        Some(row.into_any_element())
-    }
-
-    /// A panel's pinned header: the muted label plus ◀ ▲ ▼ ▶ buttons that move
-    /// the panel through the layout grid (its position persists per tab).
-    pub(super) fn panel_header(
-        &self,
-        label: impl Into<SharedString>,
-        kind: tabs::PanelKind,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        use tabs::MoveDir;
-        let donation_pills = (kind == tabs::PanelKind::Events)
-            .then(|| self.events_donation_pills(cx))
-            .flatten();
-        h_flex()
-            .pl_2()
-            .pr_1()
-            .justify_between()
-            .items_center()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_size(px(self.font_size * 0.72))
-                            .text_color(cx.theme().muted_foreground)
-                            .child(label.into()),
-                    )
-                    .children(donation_pills),
-            )
-            .child(
-                h_flex()
-                    .gap_0p5()
-                    .child(self.move_button(kind, MoveDir::Left, "◀", "Move left", cx))
-                    .child(self.move_button(kind, MoveDir::Up, "▲", "Move up", cx))
-                    .child(self.move_button(kind, MoveDir::Down, "▼", "Move down", cx))
-                    .child(self.move_button(kind, MoveDir::Right, "▶", "Move right", cx))
-                    // Aux panels can be removed right here (same as unchecking
-                    // them in tab settings, where they're re-enabled). Chat can't.
-                    .when(kind != tabs::PanelKind::Chat, |h| {
-                        h.child(
-                            self.header_chip(format!("remove-{kind:?}"), "🗑", cx)
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Remove panel (re-enable in tab settings)")
-                                        .build(window, cx)
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.config.layout.set_enabled(kind, false);
-                                        this.layout_changed(cx);
-                                    }),
-                                ),
-                        )
-                    }),
-            )
-            .into_any_element()
+        header_chip_styled(id, glyph, self.font_size, cx)
     }
 
     /// Header for a chat pane when multiple panels are visible: shows the pane
@@ -824,95 +460,6 @@ impl ChatView {
         )
     }
 
-    /// The mentions panel: messages that mention the user,
-    /// rendered like normal chat rows (name click → usercard) in its own
-    /// tailing scroll column. Per the tab's "all tabs" setting it shows either
-    /// this tab's own mentions (from the log) or the shared all-tabs feed (each
-    /// row under a "#channel" tag, click → jump to the source tab).
-    pub(super) fn render_mentions_panel(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let font_size = self.font_size;
-        let all_tabs = self.config.mentions_all_tabs;
-        let body = if all_tabs {
-            self.mentions_feed
-                .render(&self.mention_store, font_size, cx)
-        } else {
-            let model = self.channel.read(cx);
-            let generation = model.rows_generation();
-            if !self.mentions_panel.is_current(generation) {
-                self.mentions_panel.rebuild(
-                    &model.rows,
-                    generation,
-                    &self.mentions_list_state,
-                    |_, historical, msg| {
-                        !historical
-                            && !msg.historical
-                            && self.filters.is_mentioned(msg)
-                            && !self.filters.is_hidden(msg)
-                    },
-                );
-            }
-            let empty = self.mentions_panel.rows.is_empty();
-            if empty {
-                div()
-                    .px_2()
-                    .text_size(px(font_size * 0.85))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No mentions yet.")
-                    .into_any_element()
-            } else {
-                let entity = cx.entity();
-                let snap = render::RenderSnapshot::capture();
-                let content = gpui::list(self.mentions_list_state.clone(), move |ix, _, cx| {
-                    let this = entity.read(cx);
-                    let Some(msg) = this.mentions_panel.rows.get(ix) else {
-                        return div().into_any_element();
-                    };
-                    let model = this.channel.read(cx);
-                    div()
-                        .debug_selector({
-                            let id = msg.id.clone();
-                            move || format!("local-mention-{id}")
-                        })
-                        .px(px(6.))
-                        .pb_1()
-                        .child(render::render_message_plain(
-                            msg,
-                            render::RowFlags {
-                                cosmetics: model.cosmetics_for(msg.platform, &msg.author.user_id),
-                                struck: model.is_struck(msg),
-                                mentioned: true,
-                                hide_timestamp: !snap.settings.show_timestamps_mentions,
-                                palette: Some(snap.palette),
-                                snapshot: Some(&snap),
-                                ..Default::default()
-                            },
-                            font_size,
-                            render::RowHandlers {
-                                name_click: Some(name_click_for(&entity, msg)),
-                                mention_click: Some(mention_click_for(&entity, msg)),
-                                ..Default::default()
-                            },
-                        ))
-                        .into_any_element()
-                })
-                .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
-                .size_full();
-                crate::mentions::list_body(
-                    "mentions-panel-list",
-                    &self.mentions_list_state,
-                    font_size,
-                    content,
-                )
-            }
-        };
-        let label = if all_tabs {
-            "Mentions — all tabs"
-        } else {
-            "Mentions"
-        };
-        self.aux_panel("mentions-panel", label, tabs::PanelKind::Mentions, body, cx)
-    }
-
     /// Builds the tab's panel grid from `config.layout`: columns left-to-right
     /// (draggable dividers between them), each stacking its panels top-to-bottom
     /// (draggable dividers there too). Columns/panels size by `share` via
@@ -926,13 +473,11 @@ impl ChatView {
             layout.sanitize();
         }
 
-        // The chat log renders through its own **cached child view** (see the
-        // [`log`] module): a picker-cell animation tick dirties this view (gpui
-        // dirties all ancestors of a notified view), and without the cache that
-        // re-render would rebuild every visible log row at the animation rate.
-        // The cached node carries the flex participation (`log_view_style`); log
-        // content changes dirty it via [`refresh_log`](Self::refresh_log).
-        // `Option` because chat appears exactly once (sanitize guarantees it).
+        // The chat log, events panel, and mentions panel each render through
+        // their own **cached child view**: an animated-emote tick in the log or
+        // picker, or a composer keystroke, dirties `ChatView` without
+        // rebuilding sibling panels off the dirty path.
+        // `Option` because each panel kind appears at most once.
         let mut primary_log = Some(
             gpui::AnyView::from(self.pane(tabs::ChatPane::Primary).log_view.clone())
                 .cached(log::log_view_style()),
@@ -941,9 +486,15 @@ impl ChatView {
             gpui::AnyView::from(self.pane(tabs::ChatPane::Split).log_view.clone())
                 .cached(log::log_view_style())
         });
+        let mut events_panel = layout
+            .contains(tabs::PanelKind::Events)
+            .then(|| gpui::AnyView::from(self.events_panel.clone()).cached(log::log_view_style()));
+        let mut mentions_panel = layout.contains(tabs::PanelKind::Mentions).then(|| {
+            gpui::AnyView::from(self.mentions_panel.clone()).cached(log::log_view_style())
+        });
         let single_panel = layout.columns.len() == 1 && layout.columns[0].panels.len() == 1;
 
-        let bounds_cell = self.grid_bounds.clone();
+        let bounds_cell = self.layout_drag.grid_bounds.clone();
         let mut row = h_flex()
             .flex_1()
             .min_h_0()
@@ -1050,8 +601,14 @@ impl ChatView {
                             .child(log)
                             .into_any_element()
                     }
-                    tabs::PanelKind::Events => self.render_events_panel(cx),
-                    tabs::PanelKind::Mentions => self.render_mentions_panel(cx),
+                    tabs::PanelKind::Events => events_panel
+                        .take()
+                        .map(IntoElement::into_any_element)
+                        .unwrap_or_else(|| div().into_any_element()),
+                    tabs::PanelKind::Mentions => mentions_panel
+                        .take()
+                        .map(IntoElement::into_any_element)
+                        .unwrap_or_else(|| div().into_any_element()),
                 };
                 let mut cell = div()
                     .w_full()
@@ -1067,4 +624,232 @@ impl ChatView {
         }
         row.into_any_element()
     }
+}
+
+/// Shared chrome of an aux panel (Events / Mentions): a full-size column on the
+/// chat log's surface tone with a pinned header above `body`. Called by both
+/// cached panel views ([`EventsPanelView`] and [`MentionsPanelView`]).
+pub(super) fn aux_panel(
+    host: &Entity<ChatView>,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    kind: tabs::PanelKind,
+    body: gpui::AnyElement,
+    cx: &App,
+) -> gpui::AnyElement {
+    v_flex()
+        .id(id)
+        .size_full()
+        .min_h_0()
+        .py_2()
+        .gap_1()
+        .bg(gpui::rgb(render::chat_bg()))
+        .child(panel_header(host, label, kind, cx))
+        .child(body)
+        .into_any_element()
+}
+
+/// A panel's pinned header: muted label, optional Events donation pills, and
+/// ◀ ▲ ▼ ▶ / remove controls dispatching back to `host`.
+pub(super) fn panel_header(
+    host: &Entity<ChatView>,
+    label: impl Into<SharedString>,
+    kind: tabs::PanelKind,
+    cx: &App,
+) -> gpui::AnyElement {
+    use tabs::MoveDir;
+    let font_size = host.read(cx).font_size;
+    let donation_pills = (kind == tabs::PanelKind::Events)
+        .then(|| events_donation_pills(host, font_size, cx))
+        .flatten();
+    let host_remove = host.clone();
+    h_flex()
+        .pl_2()
+        .pr_1()
+        .justify_between()
+        .items_center()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(font_size * 0.72))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label.into()),
+                )
+                .children(donation_pills),
+        )
+        .child(
+            h_flex()
+                .gap_0p5()
+                .child(move_button_for(
+                    host,
+                    font_size,
+                    kind,
+                    MoveDir::Left,
+                    "◀",
+                    "Move left",
+                    cx,
+                ))
+                .child(move_button_for(
+                    host,
+                    font_size,
+                    kind,
+                    MoveDir::Up,
+                    "▲",
+                    "Move up",
+                    cx,
+                ))
+                .child(move_button_for(
+                    host,
+                    font_size,
+                    kind,
+                    MoveDir::Down,
+                    "▼",
+                    "Move down",
+                    cx,
+                ))
+                .child(move_button_for(
+                    host,
+                    font_size,
+                    kind,
+                    MoveDir::Right,
+                    "▶",
+                    "Move right",
+                    cx,
+                ))
+                // Aux panels can be removed right here (same as unchecking
+                // them in tab settings, where they're re-enabled). Chat can't.
+                .when(kind != tabs::PanelKind::Chat, |h| {
+                    h.child(
+                        header_chip_styled(format!("remove-{kind:?}"), "🗑", font_size, cx)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Remove panel (re-enable in tab settings)")
+                                    .build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                host_remove.update(cx, |this, cx| {
+                                    this.config.layout.set_enabled(kind, false);
+                                    this.layout_changed(cx);
+                                });
+                            }),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn move_button_for(
+    host: &Entity<ChatView>,
+    font_size: f32,
+    kind: tabs::PanelKind,
+    dir: tabs::MoveDir,
+    glyph: &'static str,
+    tip: &'static str,
+    cx: &App,
+) -> gpui::AnyElement {
+    let host = host.clone();
+    header_chip_styled(format!("move-{kind:?}-{dir:?}"), glyph, font_size, cx)
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            host.update(cx, |this, cx| this.move_panel(kind, dir, cx));
+        })
+        .into_any_element()
+}
+
+fn header_chip_styled(
+    id: impl Into<SharedString>,
+    glyph: &'static str,
+    font_size: f32,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id.into())
+        .px_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_size(px(font_size * 0.72))
+        .text_color(cx.theme().muted_foreground)
+        .hover(|s| s.bg(cx.theme().secondary))
+        .child(SharedString::from(glyph))
+}
+
+/// Compact donation-feed status pills rendered in the Events panel header
+/// when Streamlabs and/or StreamElements tokens are active on this tab.
+/// Clicking opens Tab Settings directly to the Donations page.
+fn events_donation_pills(
+    host: &Entity<ChatView>,
+    font_size: f32,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    use crate::donations::ProviderConnectionState;
+    use bks_platform::DonationProvider;
+
+    let status = host.read(cx).channel.read(cx).donation_status.clone();
+    if !status.any_active() {
+        return None;
+    }
+    let mut row = h_flex().items_center().gap_1();
+    for provider in DonationProvider::ALL {
+        let state = status.get(provider);
+        if matches!(state, ProviderConnectionState::Disconnected) {
+            continue;
+        }
+        let (dot_color, tip) = match state {
+            ProviderConnectionState::Connected { detail } => {
+                let detail = detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                (
+                    gpui::rgb(render::live_text()),
+                    format!(
+                        "{}: Connected{detail} — click to configure",
+                        provider.label()
+                    ),
+                )
+            }
+            ProviderConnectionState::Connecting => (
+                gpui::rgb(0xf59e0b),
+                format!("{}: Connecting… — click to configure", provider.label()),
+            ),
+            ProviderConnectionState::Error(err) => (
+                gpui::rgb(render::highlight_error().1),
+                format!("{}: {err} — click to configure", provider.label()),
+            ),
+            ProviderConnectionState::Disconnected => continue,
+        };
+        let host = host.clone();
+        row = row.child(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "events-don-pill-{}",
+                    provider.short_tag()
+                )))
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_full()
+                .bg(cx.theme().secondary)
+                .border_1()
+                .border_color(cx.theme().border)
+                .cursor_pointer()
+                .hover(|s| s.bg(render::chrome_hover()))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    host.update(cx, |_, cx| cx.emit(DonationSettingsRequested));
+                })
+                .child(div().size(px(6.)).rounded_full().bg(dot_color))
+                .child(
+                    div()
+                        .text_size(px((font_size * 0.62).clamp(9.5, 11.5)))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(provider.short_tag())),
+                ),
+        );
+    }
+    Some(row.into_any_element())
 }

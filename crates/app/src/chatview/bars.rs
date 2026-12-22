@@ -740,6 +740,31 @@ pub(super) const PIN_DURATIONS: &[(&str, Option<u32>)] = &[
     ("Until stream ends", None),
 ];
 
+/// Clickable duration selection chip shared by the pin dialog and the Stream
+/// Tools poll/prediction duration pickers.
+pub(super) fn duration_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_size(px(12.))
+        .cursor_pointer()
+        .when(selected, |d| {
+            d.bg(cx.theme().accent)
+                .text_color(cx.theme().accent_foreground)
+        })
+        .hover(|d| d.bg(cx.theme().accent.opacity(0.7)))
+        .child(label.into())
+}
+
 /// The pin dialog's clickable duration-chip row. A free fn: the dialog builder
 /// runs against the window root with a plain `App`, so it reads the current
 /// selection off the view entity and writes clicks back through it (the
@@ -766,27 +791,14 @@ pub(super) fn pin_duration_chips(
                 .filter(|(_, secs)| secs.is_some() || platform == bks_core::Platform::Twitch)
                 .map(|&(label, secs)| {
                     let entity = entity.clone();
-                    div()
-                        .id(SharedString::from(label))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .text_size(px(12.))
-                        .cursor_pointer()
-                        .when(selected == secs, |d| {
-                            d.bg(cx.theme().accent)
-                                .text_color(cx.theme().accent_foreground)
-                        })
-                        .hover(|d| d.bg(cx.theme().accent.opacity(0.7)))
-                        .child(SharedString::from(label))
-                        .on_click(move |_, _, cx| {
+                    duration_chip(SharedString::from(label), label, selected == secs, cx).on_click(
+                        move |_, _, cx| {
                             entity.update(cx, |this, cx| {
                                 this.pin_duration_choice = secs;
                                 cx.notify();
                             });
-                        })
+                        },
+                    )
                 }),
         )
 }

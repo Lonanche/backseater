@@ -14,13 +14,12 @@ use super::palette::{
     Palette, RenderSnapshot, author_name_color, author_name_color_on, blend, palette,
 };
 use super::tokens::{
-    ElementHandlers, EmoteClick, EmoteClickAction, HIGHLIGHT_INSET, HISTORY_OPACITY, LinkHover,
-    LinkHoverAction, LinkPreviewHover, LinkPreviewHoverAction, MentionClick, MentionClickAction,
-    ModClick, NameClick, NameClickAction, NameRightClick, NameRightClickAction, PinClick,
-    RenderCtx, ReplyClick, RowDelegate, RowIds, STRUCK_OPACITY, Scale, SeventvLinkClick,
-    SeventvLinkClickAction, ThreadClick, author_badge_elements, confirm_open_url,
-    format_local_hhmm, image_line_box, inline_tokens, line_box, name_token, no_strike,
-    platform_badge, push_message_elements, reply_line_tokens, resolved_paint, source_badge,
+    ElementHandlers, EmoteClick, HIGHLIGHT_INSET, HISTORY_OPACITY, LinkHover, LinkPreviewHover,
+    MentionClick, ModClick, NameClick, NameRightClick, PinClick, RenderCtx, ReplyClick,
+    RowDelegate, RowIds, STRUCK_OPACITY, Scale, SeventvLinkClick, ThreadClick,
+    author_badge_elements, confirm_open_url, format_local_hhmm, image_line_box, inline_tokens,
+    line_box, name_token, no_strike, platform_badge, push_message_elements, reply_line_tokens,
+    resolved_paint, source_badge,
 };
 use crate::selectable::Selection;
 
@@ -199,83 +198,116 @@ pub(crate) fn resolve_message_highlight(
     }
 }
 
-type RowCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Internal adapter wrapping legacy per-row [`RowHandlers`] callbacks in the
+/// unified [`RowDelegate`] trait so all rendering paths share one dispatch path.
+struct CallbackDelegate(RowHandlers);
 
-/// Internal dispatch enum for hover-action chips (pin / reply).
-enum RowAction {
-    Callback(RowCallback),
-    DelegatedReply {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-        msg_id: SharedString,
-    },
-    DelegatedPin {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-        msg_id: SharedString,
-    },
-}
+impl RowDelegate for CallbackDelegate {
+    fn on_name_click(&self, _: Platform, _: &str, window: &mut Window, cx: &mut App) {
+        if let Some(cb) = &self.0.name_click {
+            cb(window, cx);
+        }
+    }
 
-impl RowAction {
-    fn invoke(&self, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(window, cx),
-            Self::DelegatedReply {
-                delegate,
-                platform,
-                msg_id,
-            } => delegate.on_reply_click(*platform, msg_id, window, cx),
-            Self::DelegatedPin {
-                delegate,
-                platform,
-                msg_id,
-            } => delegate.on_pin_click(*platform, msg_id, window, cx),
+    fn on_name_right_click(&self, _: Platform, _: &str, window: &mut Window, cx: &mut App) {
+        if let Some(cb) = &self.0.name_right_click {
+            cb(window, cx);
+        }
+    }
+
+    fn on_mention_click(&self, _: Platform, login: &str, window: &mut Window, cx: &mut App) {
+        if let Some(cb) = &self.0.mention_click {
+            cb(login, window, cx);
+        }
+    }
+
+    fn on_link_hover(&self, cx: &mut App) {
+        if let Some(cb) = &self.0.link_hover {
+            cb(cx);
+        }
+    }
+
+    fn on_link_preview_hover(
+        &self,
+        url: &str,
+        entered: bool,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(cb) = &self.0.link_preview_hover {
+            cb(url, entered, pos, window, cx);
+        }
+    }
+
+    fn on_emote_click(
+        &self,
+        emote: &bks_core::Emote,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(cb) = &self.0.emote_click {
+            cb(emote, pos, window, cx);
+        }
+    }
+
+    fn on_seventv_link_click(
+        &self,
+        id: &str,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(cb) = &self.0.seventv_link_click {
+            cb(id, pos, window, cx);
+        }
+    }
+
+    fn on_reply_click(&self, _: Platform, _: &str, window: &mut Window, cx: &mut App) {
+        if let Some(cb) = &self.0.reply_click {
+            cb(window, cx);
+        }
+    }
+
+    fn on_thread_click(
+        &self,
+        _: &str,
+        pos: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(cb) = &self.0.thread_click {
+            cb(pos, window, cx);
+        }
+    }
+
+    fn on_pin_click(&self, _: Platform, _: &str, window: &mut Window, cx: &mut App) {
+        if let Some(cb) = &self.0.pin_click {
+            cb(window, cx);
+        }
+    }
+
+    fn on_mod_click(&self, _: Platform, _: &str, command: &str, window: &mut Window, cx: &mut App) {
+        if let Some(ms) = &self.0.mod_strip {
+            (ms.click)(command, window, cx);
         }
     }
 }
 
-/// Internal dispatch enum for reply thread-line click.
-#[derive(Clone)]
-enum ThreadAction {
-    Callback(ThreadClick),
-    Delegated {
-        delegate: Rc<dyn RowDelegate>,
-        msg_id: SharedString,
-    },
-}
-
-impl ThreadAction {
-    fn invoke(&self, pos: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(pos, window, cx),
-            Self::Delegated { delegate, msg_id } => {
-                delegate.on_thread_click(msg_id, pos, window, cx)
-            }
-        }
-    }
-}
-
-/// Internal dispatch enum for moderation button strip clicks.
-#[derive(Clone)]
-enum ModAction {
-    Callback(ModClick),
-    Delegated {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-        msg_id: SharedString,
-    },
-}
-
-impl ModAction {
-    fn invoke(&self, command: &str, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(command, window, cx),
-            Self::Delegated {
-                delegate,
-                platform,
-                msg_id,
-            } => delegate.on_mod_click(*platform, msg_id, command, window, cx),
-        }
+impl RowHandlers {
+    fn has_any_callback(&self) -> bool {
+        self.name_click.is_some()
+            || self.name_right_click.is_some()
+            || self.mention_click.is_some()
+            || self.link_hover.is_some()
+            || self.link_preview_hover.is_some()
+            || self.emote_click.is_some()
+            || self.seventv_link_click.is_some()
+            || self.reply_click.is_some()
+            || self.thread_click.is_some()
+            || self.pin_click.is_some()
+            || self.mod_strip.is_some()
     }
 }
 
@@ -309,23 +341,10 @@ fn render_message_core(
     flags: RowFlags<'_>,
     font_size: f32,
     selection: Option<(&Selection, &mut usize)>,
-    handlers: RowHandlers,
+    mut handlers: RowHandlers,
 ) -> impl IntoElement {
-    let RowHandlers {
-        name_click,
-        name_right_click,
-        mention_click,
-        link_hover,
-        link_preview_hover,
-        emote_click,
-        seventv_link_click,
-        reply_click,
-        thread_click,
-        pin_click,
-        mod_strip,
-        inline_preview,
-        delegate,
-    } = handlers;
+    let inline_preview = handlers.inline_preview.take();
+    let delegate = handlers.delegate.take();
     let RowFlags {
         cosmetics,
         struck,
@@ -384,52 +403,18 @@ fn render_message_core(
         palette: p,
     };
 
-    // Resolve interaction handlers from either the shared `RowDelegate` (zero
-    // per-row closure allocations) or legacy explicit callbacks.
+    // Normalize both `LogView`'s hoisted `RowDelegate` (zero per-row closure
+    // allocations) and legacy `RowHandlers` callbacks onto one `RowDelegate`.
     let (
-        name_click_action,
-        name_right_click_action,
+        row_delegate,
+        can_name_click,
+        can_name_right_click,
         element_handlers,
-        reply_action,
-        thread_action,
-        pin_action,
+        can_reply,
+        can_thread,
+        can_pin,
         mod_strip_el,
     ) = if let Some(d) = delegate {
-        let base_id = ids.base.clone();
-        let name_click = Some(NameClickAction::Delegated {
-            delegate: d.delegate.clone(),
-            platform: msg.platform,
-            msg_id: base_id.clone(),
-        });
-        let name_right_click = Some(NameRightClickAction::Delegated {
-            delegate: d.delegate.clone(),
-            platform: msg.platform,
-            display_name: SharedString::from(msg.author.display_name.clone()),
-        });
-        let el_handlers = ElementHandlers {
-            mention_click: Some(MentionClickAction::Delegated {
-                delegate: d.delegate.clone(),
-                platform: msg.platform,
-            }),
-            link_hover: Some(LinkHoverAction::Delegated(d.delegate.clone())),
-            link_preview_hover: Some(LinkPreviewHoverAction::Delegated(d.delegate.clone())),
-            emote_click: Some(EmoteClickAction::Delegated(d.delegate.clone())),
-            seventv_link_click: Some(SeventvLinkClickAction::Delegated(d.delegate.clone())),
-        };
-        let reply_action = d.can_reply.then(|| RowAction::DelegatedReply {
-            delegate: d.delegate.clone(),
-            platform: msg.platform,
-            msg_id: base_id.clone(),
-        });
-        let thread_action = msg.reply.is_some().then(|| ThreadAction::Delegated {
-            delegate: d.delegate.clone(),
-            msg_id: base_id.clone(),
-        });
-        let pin_action = d.can_pin.then(|| RowAction::DelegatedPin {
-            delegate: d.delegate.clone(),
-            platform: msg.platform,
-            msg_id: base_id.clone(),
-        });
         let mod_strip_el = d.mod_strip.map(|ms| {
             mod_button_strip(
                 msg,
@@ -437,53 +422,82 @@ fn render_message_core(
                 scale,
                 &ms.platforms,
                 ms.row_moderated,
-                ModAction::Delegated {
-                    delegate: d.delegate,
-                    platform: msg.platform,
-                    msg_id: base_id,
-                },
+                d.delegate.clone(),
+                ids.base.clone(),
                 snapshot.map(|s| &s.settings),
                 p,
                 chrome_hover,
             )
         });
+        let el_handlers = ElementHandlers {
+            delegate: Some(d.delegate.clone()),
+            mention_click: true,
+            link_hover: true,
+            link_preview_hover: true,
+            emote_click: true,
+            seventv_link_click: true,
+        };
         (
-            name_click,
-            name_right_click,
+            Some(d.delegate),
+            true,
+            true,
             el_handlers,
-            reply_action,
-            thread_action,
-            pin_action,
+            d.can_reply,
+            msg.reply.is_some(),
+            d.can_pin,
             mod_strip_el,
         )
-    } else {
-        let mod_strip_el = mod_strip.map(|ms| {
+    } else if handlers.has_any_callback() {
+        let cb = Rc::new(CallbackDelegate(handlers));
+        let h = &cb.0;
+        let can_name_click = h.name_click.is_some();
+        let can_name_right_click = h.name_right_click.is_some();
+        let can_reply = h.reply_click.is_some();
+        let can_thread = h.thread_click.is_some();
+        let can_pin = h.pin_click.is_some();
+        let row_delegate: Rc<dyn RowDelegate> = cb.clone();
+        let el_handlers = ElementHandlers {
+            delegate: Some(row_delegate.clone()),
+            mention_click: h.mention_click.is_some(),
+            link_hover: h.link_hover.is_some(),
+            link_preview_hover: h.link_preview_hover.is_some(),
+            emote_click: h.emote_click.is_some(),
+            seventv_link_click: h.seventv_link_click.is_some(),
+        };
+        let mod_strip_el = h.mod_strip.as_ref().map(|ms| {
             mod_button_strip(
                 msg,
                 &ids,
                 scale,
                 &ms.platforms,
                 ms.row_moderated,
-                ModAction::Callback(ms.click),
+                row_delegate.clone(),
+                ids.base.clone(),
                 snapshot.map(|s| &s.settings),
                 p,
                 chrome_hover,
             )
         });
         (
-            name_click.map(NameClickAction::Callback),
-            name_right_click.map(NameRightClickAction::Callback),
-            ElementHandlers {
-                mention_click: mention_click.map(MentionClickAction::Callback),
-                link_hover: link_hover.map(LinkHoverAction::Callback),
-                link_preview_hover: link_preview_hover.map(LinkPreviewHoverAction::Callback),
-                emote_click: emote_click.map(EmoteClickAction::Callback),
-                seventv_link_click: seventv_link_click.map(SeventvLinkClickAction::Callback),
-            },
-            reply_click.map(RowAction::Callback),
-            thread_click.map(ThreadAction::Callback),
-            pin_click.map(RowAction::Callback),
+            Some(row_delegate),
+            can_name_click,
+            can_name_right_click,
+            el_handlers,
+            can_reply,
+            can_thread,
+            can_pin,
             mod_strip_el,
+        )
+    } else {
+        (
+            None,
+            false,
+            false,
+            ElementHandlers::default(),
+            false,
+            false,
+            false,
+            None,
         )
     };
 
@@ -498,8 +512,10 @@ fn render_message_core(
         name_display,
         name_color,
         resolved_paint(cosmetics),
-        name_click_action,
-        name_right_click_action,
+        row_delegate.as_ref(),
+        msg.platform,
+        can_name_click.then(|| ids.base.clone()),
+        can_name_right_click.then(|| SharedString::from(msg.author.display_name.clone())),
     ));
 
     push_message_elements(
@@ -573,7 +589,9 @@ fn render_message_core(
     };
 
     let group_id = ids.base.clone();
-    let body = if reply_action.is_some() || pin_action.is_some() {
+    let body = if (can_reply || can_pin)
+        && let Some(d) = &row_delegate
+    {
         let mut chips = h_flex()
             .gap_0p5()
             .px_0p5()
@@ -583,7 +601,7 @@ fn render_message_core(
             .border_color(rgb(panel_border))
             .rounded_md()
             .shadow_sm();
-        if let Some(cb) = pin_action {
+        if can_pin {
             chips = chips.child(hover_action(
                 ids.pin(),
                 Some("icons/pin.svg"),
@@ -591,10 +609,13 @@ fn render_message_core(
                 scale,
                 p,
                 chrome_hover,
-                cb,
+                d.clone(),
+                HoverKind::Pin,
+                msg.platform,
+                ids.base.clone(),
             ));
         }
-        if let Some(cb) = reply_action {
+        if can_reply {
             chips = chips.child(hover_action(
                 ids.reply(),
                 None,
@@ -602,7 +623,10 @@ fn render_message_core(
                 scale,
                 p,
                 chrome_hover,
-                cb,
+                d.clone(),
+                HoverKind::Reply,
+                msg.platform,
+                ids.base.clone(),
             ));
         }
         let actions = h_flex()
@@ -625,6 +649,9 @@ fn render_message_core(
         body.into_any_element()
     };
 
+    let thread_delegate = can_thread
+        .then(|| row_delegate.as_ref().map(|d| (d.clone(), ids.base.clone())))
+        .flatten();
     let row_accent = (!external_highlight)
         .then_some(resolved_highlight.row_tint)
         .flatten();
@@ -661,7 +688,7 @@ fn render_message_core(
                 msg.platform,
                 scale,
                 p,
-                thread_action.clone(),
+                thread_delegate.clone(),
                 id_seed,
             ))
         })
@@ -775,7 +802,8 @@ fn mod_button_strip(
     scale: Scale,
     platforms: &[Platform],
     row_moderated: bool,
-    action: ModAction,
+    delegate: Rc<dyn RowDelegate>,
+    msg_id: SharedString,
     hoisted_settings: Option<&Arc<crate::settings::RuntimeSnapshot>>,
     p: Palette,
     chrome_hover: gpui::Hsla,
@@ -807,7 +835,8 @@ fn mod_button_strip(
                 b,
                 msg.platform,
                 scale,
-                action.clone(),
+                delegate.clone(),
+                msg_id.clone(),
                 !real,
                 p,
                 chrome_hover,
@@ -838,7 +867,8 @@ fn mod_button_chip(
     button: &crate::settings::ModButton,
     platform: Platform,
     scale: Scale,
-    cb: ModAction,
+    delegate: Rc<dyn RowDelegate>,
+    msg_id: SharedString,
     ghost: bool,
     p: Palette,
     chrome_hover: gpui::Hsla,
@@ -895,12 +925,25 @@ fn mod_button_chip(
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
-            cb.invoke(&settings_for_click.mod_buttons[raw_idx].command, window, cx);
+            delegate.on_mod_click(
+                platform,
+                &msg_id,
+                &settings_for_click.mod_buttons[raw_idx].command,
+                window,
+                cx,
+            );
         })
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum HoverKind {
+    Pin,
+    Reply,
+}
+
 /// One action chip in a row's hover overlay (pin, "↩ reply").
+#[allow(clippy::too_many_arguments)]
 fn hover_action(
     id: impl Into<gpui::ElementId>,
     icon: Option<&'static str>,
@@ -908,7 +951,10 @@ fn hover_action(
     scale: Scale,
     p: Palette,
     hover_bg: gpui::Hsla,
-    cb: RowAction,
+    delegate: Rc<dyn RowDelegate>,
+    kind: HoverKind,
+    platform: Platform,
+    msg_id: SharedString,
 ) -> gpui::AnyElement {
     no_strike(
         div()
@@ -935,7 +981,10 @@ fn hover_action(
             .child(SharedString::from(label)),
     )
     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-        cb.invoke(window, cx);
+        match kind {
+            HoverKind::Pin => delegate.on_pin_click(platform, &msg_id, window, cx),
+            HoverKind::Reply => delegate.on_reply_click(platform, &msg_id, window, cx),
+        }
         cx.stop_propagation();
     })
     .into_any_element()
@@ -962,7 +1011,7 @@ fn reply_line(
     platform: Platform,
     scale: Scale,
     p: Palette,
-    thread_click: Option<ThreadAction>,
+    thread_click: Option<(Rc<dyn RowDelegate>, SharedString)>,
     id_seed: u64,
 ) -> impl IntoElement {
     let parsed_fallback;
@@ -1022,7 +1071,7 @@ fn reply_line(
     };
 
     match thread_click {
-        Some(cb) => content
+        Some((delegate, msg_id)) => content
             .id(("reply-thread-line", id_seed as usize))
             .cursor_pointer()
             .hover(|s| s.underline())
@@ -1030,7 +1079,7 @@ fn reply_line(
                 MouseButton::Left,
                 move |ev: &gpui::MouseDownEvent, window: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
-                    cb.invoke(ev.position, window, cx)
+                    delegate.on_thread_click(&msg_id, ev.position, window, cx)
                 },
             )
             .into_any_element(),
@@ -1465,5 +1514,29 @@ mod tests {
             .debug_bounds("plain-row-root")
             .expect("kick reply row with raw emote fallback must lay out");
         assert!(fb_bounds.size.height > gpui::px(0.));
+    }
+
+    #[test]
+    fn row_delegate_defaults_and_callback_adapter_dispatch() {
+        use super::{CallbackDelegate, RowDelegate};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        // A minimal delegate only needs to override the methods it cares about.
+        struct NoOpDelegate;
+        impl RowDelegate for NoOpDelegate {}
+        let _noop: &dyn RowDelegate = &NoOpDelegate;
+
+        let hovered = Rc::new(Cell::new(false));
+        let hovered_clone = Rc::clone(&hovered);
+        let adapter = CallbackDelegate(RowHandlers {
+            link_hover: Some(Rc::new(move |_| hovered_clone.set(true))),
+            ..Default::default()
+        });
+        let cx = gpui::TestAppContext::single();
+        cx.update(|cx| {
+            adapter.on_link_hover(cx);
+        });
+        assert!(hovered.get());
     }
 }

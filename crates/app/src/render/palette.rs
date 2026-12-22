@@ -16,13 +16,13 @@ pub(crate) struct Palette {
     /// Link text.
     pub(super) link: u32,
     /// Timestamp / secondary text.
-    pub(super) timestamp: u32,
+    pub(crate) timestamp: u32,
     /// Connector notice text (the legacy system line).
     pub(super) system: u32,
     /// "replying to" context line (also the reply-bar accent, hence crate-visible).
     pub(crate) reply: u32,
     /// Default username color when a chatter has none.
-    pub(super) default_name: u32,
+    pub(crate) default_name: u32,
     /// Background tint for a message that mentions the user, plus the accent
     /// bar color drawn on the row's left edge.
     pub(super) mention_bg: u32,
@@ -246,6 +246,13 @@ impl CustomColors {
 }
 
 impl Palette {
+    /// Built-in dark palette, exposed to UI preview swatches so they never
+    /// drift from the actual chat-log surface/accent colors.
+    pub(crate) const DARK: Palette = DARK;
+    /// Built-in light palette, exposed to UI preview swatches so they never
+    /// drift from the actual chat-log surface/accent colors.
+    pub(crate) const LIGHT: Palette = LIGHT;
+
     /// Builds a full palette from the curated custom colors. The user-picked
     /// colors are the row backgrounds; each row's *text* color and the chrome
     /// tones (tab bar/chip/panel, timestamps, system, automod) are derived from
@@ -382,6 +389,101 @@ impl Palette {
             bks_core::MessageAnimation::Other => 0x9147ff,
         };
         (blend(self.chat_bg, accent, 0.14), accent)
+    }
+
+    /// Translucent highlight painted behind selected chat text and emotes.
+    /// Derived from the theme's link accent and tuned for dark vs light surfaces.
+    pub(crate) fn selection_bg(&self) -> gpui::Hsla {
+        let base: gpui::Hsla = gpui::rgb(self.link).into();
+        if chat_bg_is_dark_for(self.chat_bg) {
+            base.opacity(0.35)
+        } else {
+            base.opacity(0.24)
+        }
+    }
+
+    /// Crisp border drawn around selected emotes so opaque images read as selected.
+    pub(crate) fn selection_border(&self) -> gpui::Hsla {
+        let base: gpui::Hsla = gpui::rgb(self.link).into();
+        base.opacity(0.90)
+    }
+
+    /// Theme-aware warning / connecting amber accent (darkened on light surfaces
+    /// so icons and status pills stay readable).
+    pub(crate) fn warning_color(&self) -> u32 {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            0xf59e0b
+        } else {
+            0xb45309
+        }
+    }
+
+    /// Golden Kappa Hype Train accent.
+    pub(crate) fn activity_golden_kappa(&self) -> u32 {
+        self.warning_color()
+    }
+
+    /// Treasure Hype Train accent.
+    pub(crate) fn activity_treasure(&self) -> u32 {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            0x14b8a6
+        } else {
+            0x0f766e
+        }
+    }
+
+    /// Activity success accent (poll winner, creator goals).
+    pub(crate) fn activity_success(&self) -> u32 {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            0x10b981
+        } else {
+            0x059669
+        }
+    }
+
+    /// Charity campaign progress and badge accent.
+    pub(crate) fn activity_charity(&self) -> u32 {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            0xef4444
+        } else {
+            0xdc2626
+        }
+    }
+
+    /// Prediction card badge accent.
+    pub(crate) fn activity_prediction(&self) -> u32 {
+        if chat_bg_is_dark_for(self.chat_bg) {
+            0xec4899
+        } else {
+            0xdb2777
+        }
+    }
+
+    /// Twitch prediction outcome color (`"PINK"` / `"BLUE"`, alternating fallback
+    /// by index), adjusted for dark vs light card contrast.
+    pub(crate) fn prediction_outcome_color(&self, color: &str, index: usize) -> u32 {
+        let dark = chat_bg_is_dark_for(self.chat_bg);
+        let is_pink = match color {
+            "PINK" => true,
+            "BLUE" => false,
+            _ => !index.is_multiple_of(2),
+        };
+        match (is_pink, dark) {
+            (true, true) => 0xf5009b,
+            (true, false) => 0xc8007f,
+            (false, true) => 0x387aff,
+            (false, false) => 0x1d5fd6,
+        }
+    }
+
+    /// Accent ring color for the composer's send-target chip: uses the active
+    /// platform's brand color adjusted for contrast against `tab_bar_bg`, or a
+    /// neutral muted tone when sending to multiple platforms (`None`).
+    pub(crate) fn platform_ring_color(&self, platform: Option<bks_core::Platform>) -> u32 {
+        match platform {
+            Some(p) => readable_color_on(p.color().to_u32(), self.tab_bar_bg),
+            None => self.offline_text,
+        }
     }
 }
 
@@ -758,5 +860,52 @@ mod tests {
         assert_eq!(lerp_color(0xff0000, 0x0000ff, 0.0), 0xff0000);
         assert_eq!(lerp_color(0xff0000, 0x0000ff, 1.0), 0x0000ff);
         assert_eq!(lerp_color(0x000000, 0xffffff, 0.5), 0x808080);
+    }
+
+    #[test]
+    fn semantic_and_platform_colors_stay_contrast_safe() {
+        use super::Palette;
+        use bks_core::Platform;
+
+        assert_eq!(Palette::DARK.chat_bg, DARK.chat_bg);
+        assert_eq!(Palette::LIGHT.chat_bg, LIGHT.chat_bg);
+
+        // Selection alpha is softer on light backgrounds than dark backgrounds.
+        assert!(Palette::DARK.selection_bg().a > Palette::LIGHT.selection_bg().a);
+        assert!(Palette::DARK.selection_border().a > Palette::DARK.selection_bg().a);
+
+        // Kick neon green keeps its vivid color on dark chrome and darkens for
+        // contrast on light chrome.
+        assert_eq!(
+            Palette::DARK.platform_ring_color(Some(Platform::Kick)),
+            Platform::Kick.color().to_u32()
+        );
+        let light_kick = Palette::LIGHT.platform_ring_color(Some(Platform::Kick));
+        assert_ne!(light_kick, Platform::Kick.color().to_u32());
+        assert!(contrast_ratio(light_kick, Palette::LIGHT.tab_bar_bg) >= MIN_NAME_CONTRAST);
+        assert_eq!(
+            Palette::DARK.platform_ring_color(None),
+            Palette::DARK.offline_text
+        );
+
+        // Warning and activity accents pass minimum contrast against both
+        // dark and light panel surfaces.
+        for p in [Palette::DARK, Palette::LIGHT] {
+            for color in [
+                p.warning_color(),
+                p.activity_treasure(),
+                p.activity_success(),
+                p.activity_charity(),
+                p.activity_prediction(),
+                p.prediction_outcome_color("PINK", 0),
+                p.prediction_outcome_color("BLUE", 1),
+            ] {
+                assert!(
+                    contrast_ratio(color, p.panel_bg) >= MIN_NAME_CONTRAST,
+                    "color {color:#06x} failed contrast on panel_bg {:#06x}",
+                    p.panel_bg
+                );
+            }
+        }
     }
 }

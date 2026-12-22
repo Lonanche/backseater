@@ -352,15 +352,6 @@ pub fn register_channel(
     }
 }
 
-/// Registers `emote_set_id` for live `emote_set.update` deltas routed into
-/// `sink`. Must run on a tokio runtime.
-pub fn register_emote_set(
-    emote_set_id: String,
-    sink: mpsc::Sender<EmoteSetDelta>,
-) -> SeventvRegistration {
-    register_channel(Some(emote_set_id), None, sink)
-}
-
 struct SubState {
     sinks: HashMap<u64, mpsc::Sender<EmoteSetDelta>>,
 }
@@ -955,17 +946,11 @@ fn collect_user_set_switches(
 }
 
 fn parse_dispatch(d: Value) -> Option<(SubscriptionKey, Vec<EmoteSetDelta>)> {
-    let dispatch: DispatchData = serde_json::from_value(d).ok()?;
+    let mut dispatch: DispatchData = serde_json::from_value(d).ok()?;
     if dispatch.body.id.is_empty() {
         return None;
     }
-    let actor = dispatch.body.actor.as_ref().and_then(|a| {
-        ActorInfo {
-            display_name: a.display_name.clone(),
-            username: a.username.clone(),
-        }
-        .into_name()
-    });
+    let actor = dispatch.body.actor.take().and_then(ActorInfo::into_name);
     match dispatch.kind.as_str() {
         "emote_set.update" => parse_emote_set_dispatch(dispatch.body, actor),
         "user.update" => {

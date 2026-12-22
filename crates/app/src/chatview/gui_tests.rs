@@ -188,7 +188,7 @@ fn gui_tiktok_only_tab_is_read_only_and_keeps_platform_emotes_separate(cx: &mut 
     app.view.update(&mut app.cx, |view, cx| {
         view.config.twitch_channel.clear();
         view.config.tiktok_channel = "creator".into();
-        view.picker_tab = Platform::TikTok;
+        view.picker.tab = Platform::TikTok;
         view.channel.update(cx, |channel, cx| {
             channel.push(
                 crate::source_hub::DeliveredEvent::live(ChatEvent::Emotes {
@@ -369,7 +369,8 @@ fn gui_picker_filters_inserts_and_closes_with_mouse_input(cx: &mut TestAppContex
     app.cx.update(|_, cx| {
         let chat = app.view.read(cx);
         let names: Vec<_> = chat
-            .picker_rows
+            .picker
+            .rows
             .iter()
             .filter_map(|row| match row {
                 PickerRow::Emotes(emotes) => Some(emotes),
@@ -423,7 +424,7 @@ fn gui_chat_traffic_does_not_rebuild_open_picker(cx: &mut TestAppContext) {
     app.click("emote-picker-toggle");
     let before = app
         .cx
-        .update(|_, cx| app.view.read(cx).picker_refresh_count);
+        .update(|_, cx| app.view.read(cx).picker.refresh_count);
     app.cx.update(|_, cx| {
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
@@ -437,7 +438,7 @@ fn gui_chat_traffic_does_not_rebuild_open_picker(cx: &mut TestAppContext) {
     });
     app.draw();
     app.cx.update(|_, cx| {
-        assert_eq!(app.view.read(cx).picker_refresh_count, before);
+        assert_eq!(app.view.read(cx).picker.refresh_count, before);
         let channel = app.view.read(cx).channel.clone();
         channel.update(cx, |channel, cx| {
             channel.push(
@@ -451,7 +452,7 @@ fn gui_chat_traffic_does_not_rebuild_open_picker(cx: &mut TestAppContext) {
     });
     app.draw();
     app.cx
-        .update(|_, cx| assert_eq!(app.view.read(cx).picker_refresh_count, before + 1));
+        .update(|_, cx| assert_eq!(app.view.read(cx).picker.refresh_count, before + 1));
 }
 
 #[gpui::test]
@@ -749,7 +750,7 @@ fn gui_mentions_and_search_do_not_rescan_history_on_live_arrivals(cx: &mut TestA
     search_window.run_until_parked();
     let initial_rebuilds = app
         .cx
-        .update(|_, cx| app.view.read(cx).mentions_panel.rebuilds);
+        .update(|_, cx| app.view.read(cx).mentions_panel.read(cx).local.rebuilds);
     for batch in 0..3 {
         app.cx.update(|_, cx| {
             let channel = app.view.read(cx).channel.clone();
@@ -769,9 +770,10 @@ fn gui_mentions_and_search_do_not_rescan_history_on_live_arrivals(cx: &mut TestA
     }
     app.cx.update(|_, cx| {
         let view = app.view.read(cx);
-        assert_eq!(view.mentions_panel.rebuilds, initial_rebuilds);
-        assert_eq!(view.mentions_panel.rows.len(), crate::MAX_ROWS);
-        assert_eq!(view.mentions_panel.rows.front().unwrap().id, "500");
+        let mentions_local = &view.mentions_panel.read(cx).local;
+        assert_eq!(mentions_local.rebuilds, initial_rebuilds);
+        assert_eq!(mentions_local.rows.len(), crate::MAX_ROWS);
+        assert_eq!(mentions_local.rows.front().unwrap().id, "500");
         let search = search.read(cx);
         assert_eq!(search.results.rebuilds, 1);
         assert_eq!(search.results.rows.len(), crate::MAX_ROWS);
@@ -850,9 +852,10 @@ fn gui_live_emote_updates_refresh_picker_and_colon_autocomplete(cx: &mut TestApp
         let url2 = SharedString::from("https://cdn/2.webp");
         let old_key = (url2.clone(), SharedString::from("catBefore"));
         let new_key = (url2, SharedString::from("catAfter"));
-        assert!(!view.picker_cells.contains_key(&old_key));
+        assert!(!view.picker.cells.contains_key(&old_key));
         let renamed_cell = view
-            .picker_cells
+            .picker
+            .cells
             .get(&new_key)
             .expect("renamed cell must exist under new (url, name) key");
         assert_eq!(renamed_cell.read(cx).name.as_ref(), "catAfter");
@@ -860,12 +863,12 @@ fn gui_live_emote_updates_refresh_picker_and_colon_autocomplete(cx: &mut TestApp
             SharedString::from("https://cdn/4.webp"),
             SharedString::from("catAdded"),
         );
-        assert!(view.picker_cells.contains_key(&added_key));
+        assert!(view.picker.cells.contains_key(&added_key));
         let gone_key = (
             SharedString::from("https://cdn/3.webp"),
             SharedString::from("catGone"),
         );
-        assert!(!view.picker_cells.contains_key(&gone_key));
+        assert!(!view.picker.cells.contains_key(&gone_key));
 
         let popup = view
             .popup
@@ -1532,4 +1535,277 @@ fn gui_split_chat_hide_bots_filters_twitch_and_kick_bot_badges(cx: &mut TestAppC
     assert!(app.cx.debug_bounds("chat-row-1-human-mod").is_some());
     assert!(app.cx.debug_bounds("chat-row-1-twitch-bot").is_none());
     assert!(app.cx.debug_bounds("chat-row-1-kick-bot").is_none());
+}
+
+#[gpui::test]
+fn gui_cached_events_and_mentions_skip_rebuilds_on_composer_and_log_ticks(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+    // Helper that renders dirty views without calling `window.refresh()`
+    // (which forces GPUI to invalidate every `.cached()` view in the window).
+    let draw_dirty = |app: &mut Harness| {
+        app.cx.run_until_parked();
+        app.cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    };
+
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.set_mentions(bks_core::MentionMatcher::new(["alertme".into()]), cx);
+            let mut layout = view.config.layout.clone();
+            layout.set_enabled(tabs::PanelKind::Events, true);
+            layout.set_enabled(tabs::PanelKind::Mentions, true);
+            view.set_layout(layout, cx);
+        });
+    });
+    draw_dirty(&mut app);
+    // Prime keyboard input modality once (GPUI calls `window.refresh()` on the
+    // first Mouse -> Keyboard modality transition).
+    app.cx.simulate_input("a");
+    draw_dirty(&mut app);
+
+    let (ev_before, mn_before) = app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        (
+            view.events_panel.read(cx).render_count,
+            view.mentions_panel.read(cx).render_count,
+        )
+    });
+    assert!(ev_before > 0);
+    assert!(mn_before > 0);
+
+    // 1. Composer keystrokes dirty InputState + ChatView, NOT EventsPanelView or MentionsPanelView.
+    for ch in ["b", "c", "d", "e"] {
+        app.cx.simulate_input(ch);
+        draw_dirty(&mut app);
+    }
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.events_panel.read(cx).render_count,
+            ev_before,
+            "composer keystrokes must not rebuild EventsPanelView"
+        );
+        assert_eq!(
+            view.mentions_panel.read(cx).render_count,
+            mn_before,
+            "composer keystrokes must not rebuild MentionsPanelView"
+        );
+    });
+
+    // 2. Animated-emote tick in LogView (notifying LogView directly) must not rebuild either panel.
+    app.cx.update(|_, cx| {
+        let log_view = app
+            .view
+            .read(cx)
+            .pane(tabs::ChatPane::Primary)
+            .log_view
+            .clone();
+        log_view.update(cx, |_, cx| cx.notify());
+    });
+    draw_dirty(&mut app);
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.events_panel.read(cx).render_count,
+            ev_before,
+            "LogView ticks must not rebuild EventsPanelView"
+        );
+        assert_eq!(
+            view.mentions_panel.read(cx).render_count,
+            mn_before,
+            "LogView ticks must not rebuild MentionsPanelView"
+        );
+    });
+
+    // 3. A non-mention chat message must not rebuild EventsPanelView or MentionsPanelView.
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(chat_message(1))),
+                cx,
+            );
+        });
+    });
+    draw_dirty(&mut app);
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.events_panel.read(cx).render_count,
+            ev_before,
+            "plain chat traffic must not rebuild EventsPanelView"
+        );
+        assert_eq!(
+            view.mentions_panel.read(cx).render_count,
+            mn_before,
+            "non-mention chat traffic must not rebuild MentionsPanelView"
+        );
+    });
+
+    // 4. A live event updates EventsPanelView without rebuilding MentionsPanelView.
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Event(Box::new(
+                    bks_platform::EventPayload {
+                        platform: Platform::Twitch,
+                        kind: bks_platform::EventKind::Sub,
+                        text: "Alice subscribed".into(),
+                        timestamp: chrono::Utc::now(),
+                        message: None,
+                        details: bks_platform::EventDetails::default(),
+                    },
+                ))),
+                cx,
+            );
+        });
+    });
+    draw_dirty(&mut app);
+    let ev_after_event = app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        let ev_count = view.events_panel.read(cx).render_count;
+        assert!(
+            ev_count > ev_before,
+            "live event must re-render EventsPanelView"
+        );
+        assert_eq!(
+            view.mentions_panel.read(cx).render_count,
+            mn_before,
+            "live event must not rebuild MentionsPanelView"
+        );
+        ev_count
+    });
+
+    // 5. A mention message updates MentionsPanelView without rebuilding EventsPanelView.
+    app.cx.update(|_, cx| {
+        let mut msg = (*chat_message(2)).clone();
+        msg.raw_text = "hey alertme check this".into();
+        let channel = app.view.read(cx).channel.clone();
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(Arc::new(msg))),
+                cx,
+            );
+        });
+    });
+    draw_dirty(&mut app);
+    app.cx.update(|_, cx| {
+        let view = app.view.read(cx);
+        assert_eq!(
+            view.events_panel.read(cx).render_count,
+            ev_after_event,
+            "mention message must not rebuild EventsPanelView"
+        );
+        assert!(
+            view.mentions_panel.read(cx).render_count > mn_before,
+            "mention message must re-render MentionsPanelView"
+        );
+    });
+    assert!(app.cx.debug_bounds("local-mention-2").is_some());
+}
+
+#[gpui::test]
+fn gui_popup_overlays_keep_card_clicks_and_dismiss_on_backdrop(cx: &mut TestAppContext) {
+    let mut app = Harness::new(cx);
+
+    // 1. Emote popup: clicking inside the card does NOT dismiss; backdrop click DOES.
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.popups.emote_popup = Some(EmotePopup::from_emote(
+                &emote("Kappa"),
+                gpui::point(px(200.), px(200.)),
+            ));
+            cx.notify();
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("emote-popup-card").is_some());
+    app.click("emote-popup-card");
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).popups.emote_popup.is_some(),
+            "clicking inside emote popup card must not dismiss it"
+        );
+    });
+    app.cx
+        .simulate_click(gpui::point(px(10.), px(10.)), Modifiers::default());
+    app.draw();
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).popups.emote_popup.is_none(),
+            "clicking backdrop must dismiss emote popup"
+        );
+    });
+
+    // 2. Filter popup: clicking inside the card does NOT dismiss; backdrop click DOES.
+    app.cx.update(|_, cx| {
+        app.view.update(cx, |view, cx| {
+            view.open_filter_popup(tabs::ChatPane::Primary, gpui::point(px(200.), px(200.)), cx);
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("filter-popup-card").is_some());
+    app.click("filter-popup-card");
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).filter_popup.is_some(),
+            "clicking inside filter popup card must not dismiss it"
+        );
+    });
+    app.cx
+        .simulate_click(gpui::point(px(10.), px(10.)), Modifiers::default());
+    app.draw();
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).filter_popup.is_none(),
+            "clicking backdrop must dismiss filter popup"
+        );
+    });
+
+    // 3. Thread panel: clicking inside the card does NOT dismiss; backdrop click DOES.
+    app.cx.update(|_, cx| {
+        let channel = app.view.read(cx).channel.clone();
+        let root = chat_message(100);
+        let mut reply = (*chat_message(101)).clone();
+        reply.reply = Some(Box::new(bks_core::ReplyParent {
+            author: root.author.display_name.clone(),
+            text: root.raw_text.clone(),
+            elements: root.elements.clone(),
+            parent_id: Some(root.id.clone()),
+            thread_root_id: Some(root.id.clone()),
+        }));
+        channel.update(cx, |channel, cx| {
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(root)),
+                cx,
+            );
+            channel.push(
+                crate::source_hub::DeliveredEvent::live(ChatEvent::Message(Arc::new(reply))),
+                cx,
+            );
+        });
+        app.view.update(cx, |view, cx| {
+            view.open_thread_panel("101", gpui::point(px(300.), px(420.)), cx);
+        });
+    });
+    app.draw();
+    assert!(app.cx.debug_bounds("thread-panel-card").is_some());
+    app.click("thread-panel-card");
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).thread.panel.is_some(),
+            "clicking inside thread panel card must not dismiss it"
+        );
+    });
+    app.cx
+        .simulate_click(gpui::point(px(10.), px(10.)), Modifiers::default());
+    app.draw();
+    app.cx.update(|_, cx| {
+        assert!(
+            app.view.read(cx).thread.panel.is_none(),
+            "clicking backdrop must dismiss thread panel"
+        );
+    });
 }

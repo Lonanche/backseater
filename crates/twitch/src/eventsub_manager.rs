@@ -1420,6 +1420,67 @@ where
     }
 }
 
+enum OfflineCommand {
+    Shutdown,
+    /// A brand-new broadcaster channel or the first whisper sink registered.
+    NewTarget,
+    Handled,
+}
+
+fn apply_offline_command(
+    cmd: Option<Command>,
+    channels: &mut HashMap<String, Channel>,
+    whisper_sinks: &mut HashMap<u64, mpsc::UnboundedSender<WhisperEvent>>,
+) -> OfflineCommand {
+    match cmd {
+        None | Some(Command::Shutdown) => OfflineCommand::Shutdown,
+        Some(Command::Register {
+            broadcaster_id,
+            id,
+            sink,
+        }) => {
+            let is_new = !channels.contains_key(&broadcaster_id);
+            channels
+                .entry(broadcaster_id)
+                .or_insert_with(|| Channel {
+                    sinks: HashMap::new(),
+                    sub_ids: Vec::new(),
+                    moderate_active: false,
+                    last_channel_update: None,
+                })
+                .sinks
+                .insert(id, sink);
+            if is_new {
+                OfflineCommand::NewTarget
+            } else {
+                OfflineCommand::Handled
+            }
+        }
+        Some(Command::Unregister { broadcaster_id, id }) => {
+            if let Some(ch) = channels.get_mut(&broadcaster_id) {
+                ch.sinks.remove(&id);
+                if ch.sinks.is_empty() {
+                    channels.remove(&broadcaster_id);
+                }
+            }
+            OfflineCommand::Handled
+        }
+        Some(Command::RegisterWhispers { id, sink }) => {
+            let was_empty = whisper_sinks.is_empty();
+            whisper_sinks.insert(id, sink);
+            if was_empty {
+                OfflineCommand::NewTarget
+            } else {
+                OfflineCommand::Handled
+            }
+        }
+        Some(Command::UnregisterWhispers { id }) => {
+            whisper_sinks.remove(&id);
+            OfflineCommand::Handled
+        }
+    }
+}
+
 /// Waits until a new channel registers (used after a 4003 "all declined" close),
 /// returning `true` on command-channel shutdown.
 async fn wait_for_new_channel(
@@ -1432,46 +1493,10 @@ async fn wait_for_new_channel(
         tokio::select! {
             biased;
             _ = wait_shutdown(shutdown) => return true,
-            cmd = commands.recv() => match cmd {
-                None | Some(Command::Shutdown) => return true,
-                Some(Command::Register {
-                    broadcaster_id,
-                    id,
-                    sink,
-                }) => {
-                    let is_new = !channels.contains_key(&broadcaster_id);
-                    channels
-                        .entry(broadcaster_id)
-                        .or_insert_with(|| Channel {
-                            sinks: HashMap::new(),
-                            sub_ids: Vec::new(),
-                            moderate_active: false,
-                            last_channel_update: None,
-                        })
-                        .sinks
-                        .insert(id, sink);
-                    if is_new {
-                        return false;
-                    }
-                }
-                Some(Command::Unregister { broadcaster_id, id }) => {
-                    if let Some(ch) = channels.get_mut(&broadcaster_id) {
-                        ch.sinks.remove(&id);
-                        if ch.sinks.is_empty() {
-                            channels.remove(&broadcaster_id);
-                        }
-                    }
-                }
-                Some(Command::RegisterWhispers { id, sink }) => {
-                    let was_empty = whisper_sinks.is_empty();
-                    whisper_sinks.insert(id, sink);
-                    if was_empty {
-                        return false;
-                    }
-                }
-                Some(Command::UnregisterWhispers { id }) => {
-                    whisper_sinks.remove(&id);
-                }
+            cmd = commands.recv() => match apply_offline_command(cmd, channels, whisper_sinks) {
+                OfflineCommand::Shutdown => return true,
+                OfflineCommand::NewTarget => return false,
+                OfflineCommand::Handled => {}
             }
         }
     }
@@ -1488,37 +1513,12 @@ async fn wait_for_channel(
         tokio::select! {
             biased;
             _ = wait_shutdown(shutdown) => return true,
-            cmd = commands.recv() => match cmd {
-                None | Some(Command::Shutdown) => return true,
-                Some(Command::Register {
-                    broadcaster_id,
-                    id,
-                    sink,
-                }) => {
-                    channels
-                        .entry(broadcaster_id)
-                        .or_insert_with(|| Channel {
-                            sinks: HashMap::new(),
-                            sub_ids: Vec::new(),
-                            moderate_active: false,
-                            last_channel_update: None,
-                        })
-                        .sinks
-                        .insert(id, sink);
-                }
-                Some(Command::Unregister { broadcaster_id, id }) => {
-                    if let Some(ch) = channels.get_mut(&broadcaster_id) {
-                        ch.sinks.remove(&id);
-                        if ch.sinks.is_empty() {
-                            channels.remove(&broadcaster_id);
-                        }
-                    }
-                }
-                Some(Command::RegisterWhispers { id, sink }) => {
-                    whisper_sinks.insert(id, sink);
-                }
-                Some(Command::UnregisterWhispers { id }) => {
-                    whisper_sinks.remove(&id);
+            cmd = commands.recv() => {
+                if matches!(
+                    apply_offline_command(cmd, channels, whisper_sinks),
+                    OfflineCommand::Shutdown
+                ) {
+                    return true;
                 }
             }
         }
@@ -1543,38 +1543,14 @@ async fn sleep_or_shutdown(
             biased;
             _ = wait_shutdown(shutdown) => return true,
             _ = tokio::time::sleep_until(deadline) => return false,
-            cmd = commands.recv() => match cmd {
-                None | Some(Command::Shutdown) => return true,
-                Some(Command::Register { broadcaster_id, id, sink }) => {
-                    channels
-                        .entry(broadcaster_id)
-                        .or_insert_with(|| Channel {
-                            sinks: HashMap::new(),
-                            sub_ids: Vec::new(),
-                            moderate_active: false,
-                            last_channel_update: None,
-                        })
-                        .sinks
-                        .insert(id, sink);
+            cmd = commands.recv() => {
+                if matches!(
+                    apply_offline_command(cmd, channels, whisper_sinks),
+                    OfflineCommand::Shutdown
+                ) {
+                    return true;
                 }
-                Some(Command::Unregister { broadcaster_id, id }) => {
-                    let empty = if let Some(ch) = channels.get_mut(&broadcaster_id) {
-                        ch.sinks.remove(&id);
-                        ch.sinks.is_empty()
-                    } else {
-                        false
-                    };
-                    if empty {
-                        channels.remove(&broadcaster_id);
-                    }
-                }
-                Some(Command::RegisterWhispers { id, sink }) => {
-                    whisper_sinks.insert(id, sink);
-                }
-                Some(Command::UnregisterWhispers { id }) => {
-                    whisper_sinks.remove(&id);
-                }
-            },
+            }
         }
     }
 }

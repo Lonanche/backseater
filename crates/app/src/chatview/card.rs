@@ -51,7 +51,7 @@ pub(super) fn open_in_slot(
     let weak_host = cx.entity().downgrade();
     child_window::ChildWindowSlot::open_or_focus(
         host,
-        |this| &mut this.usercard,
+        |this| &mut this.owned_windows.usercard,
         child_window::ChildWindowSpec {
             title,
             size: WINDOW_SIZE,
@@ -1304,8 +1304,11 @@ mod tests {
         let (card_window, card_view) = main_visual.update(|_, cx| {
             let h = chat.read(cx);
             (
-                h.usercard.window().expect("usercard window open"),
-                h.usercard.view().expect("usercard view open"),
+                h.owned_windows
+                    .usercard
+                    .window()
+                    .expect("usercard window open"),
+                h.owned_windows.usercard.view().expect("usercard view open"),
             )
         });
         let mut card_visual = gpui::VisualTestContext::from_window(card_window, cx);

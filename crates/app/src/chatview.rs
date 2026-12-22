@@ -10,9 +10,11 @@ mod activity;
 mod bars;
 mod card;
 mod composer;
+mod events_panel;
 mod filtered;
 mod layout;
 mod log;
+mod mentions_panel;
 mod picker;
 mod popups;
 mod reply_thread;
@@ -41,15 +43,21 @@ use crate::image_cache::LruImageCache;
 use crate::session::Session;
 use crate::tabs::{self, TabConfig};
 use crate::{child_window, controller, render, search, selectable, usercard, viewerlist};
+use events_panel::EventsPanelView;
 use log::LogView;
-use picker::{PickerCellCache, PickerRow};
+use mentions_panel::MentionsPanelView;
+#[cfg(test)]
+use picker::PickerRow;
+use picker::PickerState;
 
+#[cfg(test)]
+pub(crate) use types::filtered_event_seqs;
 use types::*;
 pub(crate) use types::{
     ActivateRequested, ActivePin, DonationRowDetails, DonationSettingsRequested,
     DonationStatusChanged, FlashTarget, LayoutChanged, LiveInfo, Row, SettingsRequested,
-    TabActivity, TabFilters, TabWentLive, event_row_key, filtered_event_seqs, history_insert_index,
-    message_row_key, row_key,
+    TabActivity, TabFilters, TabWentLive, event_row_key, history_insert_index, message_row_key,
+    row_key,
 };
 
 /// Per-chat-pane UI state (primary "Chat" or secondary "Chat 2").
@@ -150,14 +158,9 @@ pub(crate) struct ChatView {
     /// The app-wide mention feed (see [`crate::mentions`]): mention-matched live
     /// messages land there for the all-tabs panels + the global Mentions tab.
     mention_store: Entity<crate::mentions::MentionStore>,
-    /// Mentions matched during the current drain burst, flushed to the shared
-    /// store once the burst ends ([`push`](Self::push) has no `Context`).
     /// Live mentions matched this burst, with each message's per-term sound
     /// verdict (computed at match time, against the matcher that matched it).
     pending_mentions: Vec<(std::sync::Arc<Message>, bool)>,
-    /// Tails + repaints the mentions panel when a mention arrives in *any* tab
-    /// (the store notifies on every push; mentions are rare).
-    _mention_sub: gpui::Subscription,
     /// Monotonically incremented whenever `filters` changes so `LogView`'s
     /// per-row filter cache invalidates cleanly.
     filter_generation: u64,
@@ -165,13 +168,6 @@ pub(crate) struct ChatView {
     /// message id)` — dismissing hides *that one pin* for this session; the next
     /// pinned message shows again.
     dismissed_pins: std::collections::HashSet<(bks_core::Platform, String)>,
-    /// Mass-gift summary rows (by event seq) the user expanded in the events
-    /// panel to see the recipient list. Session-only, per view.
-    expanded_gifts: std::collections::HashSet<u64>,
-    /// Cached joined recipient strings for expanded mass-gift summary rows
-    /// (keyed by summary event seq), invalidated when new children arrive,
-    /// events trim/group, or collapse settings change.
-    expanded_gift_names: std::cell::RefCell<HashMap<u64, String>>,
     /// Per-platform status-bar viewer-count animation: when a fresh count lands,
     /// the shown number counts up/down to it (Twitch-style) instead of snapping.
     /// Presentation-only, so it lives on the view (popouts animate their own).
@@ -179,108 +175,40 @@ pub(crate) struct ChatView {
     /// A viewer-anim repaint tick is already scheduled (one timer per view at a
     /// time, like the animated-emote wakeup coalescing).
     viewer_anim_tick_pending: bool,
-    usercard: child_window::ChildWindowSlot<card::UserCardView, usercard::UserCard>,
+    /// Cached Events aux-panel child view (owns its virtualized list, shown
+    /// event seqs, and mass-gift expansion state).
+    events_panel: Entity<EventsPanelView>,
+    /// Cached Mentions aux-panel child view (owns local filtered mentions,
+    /// virtualized list, all-tabs `FeedList`, and `MentionStore` observer).
+    mentions_panel: Entity<MentionsPanelView>,
+    /// Child-window slots owned exclusively by `card.rs` / `search_view.rs`.
+    owned_windows: OwnedChildWindows,
     viewer_list: child_window::ChildWindowSlot<viewers::ViewerListView>,
-    search: child_window::ChildWindowSlot<search_view::SearchView>,
     stream_tools: child_window::ChildWindowSlot<stream_tools::StreamToolsView>,
-    /// The main window this tab renders in — the usercard window positions
-    /// itself near it.
+    /// The main window this tab renders in — child windows position themselves
+    /// relative to it.
     parent_window: gpui::AnyWindowHandle,
-    /// The open emote-info popup, if any. Opened by clicking an emote in chat;
-    /// closed by clicking anywhere outside it.
-    emote_popup: Option<EmotePopup>,
-    /// The link whose hover preview tooltip is armed/showing, if any. Driven by
-    /// the render layer's link `on_hover` (a show-delay before it appears, a
-    /// hide-grace after the pointer leaves). Only ever set when link previews are
-    /// in Tooltip mode.
-    link_preview: Option<LinkPreviewHover>,
-    /// Bumped on every preview arm/disarm so a delayed show/hide timer that fired
-    /// for a stale hover no-ops (same guard as the chip tooltip's generation).
-    link_preview_gen: u64,
+    /// Transient overlay/popover state (emote popup, hover link preview, row menu).
+    popups: PopupState,
     /// The rendered height of the pinned-message cards floating over the log's
-    /// top edge (0 when none show), canvas-measured each frame. A mention/search
-    /// jump that reveals a row at the viewport's top scrolls this much further
-    /// so the row isn't hidden under the cards.
+    /// top edge (0 when none show), canvas-measured each frame.
     pin_overlay_height: std::rc::Rc<std::cell::Cell<Pixels>>,
-    /// The message being replied to, if the user clicked a row's reply button. The
-    /// next sent line threads under it (on the parent's platform); shown as a
-    /// "replying to" bar above the input. Cleared on send or cancel.
+    /// The message being replied to, if the user clicked a row's reply button.
     replying_to: Option<controller::ReplyTo>,
-    /// When set, the thread panel is open showing the reply chain seeded from this
-    /// message id, anchored above the "replying to" line the user clicked (window
-    /// coords). Rebuilt from the live buffer each render so it grows as new replies
-    /// arrive. Cleared on ✕ or a backdrop click.
-    thread_panel: Option<ThreadPanel>,
-    /// Caches the last reconstructed reply thread so `build_thread` (called from
-    /// the reply bar + thread panel *every* render, i.e. per keystroke while
-    /// replying) doesn't re-scan the whole buffer each time. Keyed by
-    /// `(seed_id, rows_generation)` — rebuilt only when the seed or the buffer
-    /// changes. `RefCell` because `build_thread` takes `&self` (render path).
-    thread_cache: std::cell::RefCell<Option<(String, u64, Option<crate::thread::Thread>)>>,
-    mentions_panel: filtered::FilteredMessages,
-    /// While dragging a layout divider: which one, the two adjacent shares, and
-    /// the pointer position at grab time, so each move applies a delta. `None`
-    /// when not resizing.
-    layout_drag: Option<LayoutDrag>,
-    /// Whether an active or recent divider drag mutated layout shares that have
-    /// not yet been emitted via [`LayoutChanged`].
-    layout_drag_dirty: bool,
-    /// Debounced [`LayoutChanged`] emitter for divider drags (cancelled and
-    /// flushed immediately on drag-end, or fires after a short pause if the
-    /// pointer releases outside the window).
-    layout_drag_emit: Option<gpui::Task<()>>,
-    /// The layout grid's last-prepainted bounds (written by a measuring `canvas`
-    /// inside it), so divider drags can convert pointer deltas to share
-    /// fractions of the real panel area.
-    grid_bounds: std::rc::Rc<std::cell::Cell<gpui::Bounds<Pixels>>>,
-    /// Virtualized list backing the events panel — the retained buffer holds up
-    /// to `MAX_EVENTS` rows, and the old plain scroll column rebuilt (and kept
-    /// animating) every one of them each frame, which grew choppier the longer
-    /// a session ran. Bottom-aligned + tail-following like the log; kept in
-    /// lockstep with `events_shown`.
-    events_list_state: ListState,
-    /// The stable sequence numbers (see `ChannelModel::events_base`) of the
-    /// retained events this view's panel shows (its kind filter applied), in
-    /// order. Appended/trimmed via the model's `EventAppended`/`EventsTrimmed`;
-    /// rebuilt wholesale on a filter change or reconnect.
-    events_shown: std::collections::VecDeque<u64>,
-    /// Scroll position of the mentions panel (tailed like the events panel).
-    mentions_list_state: ListState,
-    mentions_feed: crate::mentions::FeedList,
+    /// Reply-thread panel, reconstruction cache, and thread/reply scroll handles.
+    thread: ThreadState,
+    /// Layout divider drag state and last-measured grid bounds.
+    layout_drag: LayoutDragState,
     pending_row_changes: Vec<crate::channel_store::RowChange>,
-    /// Scroll position of the thread panel's message list, so it opens at the
-    /// newest message with older ones scrollable above (chat order).
-    thread_scroll: gpui::ScrollHandle,
-    /// Scroll position of the reply bar's thread chain, same bottom-anchoring.
-    reply_chain_scroll: gpui::ScrollHandle,
     /// Set when the thread panel opens (or the reply chain first appears): the
-    /// next render snaps the corresponding list to its newest row. `Thread` for
-    /// the panel, `Reply` for the composer's chain — cleared once applied.
+    /// next render snaps the corresponding list to its newest row.
     scroll_to_newest: ScrollToNewest,
-    /// Bounded retry counter per [`ScrollTarget`] (`[Panel, ReplyChain]`) so
-    /// [`open_at_bottom`](Self::open_at_bottom) cannot spin `cx.notify()` if a
-    /// scroll container remains 0-height.
+    /// Bounded retry counter per [`ScrollTarget`] (`[Panel, ReplyChain]`).
     scroll_to_newest_attempts: [u8; 2],
     /// Whether the emote picker panel is open (toggled by its input-bar button).
     picker_open: bool,
-    #[cfg(test)]
-    picker_refresh_count: usize,
-    /// Which platform's emotes the picker is currently showing (its tab).
-    picker_tab: bks_core::Platform,
-    /// Search box filtering the emote picker by name (substring, ci).
-    picker_search: Entity<InputState>,
-    /// Virtualizes the picker grid: one list item per *row* (a section header or a
-    /// row of emotes), so only on-screen rows are built (large 7TV sets stay light).
-    /// Kept in lockstep with `picker_rows`' length via `reset` on every refilter.
-    picker_list_state: ListState,
-    /// The picker's display rows for the active tab: section headers (grouped by
-    /// emote provider) interleaved with rows of emotes, after the
-    /// search filter. Recomputed when the search text, the tab, or the sets change.
-    picker_rows: Vec<PickerRow>,
-    /// Bounded LRU cache of lazily-created [`EmoteCell`] views, keyed by
-    /// `(url, name)` so live renames or aliases sharing a CDN URL rebuild
-    /// cleanly while off-screen emotes don't eagerly allocate entities.
-    picker_cells: PickerCellCache,
+    /// Emote-picker tab, search input, virtualized rows, and lazy cell cache.
+    picker: PickerState,
     /// Active Tab-completion cycle for the input box, if any.
     completion: Option<Completion>,
     /// The input autocomplete popup, when the word at the cursor is an
@@ -289,52 +217,22 @@ pub(crate) struct ChatView {
     /// The duration selected in the open pin-confirmation dialog (`None` =
     /// until the stream ends). Reset to the default on each dialog open.
     pin_duration_choice: Option<u32>,
-    /// A message the user jumped to (clicked in the mentions feed) that's briefly
-    /// flashed in the log to catch the eye; cleared once faded. A repaint tick is
-    /// re-armed while it's set (`flash_tick_pending`), like the viewer anim.
-    flash: Option<FlashTarget>,
-    /// A flash-fade repaint tick is already scheduled (one timer per view).
-    flash_tick_pending: bool,
-    /// A transient note shown over the log when a mention jump can't land (the
-    /// message aged out of the buffer), with the time it appeared so it fades on
-    /// the same tick as the row flash. View-local (not a shared model notice).
-    jump_note: Option<(SharedString, std::time::Instant)>,
-    /// The right-click message menu, while open.
-    row_menu: Option<RowMenu>,
+    /// Mention-jump row flash and aged-out message notice state.
+    jump_flash: JumpFlashState,
     /// The open per-pane chat filter popover, if any.
     filter_popup: Option<FilterPopup>,
-    /// Same replay guard for the events panel: the next event sequence number
-    /// this view expects (its seed covered everything below).
-    applied_event_seq: u64,
     /// This tab's recently-sent input lines, newest first, capped at
-    /// [`SENT_HISTORY_MAX`]. Up/Down (when no autocomplete popup is open) recalls
-    /// them into the input to edit and resend, shell-style. `/commands` and chat
-    /// lines both count; UI-only commands (`/chatters`) don't.
+    /// [`SENT_HISTORY_MAX`].
     sent_history: Vec<String>,
     /// While browsing `sent_history` with Up/Down, the index currently shown
     /// (0 = newest). `None` means we're on the live draft (not browsing).
     history_index: Option<usize>,
-    /// The in-progress text stashed when history browsing starts, restored when
-    /// you press Down past the newest entry (so browsing never loses your draft).
+    /// The in-progress text stashed when history browsing starts.
     history_draft: String,
-    /// True for exactly the one Change event a programmatic history recall causes,
-    /// so its `set_value` doesn't read as the user manually editing (which would
-    /// end browsing). Consumed by the Change handler.
+    /// True for the one Change event a programmatic history recall causes.
     history_setting: bool,
     /// Scoped image cache the chat log's emote/badge/icon `img()`s render through.
-    /// Unlike gpui's global asset cache (which never evicts — every image ever
-    /// drawn stays decoded in RAM for the process lifetime), this one tracks each
-    /// image's last-drawn time *inside its `load`* (called by gpui for every image
-    /// actually rendered each frame) and a timer sweep frees off-screen ones (see
-    /// [`crate::image_cache`]). On-screen images are re-stamped every frame, so they
-    /// are never evicted; off-screen ones re-decode transparently when scrolled
-    /// back. This needs no per-image-kind bookkeeping in the UI.
     image_cache: Entity<LruImageCache>,
-    /// The chat-log region as its own **cached child view** (see [`log`]): a
-    /// picker-emote animation tick dirties this `ChatView` (ancestors are always
-    /// dirtied), but the heavy log subtree reuses its cached prepaint/paint
-    /// unless *it* was notified. Everything that changes log content must go
-    /// through [`refresh_log`](Self::refresh_log).
     /// Which live activity card (Shared Chat, Hype Train, Poll, Prediction, …)
     /// is currently expanded under the activity strip.
     expanded_activity: Option<(bks_core::Platform, bks_platform::ActivitySlot)>,
@@ -346,7 +244,6 @@ pub(crate) struct ChatView {
     /// Whether the 1s activity countdown timer is armed.
     activity_timer_pending: bool,
     _input_sub: gpui::Subscription,
-    _picker_search_sub: gpui::Subscription,
 }
 
 impl ChatView {
@@ -393,67 +290,35 @@ impl ChatView {
         );
         let split = ChatPaneState::new(
             tabs::ChatPane::Split,
-            weak_self,
+            weak_self.clone(),
             if has_split { initial_len } else { 0 },
             if has_split { view_rows_generation } else { 0 },
             cx,
         );
         let _channel_sub = cx.subscribe(&channel, Self::on_channel_event);
 
-        // The events panel is virtualized like the log; seed it with the shared
-        // buffer's current events that pass this tab's kind filter.
-        let events_list_state = ListState::new(0, ListAlignment::Bottom, px(200.));
-        events_list_state.set_follow_mode(FollowMode::Tail);
-        let events_shown = filtered_event_seqs(
-            channel.read(cx),
-            config.event_kinds,
-            config.collapse_gift_subs,
-            config.show_test_donations,
-        );
-        events_list_state.reset(events_shown.len());
-        let applied_event_seq = channel.read(cx).next_event_seq();
+        // Cached Events and Mentions aux-panel child views (mirroring `LogView`).
+        let events_panel =
+            cx.new(|cx| EventsPanelView::new(weak_self.clone(), &channel, &config, cx));
+        let mentions_panel = cx.new(|cx| MentionsPanelView::new(weak_self, &mention_store, cx));
 
         // The placeholder is kept current by `composer_placeholder` on render
         // ("Send a message to Twitch + Kick", a login hint when logged out).
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(" Send a message"));
         let _input_sub = cx.subscribe_in(&input, window, Self::on_input_event);
 
-        let picker_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emotes…"));
-        // Re-filter the grid as the user types in the search box.
-        let _picker_search_sub =
-            cx.subscribe_in(&picker_search, window, Self::on_picker_search_event);
-        // Small overdraw on purpose: overdrawn rows are laid out + painted (just
-        // clipped), so their emotes animate invisibly — a big overdraw nearly
-        // doubles how many cells tick while the picker is open.
-        let picker_list_state = ListState::new(0, ListAlignment::Top, px(40.));
-
-        // Default the picker to the platform this tab actually has (Twitch when
-        // present, else Kick, else YouTube), so a single-platform tab opens on its
-        // own emotes.
-        let picker_tab = if !config.twitch_channel.is_empty() {
-            bks_core::Platform::Twitch
-        } else if !config.kick_channel.is_empty() {
-            bks_core::Platform::Kick
-        } else if !config.youtube_channel.is_empty() {
-            bks_core::Platform::YouTube
-        } else {
-            bks_core::Platform::TikTok
-        };
+        let picker = PickerState::new(&config, window, cx);
 
         // The app-wide image cache (shared across all tabs + picker), disk-backed
         // and swept of off-screen images on a single timer (see `crate::image_cache`).
         let image_cache = LruImageCache::shared(EMOTE_LIFETIME, EMOTE_SWEEP_INTERVAL, cx);
 
-        let _mention_sub = cx.observe(&mention_store, |_, _, cx| {
-            cx.notify();
-        });
-
         // A closed (or rebuilt) tab takes its usercard + viewer-list + search +
         // stream-tools windows with it.
         cx.on_release(|this: &mut Self, cx: &mut App| {
-            this.usercard.close(cx);
+            this.owned_windows.usercard.close(cx);
             this.viewer_list.close(cx);
-            this.search.close(cx);
+            this.owned_windows.search.close(cx);
             this.stream_tools.close(cx);
         })
         .detach();
@@ -474,56 +339,31 @@ impl ChatView {
             tab_id,
             mention_store,
             pending_mentions: Vec::new(),
-            _mention_sub,
             filter_generation: 0,
             dismissed_pins: std::collections::HashSet::new(),
-            expanded_gifts: std::collections::HashSet::new(),
-            expanded_gift_names: std::cell::RefCell::new(HashMap::new()),
             viewer_anims: HashMap::new(),
             viewer_anim_tick_pending: false,
-            usercard: child_window::ChildWindowSlot::default(),
+            events_panel,
+            mentions_panel,
+            owned_windows: OwnedChildWindows::default(),
             viewer_list: child_window::ChildWindowSlot::default(),
-            search: child_window::ChildWindowSlot::default(),
             stream_tools: child_window::ChildWindowSlot::default(),
             parent_window: window.window_handle(),
-            emote_popup: None,
-            link_preview: None,
-            link_preview_gen: 0,
+            popups: PopupState::default(),
             pin_overlay_height: std::rc::Rc::new(std::cell::Cell::new(px(0.))),
             replying_to: None,
-            thread_panel: None,
-            thread_cache: std::cell::RefCell::new(None),
-            mentions_panel: filtered::FilteredMessages::default(),
-            layout_drag: None,
-            layout_drag_dirty: false,
-            layout_drag_emit: None,
-            grid_bounds: std::rc::Rc::new(std::cell::Cell::new(gpui::Bounds::default())),
-            events_list_state,
-            events_shown,
-            mentions_list_state: crate::mentions::list_state(),
-            mentions_feed: crate::mentions::FeedList::default(),
+            thread: ThreadState::default(),
+            layout_drag: LayoutDragState::default(),
             pending_row_changes: Vec::new(),
-            thread_scroll: gpui::ScrollHandle::new(),
-            reply_chain_scroll: gpui::ScrollHandle::new(),
             scroll_to_newest: ScrollToNewest::default(),
             scroll_to_newest_attempts: [0, 0],
             picker_open: false,
-            #[cfg(test)]
-            picker_refresh_count: 0,
-            picker_tab,
-            picker_search,
-            picker_list_state,
-            picker_rows: Vec::new(),
-            picker_cells: PickerCellCache::default(),
+            picker,
             completion: None,
             popup: None,
             pin_duration_choice: Some(controller::Controller::PIN_DURATION_SECS),
-            flash: None,
-            flash_tick_pending: false,
-            jump_note: None,
-            row_menu: None,
+            jump_flash: JumpFlashState::default(),
             filter_popup: None,
-            applied_event_seq,
             sent_history: Vec::new(),
             history_index: None,
             history_draft: String::new(),
@@ -534,7 +374,6 @@ impl ChatView {
             seen_activity_ids: HashMap::new(),
             activity_timer_pending: false,
             _input_sub,
-            _picker_search_sub,
         };
         // Fetch the personal Twitch emote set right away (saved logins load
         // before tabs are built) so autocomplete has cross-channel sub emotes
@@ -663,13 +502,14 @@ impl ChatView {
             }
             self.view_rows_generation = *generation;
         }
-        self.mentions_panel
-            .apply(event, &self.mentions_list_state, |_, historical, msg| {
-                !historical
-                    && !msg.historical
-                    && self.filters.is_mentioned(msg)
-                    && !self.filters.is_hidden(msg)
+        {
+            let filters = self.filters.clone();
+            let all_tabs = self.config.mentions_all_tabs;
+            let panel_enabled = self.config.layout.contains(tabs::PanelKind::Mentions);
+            self.mentions_panel.update(cx, |panel, cx| {
+                panel.apply_channel_event(event, &filters, all_tabs, panel_enabled, cx);
             });
+        }
         match event {
             ChannelEvent::Appended {
                 index,
@@ -830,100 +670,29 @@ impl ChatView {
                 }
             }
             ChannelEvent::EventAppended { seq } => {
-                // Same replay guard as the row events: the seed already listed
-                // everything below the watermark, so a queued replay would
-                // duplicate the panel row.
-                if *seq < self.applied_event_seq {
-                    return;
-                }
-                self.applied_event_seq = *seq + 1;
-                // Filter-passing events append to this view's events panel.
-                // Looked up by stable sequence number: `None` means a burst
-                // already trimmed it past MAX_EVENTS — nothing to show.
-                // A one-sub batch's recipient replaces its summary's text in the
-                // panel (see `render_events_panel`), so re-measure that row.
-                let (grouped_parent, single_gift_summary) = {
-                    let channel = self.channel.read(cx);
-                    let parent = channel.event_at(*seq).and_then(|ev| ev.group);
-                    let single = parent.filter(|&g| {
-                        channel
-                            .event_at(g)
-                            .is_some_and(|s| s.details.gift_count == Some(1))
-                    });
-                    (parent, single)
-                };
-                if let Some(parent_seq) = grouped_parent {
-                    self.expanded_gift_names.borrow_mut().remove(&parent_seq);
-                }
-                if let Some(g) = single_gift_summary
-                    && let Some(ix) = self.events_shown.iter().rposition(|&s| s == g)
-                {
-                    self.events_list_state.remeasure_items(ix..ix + 1);
-                    cx.notify();
-                }
-                let (sound, passes) = {
-                    let channel = self.channel.read(cx);
-                    match channel.event_at(*seq) {
-                        // The per-kind alert ping (bell toggles in the events-
-                        // panel settings): a mass gift's per-recipient rows stay
-                        // silent (the batch announcement pings once), and the
-                        // model's claim plays one ping per event no matter how
-                        // many views share the channel (popouts/duplicate tabs).
-                        Some(ev) => {
-                            let allow_test = self.config.show_test_donations || !ev.details.is_test;
-                            let is_batch_child = ev.details.recipient.is_some()
-                                && ev.details.gift_batch_id.is_some();
-                            (
-                                allow_test
-                                    && self.config.event_sounds.enabled(ev.kind)
-                                    && ev.group.is_none()
-                                    && !is_batch_child
-                                    && channel.claim_event_sound(*seq),
-                                allow_test
-                                    && self.config.event_kinds.enabled(ev.kind)
-                                    && !(self.config.collapse_gift_subs && ev.group.is_some()),
-                            )
-                        }
-                        None => (false, false),
-                    }
-                };
-                if sound {
-                    crate::sound::play(crate::settings::SoundKind::Event);
-                }
+                let channel = self.channel.clone();
+                let config = self.config.clone();
+                let passes = self.events_panel.update(cx, |panel, cx| {
+                    panel.on_event_appended(*seq, &channel, &config, cx)
+                });
                 if passes {
-                    let ix = self.events_shown.len();
-                    self.events_shown.push_back(*seq);
-                    self.events_list_state.splice(ix..ix, 1);
                     cx.emit(TabActivity);
                 }
+                return;
             }
             ChannelEvent::EventsGrouped { seqs, .. } => {
-                if !self.config.collapse_gift_subs || seqs.is_empty() {
-                    return;
-                }
-                self.expanded_gift_names.borrow_mut().clear();
-                // Remove retroactively-grouped child rows from `events_shown`
-                // in reverse index order so earlier splice indices stay valid.
-                let mut removed = false;
-                for &seq in seqs.iter().rev() {
-                    if let Some(ix) = self.events_shown.iter().rposition(|&s| s == seq) {
-                        self.events_shown.remove(ix);
-                        self.events_list_state.splice(ix..ix + 1, 0);
-                        removed = true;
-                    }
-                }
-                if removed {
-                    cx.notify();
-                }
+                let collapse = self.config.collapse_gift_subs;
+                self.events_panel.update(cx, |panel, cx| {
+                    panel.on_events_grouped(seqs, collapse, cx);
+                });
+                return;
             }
             ChannelEvent::EventsTrimmed => {
                 let base = self.channel.read(cx).events_base;
-                while self.events_shown.front().is_some_and(|&s| s < base) {
-                    self.events_shown.pop_front();
-                    self.events_list_state.splice(0..1, 0);
-                }
-                self.expanded_gifts.retain(|&seq| seq >= base);
-                self.expanded_gift_names.borrow_mut().clear();
+                self.events_panel.update(cx, |panel, cx| {
+                    panel.on_events_trimmed(base, cx);
+                });
+                return;
             }
             ChannelEvent::RowsChanged(change) => {
                 self.queue_row_remeasure(change.clone(), cx);
@@ -936,7 +705,12 @@ impl ChatView {
                 cx.notify();
                 return;
             }
-            ChannelEvent::Repaint => {}
+            ChannelEvent::Repaint => {
+                let all_tabs = self.config.mentions_all_tabs;
+                self.mentions_panel.update(cx, |panel, cx| {
+                    panel.on_repaint(all_tabs, cx);
+                });
+            }
             ChannelEvent::PinsChanged => {
                 // Pins may have changed: drop dismissals whose pin is gone
                 // (unpinned/replaced/expired) so the restore chip only ever
@@ -991,8 +765,8 @@ impl ChatView {
                 return;
             }
             ChannelEvent::DonationStatusChanged => {
+                self.events_panel.update(cx, |panel, cx| panel.refresh(cx));
                 cx.emit(DonationStatusChanged);
-                cx.notify();
                 return;
             }
             ChannelEvent::Struck { .. } => return,
@@ -1016,23 +790,32 @@ impl ChatView {
         cx.defer(move |cx| {
             let _ = weak.update(cx, |this, cx| {
                 let changes = std::mem::take(&mut this.pending_row_changes);
-                let model = this.channel.read(cx);
-                for &pane_kind in this.active_panes() {
-                    let list_state = &this.pane(pane_kind).list_state;
-                    let mut start = None;
-                    let count = list_state.item_count().min(model.rows.len());
-                    for (ix, row) in model.rows.iter().take(count).enumerate() {
-                        if changes.iter().any(|change| change.matches(row)) {
-                            start.get_or_insert(ix);
-                        } else if let Some(first) = start.take() {
-                            list_state.remeasure_items(first..ix);
+                {
+                    let model = this.channel.read(cx);
+                    for &pane_kind in this.active_panes() {
+                        let list_state = &this.pane(pane_kind).list_state;
+                        let mut start = None;
+                        let count = list_state.item_count().min(model.rows.len());
+                        for (ix, row) in model.rows.iter().take(count).enumerate() {
+                            if changes.iter().any(|change| change.matches(row)) {
+                                start.get_or_insert(ix);
+                            } else if let Some(first) = start.take() {
+                                list_state.remeasure_items(first..ix);
+                            }
+                        }
+                        if let Some(first) = start {
+                            list_state.remeasure_items(first..count);
                         }
                     }
-                    if let Some(first) = start {
-                        list_state.remeasure_items(first..count);
-                    }
                 }
-                this.mentions_list_state.remeasure();
+                let all_tabs = this.config.mentions_all_tabs;
+                this.mentions_panel.update(cx, |panel, cx| {
+                    panel.on_rows_changed(&changes, all_tabs, cx);
+                });
+                let channel = this.channel.clone();
+                this.events_panel.update(cx, |panel, cx| {
+                    panel.on_rows_changed(&channel, &changes, cx);
+                });
                 this.refresh_log(cx);
                 cx.notify();
             });
@@ -1099,26 +882,24 @@ impl ChatView {
         }
         // Caches keyed on the old model's `rows_generation` would collide with
         // the new model's (each model counts from 0).
-        self.mentions_panel.invalidate();
-        self.mentions_list_state.reset(0);
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.invalidate(cx));
         self.filter_generation = self.filter_generation.wrapping_add(1);
         let picker_platforms = self.picker_platforms();
-        if !picker_platforms.contains(&self.picker_tab) {
-            self.picker_tab = picker_platforms
+        if !picker_platforms.contains(&self.picker.tab) {
+            self.picker.tab = picker_platforms
                 .first()
                 .copied()
                 .unwrap_or(bks_core::Platform::Twitch);
         }
-        *self.thread_cache.borrow_mut() = None;
-        self.expanded_gifts.clear();
-        self.expanded_gift_names.borrow_mut().clear();
+        *self.thread.cache.borrow_mut() = None;
         self._channel_sub = cx.subscribe(&channel, Self::on_channel_event);
         self.channel_key = key;
         self.channel = channel;
         self.viewer_anims.clear();
         self.sync_viewer_anims(cx);
         self.init_activity_state(true, cx);
-        if let Some(card) = self.usercard.view() {
+        if let Some(card) = self.owned_windows.usercard.view() {
             card.update(cx, |card, cx| {
                 card.reconnect(self.channel.clone(), self.font_size, cx)
             });
@@ -1153,7 +934,7 @@ impl ChatView {
         // The native-emote sets are per-channel (the viewed channel's locked
         // set + its follower emotes) — refetch them for the new one.
         self.refresh_personal_emotes(cx);
-        self.rebuild_events_shown(cx);
+        self.rebuild_events_shown(true, cx);
         if self.picker_open {
             self.refresh_picker_filter(cx);
         }
@@ -1164,19 +945,12 @@ impl ChatView {
 
     /// Re-derives the events panel's filtered rows from the shared buffer —
     /// after a kind-filter change or a reconnect to a different channel.
-    fn rebuild_events_shown(&mut self, cx: &mut Context<Self>) {
-        self.events_shown = filtered_event_seqs(
-            self.channel.read(cx),
-            self.config.event_kinds,
-            self.config.collapse_gift_subs,
-            self.config.show_test_donations,
-        );
-        self.events_list_state.reset(self.events_shown.len());
-        self.mentions_list_state.remeasure();
-        // The rebuild snapshots the buffer wholesale, so re-arm the replay
-        // watermark — a queued `EventAppended` the snapshot already includes
-        // would otherwise append its seq a second time.
-        self.applied_event_seq = self.channel.read(cx).next_event_seq();
+    fn rebuild_events_shown(&mut self, clear_expanded: bool, cx: &mut Context<Self>) {
+        let channel = self.channel.clone();
+        let config = self.config.clone();
+        self.events_panel.update(cx, |panel, cx| {
+            panel.rebuild(&channel, &config, clear_expanded, cx);
+        });
     }
 
     /// Updates mention matching for buffered and incoming messages.
@@ -1188,8 +962,8 @@ impl ChatView {
         std::sync::Arc::make_mut(&mut self.filters).mentions = mentions;
         self.filter_generation = self.filter_generation.wrapping_add(1);
         // The mentions panel's cached matches were computed with the old terms.
-        self.mentions_panel.invalidate();
-        self.mentions_list_state.reset(0);
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.invalidate(cx));
         self.update_search_options(false, cx);
         for &pane_kind in self.active_panes() {
             if self.chat_filter(pane_kind).only_mentions {
@@ -1211,8 +985,10 @@ impl ChatView {
     pub(crate) fn set_ignore(&mut self, ignore: bks_core::IgnoreList, cx: &mut Context<Self>) {
         std::sync::Arc::make_mut(&mut self.filters).ignore = ignore;
         self.filter_generation = self.filter_generation.wrapping_add(1);
-        // The search window's result membership is filtered by this list, but
-        // An ignore edit changes membership independently of incoming rows.
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.invalidate(cx));
+        // The search window's result membership is filtered by this list, so
+        // an ignore edit changes membership independently of incoming rows.
         self.update_search_options(true, cx);
         // Reset unless paused: a paused view must not re-measure (that snaps the
         // frozen view to the live bottom) — unpause_log resets when it resumes.
@@ -1248,8 +1024,8 @@ impl ChatView {
     ) {
         self.filters = filters;
         self.filter_generation = self.filter_generation.wrapping_add(1);
-        self.mentions_panel.invalidate();
-        self.mentions_list_state.reset(0);
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.invalidate(cx));
         self.update_search_options(true, cx);
         for &pane_kind in self.active_panes() {
             if self.pane(pane_kind).paused {
@@ -1264,6 +1040,8 @@ impl ChatView {
     /// shared all-tabs feed (the settings checkbox pushes the app-side copy here).
     pub(crate) fn set_mentions_all(&mut self, all: bool, cx: &mut Context<Self>) {
         self.config.mentions_all_tabs = all;
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.refresh(cx));
         cx.notify();
     }
 
@@ -1448,13 +1226,16 @@ impl ChatView {
     }
 
     pub(crate) fn refresh_panel_styles(&self, cx: &mut Context<Self>) {
+        self.events_panel.update(cx, |panel, cx| panel.refresh(cx));
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.refresh(cx));
         if let Some(viewers) = self.viewer_list.view() {
             viewers.update(cx, |view, cx| {
                 view.list.remeasure();
                 cx.notify();
             });
         }
-        if let Some(card) = self.usercard.view() {
+        if let Some(card) = self.owned_windows.usercard.view() {
             card.update(cx, |card, cx| card.refresh(self.font_size, cx));
         }
         self.update_search_options(false, cx);
@@ -1469,14 +1250,13 @@ impl ChatView {
             self.pane(pane).list_state.remeasure();
         }
         if self.config.layout.contains(tabs::PanelKind::Events) {
-            self.events_list_state.remeasure();
+            self.events_panel
+                .update(cx, |panel, cx| panel.remeasure(cx));
         }
         if self.config.layout.contains(tabs::PanelKind::Mentions) {
-            if self.config.mentions_all_tabs {
-                self.mentions_feed.remeasure();
-            } else {
-                self.mentions_list_state.remeasure();
-            }
+            let all_tabs = self.config.mentions_all_tabs;
+            self.mentions_panel
+                .update(cx, |panel, cx| panel.remeasure_active(all_tabs, cx));
         }
         self.refresh_log(cx);
         cx.notify();
@@ -1492,11 +1272,11 @@ impl ChatView {
             pane.paused_needs_reset = false;
         }
         self.resync_log_to_model(cx);
-        self.events_list_state.reset(self.events_shown.len());
-        self.mentions_panel.invalidate();
-        self.mentions_list_state.reset(0);
-        self.mentions_feed.remeasure();
-        if let Some(card) = self.usercard.view() {
+        self.events_panel
+            .update(cx, |panel, cx| panel.reset_measure(cx));
+        self.mentions_panel
+            .update(cx, |panel, cx| panel.remeasure_all(cx));
+        if let Some(card) = self.owned_windows.usercard.view() {
             card.update(cx, |_, cx| cx.notify());
         }
         self.refresh_log(cx);
@@ -1530,8 +1310,7 @@ impl ChatView {
         self.config.events_only = events_only;
         self.config.hide_sub_messages = hide_sub_messages;
         self.config.collapse_gift_subs = collapse_gift_subs;
-        self.expanded_gift_names.borrow_mut().clear();
-        self.rebuild_events_shown(cx);
+        self.rebuild_events_shown(false, cx);
         // "Events only" adds/removes rows from the main log: re-measure.
         self.remeasure(cx);
     }
@@ -1545,7 +1324,7 @@ impl ChatView {
     /// Toggles whether test donations appear in this tab's Events panel and log.
     pub(crate) fn set_show_test_donations(&mut self, show: bool, cx: &mut Context<Self>) {
         self.config.show_test_donations = show;
-        self.rebuild_events_shown(cx);
+        self.rebuild_events_shown(false, cx);
         self.layout_changed(cx);
     }
 
@@ -1641,18 +1420,18 @@ impl ChatView {
                         }
                     }
                 }
-                self.flash = Some(FlashTarget {
+                self.jump_flash.target = Some(FlashTarget {
                     platform,
                     msg_id: msg_id.to_string(),
                     started_at: std::time::Instant::now(),
                 });
-                self.jump_note = None;
+                self.jump_flash.note = None;
                 self.schedule_flash_tick(cx);
                 self.refresh_log_pane(target_pane, cx);
                 cx.notify();
             }
             None => {
-                self.jump_note = Some((
+                self.jump_flash.note = Some((
                     SharedString::from("That message is no longer in chat history"),
                     std::time::Instant::now(),
                 ));
@@ -1669,7 +1448,7 @@ impl ChatView {
         platform: bks_core::Platform,
         msg_id: &str,
     ) -> Option<f32> {
-        let flash = self.flash.as_ref()?;
+        let flash = self.jump_flash.target.as_ref()?;
         if flash.platform != platform || flash.msg_id != msg_id {
             return None;
         }
@@ -1677,7 +1456,7 @@ impl ChatView {
     }
 
     pub(crate) fn jump_note(&self) -> Option<SharedString> {
-        let (text, at) = self.jump_note.as_ref()?;
+        let (text, at) = self.jump_flash.note.as_ref()?;
         (at.elapsed() < JUMP_NOTE_DURATION).then(|| text.clone())
     }
 
@@ -1685,24 +1464,29 @@ impl ChatView {
     /// coalesced to one pending timer per view (like the viewer anim), clearing
     /// the target/note once it has fully faded.
     fn schedule_flash_tick(&mut self, cx: &mut Context<Self>) {
-        if self.flash_tick_pending {
+        if self.jump_flash.tick_pending {
             return;
         }
-        self.flash_tick_pending = true;
+        self.jump_flash.tick_pending = true;
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(FLASH_TICK).await;
             let _ = view.update(cx, |view, cx| {
-                view.flash_tick_pending = false;
-                let flash_done = view.flash.as_ref().is_none_or(|f| f.strength().is_none());
+                view.jump_flash.tick_pending = false;
+                let flash_done = view
+                    .jump_flash
+                    .target
+                    .as_ref()
+                    .is_none_or(|f| f.strength().is_none());
                 if flash_done {
-                    view.flash = None;
+                    view.jump_flash.target = None;
                 }
                 let note_done = view
-                    .jump_note
+                    .jump_flash
+                    .note
                     .as_ref()
                     .is_none_or(|(_, at)| at.elapsed() >= JUMP_NOTE_DURATION);
                 if note_done {
-                    view.jump_note = None;
+                    view.jump_flash.note = None;
                 }
                 // Re-arm while anything is still animating; otherwise let it settle.
                 if !flash_done || !note_done {

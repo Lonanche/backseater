@@ -298,7 +298,8 @@ impl SettingsView {
                 gpui::rgb(render::live_text()).into(),
             ),
             ProviderConnectionState::Connecting => {
-                (gpui::rgb(0xf59e0b).into(), gpui::rgb(0xf59e0b).into())
+                let warn: gpui::Hsla = gpui::rgb(render::palette().warning_color()).into();
+                (warn, warn)
             }
             ProviderConnectionState::Error(_) => (
                 gpui::rgb(render::highlight_error().1).into(),
@@ -794,7 +795,7 @@ impl SettingsView {
                         gpui_component::Icon::new(IconName::TriangleAlert)
                             .size(px(13.))
                             .mt(px(1.))
-                            .text_color(gpui::rgb(0xf59e0b)),
+                            .text_color(gpui::rgb(render::palette().warning_color())),
                     )
                     .child(
                         div()

@@ -339,6 +339,46 @@ pub(crate) fn switch_row(
     )
 }
 
+/// A compact `–  value  +` stepper control used by numeric settings (font size,
+/// suppressed opacity, overlay sizing). Returns the `h_flex()` container so
+/// callers that need an extra trailing action (like the font-size Reset button)
+/// can chain `.child(...)` directly.
+pub(crate) fn stepper_control(
+    id_prefix: &'static str,
+    label: impl Into<SharedString>,
+    label_width: Pixels,
+    (dec_disabled, inc_disabled): (bool, bool),
+    on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            Button::new(SharedString::from(format!("{id_prefix}-dec")))
+                .label("–")
+                .small()
+                .outline()
+                .disabled(dec_disabled)
+                .on_click(on_dec),
+        )
+        .child(
+            div()
+                .w(label_width)
+                .text_center()
+                .text_size(px(13.))
+                .child(label.into()),
+        )
+        .child(
+            Button::new(SharedString::from(format!("{id_prefix}-inc")))
+                .label("+")
+                .small()
+                .outline()
+                .disabled(inc_disabled)
+                .on_click(on_inc),
+        )
+}
+
 /// One row of the mod-button editor card: a fixed-width label and its control
 /// (top-aligned, since the Icon row's control is two lines tall).
 pub(super) fn editor_row(label: &str, control: gpui::AnyElement) -> gpui::AnyElement {

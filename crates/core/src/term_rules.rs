@@ -245,6 +245,66 @@ fn platform_token(platform: Platform) -> &'static str {
     }
 }
 
+/// Generates a thin public wrapper type (e.g. [`IgnoreList`](crate::IgnoreList),
+/// [`SuppressList`](crate::SuppressList)) around [`TermRules`] so duplicate
+/// wrapper boilerplate isn't maintained twice.
+macro_rules! define_term_rule_list {
+    (
+        $(#[$meta:meta])*
+        pub struct $name:ident;
+        new_doc = $new_doc:literal;
+        match_doc = $match_doc:literal;
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Default)]
+        pub struct $name(crate::term_rules::TermRules);
+
+        impl $name {
+            #[doc = $new_doc]
+            pub fn new(entries: impl IntoIterator<Item = String>) -> Self {
+                Self(crate::term_rules::TermRules::new(entries))
+            }
+
+            #[doc = $match_doc]
+            pub fn matches_message(&self, msg: &crate::message::Message) -> bool {
+                self.0.matches_message(msg)
+            }
+
+            /// Whether the list has no rules (so the UI can skip building/applying it).
+            pub fn is_empty(&self) -> bool {
+                self.0.is_empty()
+            }
+        }
+    };
+}
+pub(crate) use define_term_rule_list;
+
+#[cfg(test)]
+pub(crate) fn test_message(platform: Platform, login: &str, text: &str) -> Message {
+    Message {
+        id: String::new(),
+        platform,
+        channel: String::new(),
+        timestamp: chrono::Utc::now(),
+        author: Author {
+            login: login.into(),
+            display_name: login.into(),
+            ..Default::default()
+        },
+        elements: Vec::new(),
+        raw_text: text.into(),
+        reply: None,
+        first_message: false,
+        highlighted: false,
+        historical: false,
+        is_action: false,
+        returning_chatter: false,
+        effect: None,
+        reward_id: None,
+        source: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::TermRules;

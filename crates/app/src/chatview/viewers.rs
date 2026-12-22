@@ -104,7 +104,7 @@ impl Render for ViewerListView {
         let content = match &self.data.state {
             viewerlist::State::Loading => div().child("loading viewer list…").into_any_element(),
             viewerlist::State::Failed(error) => div()
-                .text_color(gpui::rgb(0xe05d5d))
+                .text_color(gpui::rgb(render::highlight_error().1))
                 .child(error.clone())
                 .into_any_element(),
             viewerlist::State::Loaded(_) => gpui::list(self.list.clone(), move |ix, _, cx| {

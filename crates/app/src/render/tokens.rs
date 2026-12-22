@@ -557,212 +557,106 @@ pub type AutoModClick = Rc<dyn Fn(&str, bool, &mut Window, &mut App)>;
 /// Shared per-render callback dispatcher implemented once per `LogView::render`
 /// (in one `Rc<dyn RowDelegate>`) to avoid allocating up to ~8 heap closures and
 /// cloning `msg.id` repeatedly on every visible chat row.
+///
+/// Every method defaults to a no-op so partial delegates (e.g. callback
+/// adapters or mention-only event rows) only override the actions they handle.
 pub trait RowDelegate {
-    fn on_name_click(&self, platform: Platform, msg_id: &str, window: &mut Window, cx: &mut App);
+    fn on_name_click(
+        &self,
+        _platform: Platform,
+        _msg_id: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
     fn on_name_right_click(
         &self,
-        platform: Platform,
-        display_name: &str,
-        window: &mut Window,
-        cx: &mut App,
-    );
-    fn on_mention_click(&self, platform: Platform, login: &str, window: &mut Window, cx: &mut App);
-    fn on_link_hover(&self, cx: &mut App);
+        _platform: Platform,
+        _display_name: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+    fn on_mention_click(
+        &self,
+        _platform: Platform,
+        _login: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+    fn on_link_hover(&self, _cx: &mut App) {}
     fn on_link_preview_hover(
         &self,
-        url: &str,
-        entered: bool,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    );
+        _url: &str,
+        _entered: bool,
+        _pos: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
     fn on_emote_click(
         &self,
-        emote: &Emote,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    );
+        _emote: &Emote,
+        _pos: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
     fn on_seventv_link_click(
         &self,
-        id: &str,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    );
-    fn on_reply_click(&self, platform: Platform, msg_id: &str, window: &mut Window, cx: &mut App);
+        _id: &str,
+        _pos: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+    fn on_reply_click(
+        &self,
+        _platform: Platform,
+        _msg_id: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
     fn on_thread_click(
         &self,
-        msg_id: &str,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    );
-    fn on_pin_click(&self, platform: Platform, msg_id: &str, window: &mut Window, cx: &mut App);
+        _msg_id: &str,
+        _pos: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+    fn on_pin_click(
+        &self,
+        _platform: Platform,
+        _msg_id: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
     fn on_mod_click(
         &self,
-        platform: Platform,
-        msg_id: &str,
-        command: &str,
-        window: &mut Window,
-        cx: &mut App,
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Internal zero-closure dispatch enums for shared delegate vs legacy callbacks
-// ---------------------------------------------------------------------------
-
-pub(super) enum NameClickAction {
-    Callback(NameClick),
-    Delegated {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-        msg_id: SharedString,
-    },
-    Mention {
-        cb: MentionClick,
-        login: SharedString,
-    },
-}
-
-impl NameClickAction {
-    fn invoke(&self, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(window, cx),
-            Self::Delegated {
-                delegate,
-                platform,
-                msg_id,
-            } => delegate.on_name_click(*platform, msg_id, window, cx),
-            Self::Mention { cb, login } => cb(login, window, cx),
-        }
-    }
-}
-
-pub(super) enum NameRightClickAction {
-    Callback(NameRightClick),
-    Delegated {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-        display_name: SharedString,
-    },
-}
-
-impl NameRightClickAction {
-    fn invoke(&self, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(window, cx),
-            Self::Delegated {
-                delegate,
-                platform,
-                display_name,
-            } => delegate.on_name_right_click(*platform, display_name, window, cx),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum MentionClickAction {
-    Callback(MentionClick),
-    Delegated {
-        delegate: Rc<dyn RowDelegate>,
-        platform: Platform,
-    },
-}
-
-impl MentionClickAction {
-    fn invoke(&self, login: &str, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(login, window, cx),
-            Self::Delegated { delegate, platform } => {
-                delegate.on_mention_click(*platform, login, window, cx)
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum LinkHoverAction {
-    Callback(LinkHover),
-    Delegated(Rc<dyn RowDelegate>),
-}
-
-impl LinkHoverAction {
-    fn invoke(&self, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(cx),
-            Self::Delegated(d) => d.on_link_hover(cx),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum LinkPreviewHoverAction {
-    Callback(LinkPreviewHover),
-    Delegated(Rc<dyn RowDelegate>),
-}
-
-impl LinkPreviewHoverAction {
-    fn invoke(
-        &self,
-        url: &str,
-        entered: bool,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
+        _platform: Platform,
+        _msg_id: &str,
+        _command: &str,
+        _window: &mut Window,
+        _cx: &mut App,
     ) {
-        match self {
-            Self::Callback(cb) => cb(url, entered, pos, window, cx),
-            Self::Delegated(d) => d.on_link_preview_hover(url, entered, pos, window, cx),
-        }
     }
 }
 
-#[derive(Clone)]
-pub(super) enum EmoteClickAction {
-    Callback(EmoteClick),
-    Delegated(Rc<dyn RowDelegate>),
-}
-
-impl EmoteClickAction {
-    fn invoke(
-        &self,
-        emote: &Emote,
-        pos: gpui::Point<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        match self {
-            Self::Callback(cb) => cb(emote, pos, window, cx),
-            Self::Delegated(d) => d.on_emote_click(emote, pos, window, cx),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum SeventvLinkClickAction {
-    Callback(SeventvLinkClick),
-    Delegated(Rc<dyn RowDelegate>),
-}
-
-impl SeventvLinkClickAction {
-    fn invoke(&self, id: &str, pos: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut App) {
-        match self {
-            Self::Callback(cb) => cb(id, pos, window, cx),
-            Self::Delegated(d) => d.on_seventv_link_click(id, pos, window, cx),
-        }
-    }
-}
-
-/// Token-level handlers passed to [`push_message_elements`].
+/// Token-level delegate + capability flags passed to [`push_message_elements`].
+/// Both `LogView`'s hoisted `Rc<dyn RowDelegate>` and legacy `RowHandlers`
+/// callbacks flow through this single unified dispatch path.
 #[derive(Default)]
 pub(super) struct ElementHandlers {
-    pub(super) mention_click: Option<MentionClickAction>,
-    pub(super) link_hover: Option<LinkHoverAction>,
-    pub(super) link_preview_hover: Option<LinkPreviewHoverAction>,
-    pub(super) emote_click: Option<EmoteClickAction>,
-    pub(super) seventv_link_click: Option<SeventvLinkClickAction>,
+    pub(super) delegate: Option<Rc<dyn RowDelegate>>,
+    pub(super) mention_click: bool,
+    pub(super) link_hover: bool,
+    pub(super) link_preview_hover: bool,
+    pub(super) emote_click: bool,
+    pub(super) seventv_link_click: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -977,7 +871,6 @@ fn push_text_words_styled(
 
 /// Pushes a body text run, detecting URLs word-by-word when link handlers are
 /// active.
-#[allow(clippy::too_many_arguments)]
 fn push_run(
     tokens: &mut Vec<gpui::AnyElement>,
     ctx: &RenderCtx,
@@ -985,19 +878,23 @@ fn push_run(
     text: &str,
     color: Option<u32>,
     italic: bool,
-    seventv_link_click: Option<&SeventvLinkClickAction>,
-    link_hover: Option<&LinkHoverAction>,
-    link_preview_hover: Option<&LinkPreviewHoverAction>,
+    handlers: &ElementHandlers,
 ) {
-    if seventv_link_click.is_none() && link_hover.is_none() {
+    let Some(delegate) = handlers
+        .delegate
+        .as_ref()
+        .filter(|_| handlers.seventv_link_click || handlers.link_hover)
+    else {
         return push_text_words_styled(tokens, ctx, ordinal, text, color, italic);
-    }
+    };
     for chunk in split_words_iter(text) {
         let word = chunk.trim_end();
         let trailing = &chunk[word.len()..];
 
-        if let (Some(cb), Some(id)) = (seventv_link_click, seventv_emote_id(word)) {
-            tokens.push(seventv_link_token(ctx, ordinal, word, id, cb.clone()));
+        if handlers.seventv_link_click
+            && let Some(id) = seventv_emote_id(word)
+        {
+            tokens.push(seventv_link_token(ctx, ordinal, word, id, delegate.clone()));
             if !trailing.is_empty() {
                 tokens.push(text_token_styled(
                     ctx,
@@ -1010,15 +907,7 @@ fn push_run(
                 ));
             }
         } else if is_url(word) {
-            push_link(
-                tokens,
-                ctx,
-                ordinal,
-                word,
-                word,
-                link_hover,
-                link_preview_hover,
-            );
+            push_link(tokens, ctx, ordinal, word, word, handlers);
             if !trailing.is_empty() {
                 tokens.push(text_token_styled(
                     ctx,
@@ -1056,7 +945,7 @@ fn seventv_link_token(
     ordinal: &mut usize,
     text: &str,
     emote_id: String,
-    on_click: SeventvLinkClickAction,
+    delegate: Rc<dyn RowDelegate>,
 ) -> gpui::AnyElement {
     let ord = *ordinal;
     *ordinal += 1;
@@ -1080,7 +969,7 @@ fn seventv_link_token(
         MouseButton::Left,
         move |ev: &gpui::MouseUpEvent, window, cx| {
             if !sel.as_ref().is_some_and(Selection::has_selection) {
-                on_click.invoke(&emote_id, ev.position, window, cx);
+                delegate.on_seventv_link_click(&emote_id, ev.position, window, cx);
             }
         },
     )
@@ -1154,14 +1043,17 @@ pub(super) fn split_words(text: &str) -> Vec<&str> {
 /// The author-name token. Renders solid, gradient (7TV per-character highlights
 /// in a single shaped [`StyledText`]), or fallback colored text; selectable when
 /// `ctx.selection` is `Some`, plain [`StyledText`] when `None`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn name_token(
     ctx: &RenderCtx,
     ordinal: &mut usize,
     text: String,
     color: u32,
     paint: Option<&NamePaint>,
-    click: Option<NameClickAction>,
-    right_click: Option<NameRightClickAction>,
+    delegate: Option<&Rc<dyn RowDelegate>>,
+    platform: Platform,
+    click_id: Option<SharedString>,
+    right_click_name: Option<SharedString>,
 ) -> gpui::AnyElement {
     let base = if text.ends_with(' ') {
         div()
@@ -1206,9 +1098,10 @@ pub(super) fn name_token(
         Some(_) => base,
     };
 
-    if click.is_none() && right_click.is_none() {
+    let Some(delegate) = delegate.filter(|_| click_id.is_some() || right_click_name.is_some())
+    else {
         return base.child(inner).into_any_element();
-    }
+    };
     let sel = ctx.selection.cloned();
     let mut wrapper = base
         .id(ctx.ids.token(click_ord))
@@ -1216,8 +1109,9 @@ pub(super) fn name_token(
         .border_b_1()
         .border_color(gpui::transparent_black())
         .hover(move |s| s.border_color(rgb(color)));
-    if let Some(click) = click {
+    if let Some(click_id) = click_id {
         let sel = sel.clone();
+        let d = delegate.clone();
         if sel.is_none() {
             // Without drag-select (e.g. inside an expandable event row), stop
             // left mouse-down from bubbling to a parent row toggle.
@@ -1225,16 +1119,17 @@ pub(super) fn name_token(
         }
         wrapper = wrapper.on_mouse_up(MouseButton::Left, move |_, window, cx| {
             if !sel.as_ref().is_some_and(Selection::has_selection) {
-                click.invoke(window, cx);
+                d.on_name_click(platform, &click_id, window, cx);
             }
         });
     }
-    if let Some(right_click) = right_click {
+    if let Some(display_name) = right_click_name {
+        let d = delegate.clone();
         wrapper = wrapper
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Right, move |_, window, cx| {
                 if !sel.as_ref().is_some_and(Selection::has_selection) {
-                    right_click.invoke(window, cx);
+                    d.on_name_right_click(platform, &display_name, window, cx);
                 }
             });
     }
@@ -1307,8 +1202,7 @@ fn push_link(
     ordinal: &mut usize,
     url: &str,
     text: &str,
-    on_hover: Option<&LinkHoverAction>,
-    preview_hover: Option<&LinkPreviewHoverAction>,
+    handlers: &ElementHandlers,
 ) {
     let pieces = if text.len() > LONG_WORD_CHARS && text.chars().count() > LONG_WORD_CHARS {
         break_long_word(text)
@@ -1317,12 +1211,17 @@ fn push_link(
     };
     let link_id = ctx.ids.link_hover_id(url);
     let url_shared = SharedString::from(url.to_string());
+    let link_hover = handlers.link_hover;
+    let link_preview = handlers.link_preview_hover;
     for piece in pieces {
         let ord = *ordinal;
         *ordinal += 1;
         let url_owned = url_shared.clone();
-        let preview_hover = preview_hover.cloned();
-        let preview_url = preview_hover.as_ref().map(|_| url_shared.clone());
+        let delegate = (link_hover || link_preview)
+            .then_some(handlers.delegate.as_ref())
+            .flatten()
+            .cloned();
+        let preview_url = (link_preview && delegate.is_some()).then(|| url_shared.clone());
 
         match ctx.selection {
             Some(selection) => {
@@ -1330,7 +1229,6 @@ fn push_link(
                 let sel = selection.clone();
                 let hovered = selection.is_link_hovered(link_id);
                 let hover_sel = selection.clone();
-                let on_hover = on_hover.cloned();
                 tokens.push(
                     div()
                         .id(ctx.ids.token(ord))
@@ -1340,12 +1238,13 @@ fn push_link(
                         .on_hover(move |entered, window, cx| {
                             let id = entered.then_some(link_id);
                             if hover_sel.set_hovered_link(id)
-                                && let Some(cb) = &on_hover
+                                && link_hover
+                                && let Some(d) = &delegate
                             {
-                                cb.invoke(cx);
+                                d.on_link_hover(cx);
                             }
-                            if let (Some(cb), Some(preview_url)) = (&preview_hover, &preview_url) {
-                                cb.invoke(
+                            if let (Some(d), Some(preview_url)) = (&delegate, &preview_url) {
+                                d.on_link_preview_hover(
                                     preview_url,
                                     *entered,
                                     window.mouse_position(),
@@ -1373,9 +1272,15 @@ fn push_link(
                     .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                         confirm_open_url(url_owned.to_string(), window, cx);
                     });
-                if let (Some(cb), Some(preview_url)) = (preview_hover, preview_url) {
+                if let (Some(d), Some(preview_url)) = (delegate, preview_url) {
                     el = el.on_hover(move |entered, window, cx| {
-                        cb.invoke(&preview_url, *entered, window.mouse_position(), window, cx);
+                        d.on_link_preview_hover(
+                            &preview_url,
+                            *entered,
+                            window.mouse_position(),
+                            window,
+                            cx,
+                        );
                     });
                 }
                 tokens.push(el.child(StyledText::new(piece)).into_any_element());
@@ -1485,9 +1390,7 @@ pub(super) fn push_message_elements(
                     &shown,
                     text_color,
                     msg.is_action,
-                    handlers.seventv_link_click.as_ref(),
-                    handlers.link_hover.as_ref(),
-                    handlers.link_preview_hover.as_ref(),
+                    handlers,
                 );
             }
             MessageElement::Emote(emote) => {
@@ -1517,8 +1420,10 @@ pub(super) fn push_message_elements(
                             cx,
                         )
                     });
-                if let Some(cb) = &handlers.emote_click {
-                    let cb = cb.clone();
+                if handlers.emote_click
+                    && let Some(d) = &handlers.delegate
+                {
+                    let d = d.clone();
                     let emote = emote.clone();
                     let sel = ctx.selection.cloned();
                     if sel.is_none() {
@@ -1529,7 +1434,7 @@ pub(super) fn push_message_elements(
                         MouseButton::Left,
                         move |ev: &gpui::MouseUpEvent, window, cx| {
                             if !sel.as_ref().is_some_and(Selection::has_selection) {
-                                cb.invoke(&emote, ev.position, window, cx);
+                                d.on_emote_click(&emote, ev.position, window, cx);
                             }
                         },
                     );
@@ -1594,42 +1499,35 @@ pub(super) fn push_message_elements(
                     msg.is_action,
                     false,
                 );
-                match &handlers.mention_click {
-                    Some(cb) => {
-                        let cb = cb.clone();
-                        let login = login.clone();
-                        let sel = ctx.selection.cloned();
-                        let mut el = div()
-                            .id(ctx.ids.token(ord))
-                            .cursor_pointer()
-                            .hover(|s| s.underline());
-                        if sel.is_none() {
-                            el = el
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-                        }
-                        tokens.push(
-                            el.on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                                if !sel.as_ref().is_some_and(Selection::has_selection) {
-                                    cb.invoke(&login, window, cx);
-                                }
-                            })
-                            .child(token)
-                            .into_any_element(),
-                        );
+                if handlers.mention_click
+                    && let Some(d) = &handlers.delegate
+                {
+                    let d = d.clone();
+                    let platform = msg.platform;
+                    let login = login.clone();
+                    let sel = ctx.selection.cloned();
+                    let mut el = div()
+                        .id(ctx.ids.token(ord))
+                        .cursor_pointer()
+                        .hover(|s| s.underline());
+                    if sel.is_none() {
+                        el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
                     }
-                    None => tokens.push(token),
+                    tokens.push(
+                        el.on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                            if !sel.as_ref().is_some_and(Selection::has_selection) {
+                                d.on_mention_click(platform, &login, window, cx);
+                            }
+                        })
+                        .child(token)
+                        .into_any_element(),
+                    );
+                } else {
+                    tokens.push(token);
                 }
             }
             MessageElement::Link(link) => {
-                push_link(
-                    tokens,
-                    ctx,
-                    ordinal,
-                    &link.url,
-                    link.display(),
-                    handlers.link_hover.as_ref(),
-                    handlers.link_preview_hover.as_ref(),
-                );
+                push_link(tokens, ctx, ordinal, &link.url, link.display(), handlers);
             }
         }
     }

@@ -158,41 +158,23 @@ impl SettingsView {
         self.with_app(cx, move |app, cx| app.set_overlay_server(next, cx));
     }
 
-    fn stepper_control(
+    fn overlay_stepper(
         id_prefix: &'static str,
         label: String,
-        (dec_disabled, inc_disabled): (bool, bool),
+        disabled: (bool, bool),
         on_dec: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         on_inc: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new(SharedString::from(format!("{id_prefix}-dec")))
-                    .label("–")
-                    .small()
-                    .outline()
-                    .disabled(dec_disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| on_dec(this, cx))),
-            )
-            .child(
-                div()
-                    .w(px(58.))
-                    .text_center()
-                    .text_size(px(13.))
-                    .child(SharedString::from(label)),
-            )
-            .child(
-                Button::new(SharedString::from(format!("{id_prefix}-inc")))
-                    .label("+")
-                    .small()
-                    .outline()
-                    .disabled(inc_disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| on_inc(this, cx))),
-            )
-            .into_any_element()
+        stepper_control(
+            id_prefix,
+            label,
+            px(58.),
+            disabled,
+            cx.listener(move |this, _, _, cx| on_dec(this, cx)),
+            cx.listener(move |this, _, _, cx| on_inc(this, cx)),
+        )
+        .into_any_element()
     }
 
     pub(super) fn tab_overlay_section(
@@ -468,7 +450,7 @@ impl SettingsView {
                 }),
             ));
 
-        let max_ctrl = Self::stepper_control(
+        let max_ctrl = Self::overlay_stepper(
             "overlay-max-msgs",
             format!("{}", cfg.max_messages),
             (cfg.max_messages <= 5, cfg.max_messages >= 100),
@@ -517,7 +499,7 @@ impl SettingsView {
             ));
 
         if let Some(secs) = cfg.fade_after_secs {
-            let fade_ctrl = Self::stepper_control(
+            let fade_ctrl = Self::overlay_stepper(
                 "overlay-fade-secs",
                 format!("{secs} s"),
                 (secs <= 5, secs >= 300),
@@ -544,7 +526,7 @@ impl SettingsView {
             ));
         }
 
-        let font_size_ctrl = Self::stepper_control(
+        let font_size_ctrl = Self::overlay_stepper(
             "overlay-font-size",
             format!("{:.0} px", cfg.font_size),
             (cfg.font_size <= 10.0, cfg.font_size >= 64.0),
@@ -561,7 +543,7 @@ impl SettingsView {
             cx,
         );
 
-        let emote_scale_ctrl = Self::stepper_control(
+        let emote_scale_ctrl = Self::overlay_stepper(
             "overlay-emote-scale",
             format!("{:.2}x", cfg.emote_scale),
             (cfg.emote_scale <= 1.0, cfg.emote_scale >= 3.0),
@@ -578,7 +560,7 @@ impl SettingsView {
             cx,
         );
 
-        let message_gap_ctrl = Self::stepper_control(
+        let message_gap_ctrl = Self::overlay_stepper(
             "overlay-message-gap",
             format!("{:.0} px", cfg.message_gap),
             (cfg.message_gap <= 0.0, cfg.message_gap >= 32.0),
@@ -596,7 +578,7 @@ impl SettingsView {
         );
 
         let bg_opacity_pct = (cfg.bg_opacity * 100.0).round() as i32;
-        let bg_opacity_ctrl = Self::stepper_control(
+        let bg_opacity_ctrl = Self::overlay_stepper(
             "overlay-bg-opacity",
             format!("{bg_opacity_pct}%"),
             (bg_opacity_pct <= 0, bg_opacity_pct >= 100),

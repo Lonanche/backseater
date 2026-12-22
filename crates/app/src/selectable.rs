@@ -32,25 +32,15 @@ pub(crate) struct TextStyleSamples(pub RefCell<Vec<(SharedString, Pixels)>>);
 #[cfg(test)]
 impl gpui::Global for TextStyleSamples {}
 
-/// Highlight color painted behind selected text (a translucent blue).
+/// Highlight color painted behind selected text (theme-derived translucent tint).
 fn selection_color() -> Hsla {
-    Hsla {
-        h: 0.6,
-        s: 0.8,
-        l: 0.5,
-        a: 0.35,
-    }
+    crate::render::palette().selection_bg()
 }
 
 /// Solid border drawn around a selected emote. An opaque emote covers the tint
-/// fill, so a bright frame is what actually reads as "selected".
+/// fill, so a crisp frame is what actually reads as "selected".
 fn selection_border() -> Hsla {
-    Hsla {
-        h: 0.6,
-        s: 0.9,
-        l: 0.65,
-        a: 0.95,
-    }
+    crate::render::palette().selection_border()
 }
 
 /// One laid-out text token, recorded during paint so the owning view can

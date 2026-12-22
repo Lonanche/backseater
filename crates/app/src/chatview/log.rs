@@ -102,7 +102,7 @@ impl render::RowDelegate for LogRowDelegate {
     ) {
         let popup = EmotePopup::from_emote(emote, pos);
         self.host.update(cx, |this, cx| {
-            this.emote_popup = Some(popup);
+            this.popups.emote_popup = Some(popup);
             cx.notify();
         });
     }

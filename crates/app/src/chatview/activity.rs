@@ -487,12 +487,13 @@ impl ChatView {
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let p = render::palette();
         let ratio = (ht.progress as f32 / ht.goal.max(1) as f32).clamp(0.0, 1.0);
         let pct = (ratio * 100.0).round();
         let fill: gpui::Hsla = if ht.is_golden_kappa {
-            gpui::rgb(0xF59E0B).into()
+            gpui::rgb(p.activity_golden_kappa()).into()
         } else if ht.is_treasure {
-            gpui::rgb(0x14B8A6).into()
+            gpui::rgb(p.activity_treasure()).into()
         } else {
             cx.theme().primary
         };
@@ -560,97 +561,15 @@ impl ChatView {
         twitch_url: Option<&str>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let total: u64 = poll.choices.iter().map(|c| c.votes).sum();
-        let max_votes = poll.choices.iter().map(|c| c.votes).max().unwrap_or(0);
-        let ended = poll.status != PollStatus::Active;
-
-        let mut col = v_flex().w_full().gap_1p5();
-        for c in &poll.choices {
-            let ratio = if total > 0 {
-                (c.votes as f32 / total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let pct = (ratio * 100.0).round();
-            let is_winner = ended && max_votes > 0 && c.votes == max_votes;
-            let fill: gpui::Hsla = if is_winner {
-                gpui::rgb(0x10B981).into()
-            } else {
-                cx.theme().primary
-            };
-            col = col.child(inline_option_bar(
-                ratio,
-                fill,
-                is_winner,
-                c.title.clone(),
-                format!("{pct:.0}% · {}", c.votes),
-                None,
-                cx,
-            ));
-        }
-
-        let open_url = twitch_url.map(str::to_owned);
-        let mut meta_parts = vec![format!(
-            "{total} {}",
-            bks_core::plural(total, "vote", "votes")
-        )];
-        if poll.channel_points_voting_enabled && poll.channel_points_per_vote > 0 {
-            meta_parts.push(format!("+{} pts/vote", poll.channel_points_per_vote));
-        }
-        let footer = h_flex()
-            .w_full()
-            .pt_0p5()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(meta_parts.join(" · "))),
-            );
-
-        let mut actions = h_flex().items_center().gap_1p5().flex_wrap();
-        if is_broadcaster && poll.status == PollStatus::Active {
-            let poll_id_end = poll.id.clone();
-            let poll_id_arch = poll.id.clone();
-            actions = actions
-                .child(
-                    Button::new("poll-end-btn")
-                        .label("End Poll")
-                        .outline()
-                        .xsmall()
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.controller.end_poll(poll_id_end.clone(), false);
-                        })),
-                )
-                .child(
-                    Button::new("poll-archive-btn")
-                        .label("Archive")
-                        .ghost()
-                        .xsmall()
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.controller.end_poll(poll_id_arch.clone(), true);
-                        })),
-                );
-        }
-        actions = actions.when_some(open_url, |actions, open_url| {
-            actions.child(
-                Button::new("poll-vote-twitch")
-                    .label("Vote on Twitch")
-                    .icon(IconName::ExternalLink)
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.open_url(&open_url);
-                    })),
-            )
-        });
-        col.child(footer.child(actions)).into_any_element()
+        poll_card_body(
+            poll,
+            &self.controller,
+            "poll",
+            is_broadcaster,
+            twitch_url,
+            true,
+            cx,
+        )
     }
 
     fn render_prediction_card(
@@ -660,122 +579,19 @@ impl ChatView {
         twitch_url: Option<&str>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let total_pts: u64 = pred.outcomes.iter().map(|o| o.channel_points).sum();
-        let mut col = v_flex().w_full().gap_1p5();
-
-        for (ix, o) in pred.outcomes.iter().enumerate() {
-            let color_hex = match o.color.as_str() {
-                "PINK" => 0xF5009B,
-                "BLUE" => 0x387AFF,
-                _ if ix % 2 == 0 => 0x387AFF,
-                _ => 0xF5009B,
-            };
-            let fill: gpui::Hsla = gpui::rgb(color_hex).into();
-            let ratio = if total_pts > 0 {
-                (o.channel_points as f32 / total_pts as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mult = if o.channel_points > 0 && total_pts > 0 {
-                format!("1:{:.2} · ", total_pts as f32 / o.channel_points as f32)
-            } else {
-                String::new()
-            };
-            let is_winner = pred.status == PredictionStatus::Resolved
-                && pred.winning_outcome_id.as_deref() == Some(o.id.as_str());
-            col = col.child(inline_option_bar(
-                ratio,
-                fill,
-                is_winner,
-                o.title.clone(),
-                format!("{mult}{} pts · {}", o.channel_points, o.users),
-                Some(fill),
-                cx,
-            ));
-        }
-
-        let open_url = twitch_url.map(str::to_owned);
-        let mut actions = h_flex().items_center().gap_1p5().flex_wrap();
-        if is_broadcaster
-            && matches!(
-                pred.status,
-                PredictionStatus::Active | PredictionStatus::Locked
-            )
-        {
-            if pred.status == PredictionStatus::Active {
-                let lock_id = pred.id.clone();
-                actions = actions.child(
-                    Button::new("pred-lock-btn")
-                        .label("Lock")
-                        .outline()
-                        .xsmall()
-                        .compact()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.controller.lock_prediction(lock_id.clone());
-                        })),
-                );
-            } else {
-                for (ix, o) in pred.outcomes.iter().enumerate() {
-                    let pred_id = pred.id.clone();
-                    let outcome_id = o.id.clone();
-                    actions = actions.child(
-                        Button::new(("pred-win-btn", ix))
-                            .label(format!("Winner: {}", o.title))
-                            .outline()
-                            .xsmall()
-                            .compact()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.controller
-                                    .resolve_prediction(pred_id.clone(), outcome_id.clone());
-                            })),
-                    );
-                }
-            }
-            let cancel_id = pred.id.clone();
-            actions = actions.child(
-                Button::new("pred-cancel-btn")
-                    .label("Refund")
-                    .danger()
-                    .xsmall()
-                    .compact()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        this.controller.cancel_prediction(cancel_id.clone());
-                    })),
-            );
-        }
-        actions = actions.when_some(open_url, |actions, open_url| {
-            actions.child(
-                Button::new("pred-open-twitch")
-                    .label("Predict on Twitch")
-                    .icon(IconName::ExternalLink)
-                    .ghost()
-                    .xsmall()
-                    .compact()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.open_url(&open_url);
-                    })),
-            )
-        });
-
-        let footer = h_flex()
-            .w_full()
-            .pt_0p5()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(format!("{total_pts} pts pool"))),
-            )
-            .child(actions);
-
-        col.child(footer).into_any_element()
+        prediction_card_body(
+            pred,
+            &self.controller,
+            "pred",
+            is_broadcaster,
+            twitch_url,
+            true,
+            cx,
+        )
     }
 
     fn render_goal_card(&self, goal: &GoalActivity, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let p = render::palette();
         let ratio = (goal.current_amount as f32 / goal.target_amount.max(1) as f32).clamp(0.0, 1.0);
         let pct = (ratio * 100.0).round();
         v_flex()
@@ -800,7 +616,11 @@ impl ChatView {
                             .child(SharedString::from(format!("{pct:.0}%"))),
                     ),
             )
-            .child(progress_track(ratio, gpui::rgb(0x10B981).into(), cx))
+            .child(progress_track(
+                ratio,
+                gpui::rgb(p.activity_success()).into(),
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -809,6 +629,7 @@ impl ChatView {
         charity: &CharityActivity,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let p = render::palette();
         let current = format_money(
             charity.current_value,
             charity.decimal_places,
@@ -848,10 +669,256 @@ impl ChatView {
                     }),
             )
             .when_some(ratio, |c, r| {
-                c.child(progress_track(r, gpui::rgb(0xEF4444).into(), cx))
+                c.child(progress_track(
+                    r,
+                    gpui::rgb(p.activity_charity()).into(),
+                    cx,
+                ))
             })
             .into_any_element()
     }
+}
+
+/// Shared poll option bars and broadcaster/viewer action footer used by both
+/// the inline Activity card and the Stream Tools window.
+pub(super) fn poll_card_body(
+    poll: &PollActivity,
+    controller: &crate::controller::Controller,
+    id_prefix: &'static str,
+    show_broadcaster_actions: bool,
+    twitch_url: Option<&str>,
+    show_footer_meta: bool,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    let p = render::palette();
+    let total: u64 = poll.choices.iter().map(|c| c.votes).sum();
+    let max_votes = poll.choices.iter().map(|c| c.votes).max().unwrap_or(0);
+    let ended = poll.status != PollStatus::Active;
+
+    let mut col = v_flex().w_full().gap_1p5();
+    for c in &poll.choices {
+        let ratio = if total > 0 {
+            (c.votes as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let pct = (ratio * 100.0).round();
+        let is_winner = ended && max_votes > 0 && c.votes == max_votes;
+        let fill: gpui::Hsla = if is_winner {
+            gpui::rgb(p.activity_success()).into()
+        } else {
+            cx.theme().primary
+        };
+        col = col.child(inline_option_bar(
+            ratio,
+            fill,
+            is_winner,
+            c.title.clone(),
+            format!("{pct:.0}% · {}", c.votes),
+            None,
+            cx,
+        ));
+    }
+
+    let mut actions = h_flex().items_center().gap_1p5().flex_wrap();
+    if show_broadcaster_actions && poll.status == PollStatus::Active {
+        let ctrl_end = controller.clone();
+        let ctrl_arch = controller.clone();
+        let poll_id_end = poll.id.clone();
+        let poll_id_arch = poll.id.clone();
+        actions = actions
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-end-btn")))
+                    .label("End Poll")
+                    .outline()
+                    .xsmall()
+                    .compact()
+                    .on_click(move |_, _, _| {
+                        ctrl_end.end_poll(poll_id_end.clone(), false);
+                    }),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-archive-btn")))
+                    .label("Archive")
+                    .ghost()
+                    .xsmall()
+                    .compact()
+                    .on_click(move |_, _, _| {
+                        ctrl_arch.end_poll(poll_id_arch.clone(), true);
+                    }),
+            );
+    }
+    if let Some(open_url) = twitch_url.map(str::to_owned) {
+        actions = actions.child(
+            Button::new(SharedString::from(format!("{id_prefix}-vote-twitch")))
+                .label("Vote on Twitch")
+                .icon(IconName::ExternalLink)
+                .ghost()
+                .xsmall()
+                .compact()
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&open_url);
+                }),
+        );
+    }
+
+    if show_footer_meta {
+        let mut meta_parts = vec![format!(
+            "{total} {}",
+            bks_core::plural(total, "vote", "votes")
+        )];
+        if poll.channel_points_voting_enabled && poll.channel_points_per_vote > 0 {
+            meta_parts.push(format!("+{} pts/vote", poll.channel_points_per_vote));
+        }
+        col = col.child(
+            h_flex()
+                .w_full()
+                .pt_0p5()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(meta_parts.join(" · "))),
+                )
+                .child(actions),
+        );
+    } else {
+        col = col.child(h_flex().w_full().pt_1().justify_end().child(actions));
+    }
+
+    col.into_any_element()
+}
+
+/// Shared prediction outcome bars and broadcaster/viewer action footer used by
+/// both the inline Activity card and the Stream Tools window.
+pub(super) fn prediction_card_body(
+    pred: &PredictionActivity,
+    controller: &crate::controller::Controller,
+    id_prefix: &'static str,
+    show_broadcaster_actions: bool,
+    twitch_url: Option<&str>,
+    show_footer_meta: bool,
+    cx: &gpui::App,
+) -> gpui::AnyElement {
+    let p = render::palette();
+    let total_pts: u64 = pred.outcomes.iter().map(|o| o.channel_points).sum();
+    let mut col = v_flex().w_full().gap_1p5();
+
+    for (ix, o) in pred.outcomes.iter().enumerate() {
+        let fill: gpui::Hsla = gpui::rgb(p.prediction_outcome_color(&o.color, ix)).into();
+        let ratio = if total_pts > 0 {
+            (o.channel_points as f32 / total_pts as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mult = if o.channel_points > 0 && total_pts > 0 {
+            format!("1:{:.2} · ", total_pts as f32 / o.channel_points as f32)
+        } else {
+            String::new()
+        };
+        let is_winner = pred.status == PredictionStatus::Resolved
+            && pred.winning_outcome_id.as_deref() == Some(o.id.as_str());
+        col = col.child(inline_option_bar(
+            ratio,
+            fill,
+            is_winner,
+            o.title.clone(),
+            format!("{mult}{} pts · {}", o.channel_points, o.users),
+            Some(fill),
+            cx,
+        ));
+    }
+
+    let mut actions = h_flex().items_center().gap_1p5().flex_wrap();
+    if show_broadcaster_actions
+        && matches!(
+            pred.status,
+            PredictionStatus::Active | PredictionStatus::Locked
+        )
+    {
+        if pred.status == PredictionStatus::Active {
+            let ctrl_lock = controller.clone();
+            let lock_id = pred.id.clone();
+            actions = actions.child(
+                Button::new(SharedString::from(format!("{id_prefix}-lock-btn")))
+                    .label("Lock")
+                    .outline()
+                    .xsmall()
+                    .compact()
+                    .on_click(move |_, _, _| {
+                        ctrl_lock.lock_prediction(lock_id.clone());
+                    }),
+            );
+        } else {
+            for (ix, o) in pred.outcomes.iter().enumerate() {
+                let ctrl_win = controller.clone();
+                let pred_id = pred.id.clone();
+                let outcome_id = o.id.clone();
+                actions = actions.child(
+                    Button::new((SharedString::from(format!("{id_prefix}-win-btn")), ix))
+                        .label(format!("Winner: {}", o.title))
+                        .outline()
+                        .xsmall()
+                        .compact()
+                        .on_click(move |_, _, _| {
+                            ctrl_win.resolve_prediction(pred_id.clone(), outcome_id.clone());
+                        }),
+                );
+            }
+        }
+        let ctrl_cancel = controller.clone();
+        let cancel_id = pred.id.clone();
+        actions = actions.child(
+            Button::new(SharedString::from(format!("{id_prefix}-cancel-btn")))
+                .label("Refund")
+                .danger()
+                .xsmall()
+                .compact()
+                .on_click(move |_, _, _| {
+                    ctrl_cancel.cancel_prediction(cancel_id.clone());
+                }),
+        );
+    }
+    if let Some(open_url) = twitch_url.map(str::to_owned) {
+        actions = actions.child(
+            Button::new(SharedString::from(format!("{id_prefix}-open-twitch")))
+                .label("Predict on Twitch")
+                .icon(IconName::ExternalLink)
+                .ghost()
+                .xsmall()
+                .compact()
+                .on_click(move |_, _, cx| {
+                    cx.open_url(&open_url);
+                }),
+        );
+    }
+
+    if show_footer_meta {
+        col = col.child(
+            h_flex()
+                .w_full()
+                .pt_0p5()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!("{total_pts} pts pool"))),
+                )
+                .child(actions),
+        );
+    } else {
+        col = col.child(h_flex().w_full().pt_1().justify_end().child(actions));
+    }
+
+    col.into_any_element()
 }
 
 /// Sleek full-width option row with translucent background fill + crisp 2px bottom
@@ -968,15 +1035,18 @@ fn progress_track(ratio: f32, fill: gpui::Hsla, _cx: &gpui::App) -> gpui::AnyEle
 }
 
 fn activity_accent(act: &StreamActivity, cx: &gpui::App) -> gpui::Hsla {
+    let p = render::palette();
     match act {
         StreamActivity::SharedChat(_) => cx.theme().primary,
-        StreamActivity::HypeTrain(h) if h.is_golden_kappa => gpui::rgb(0xF59E0B).into(),
-        StreamActivity::HypeTrain(h) if h.is_treasure => gpui::rgb(0x14B8A6).into(),
+        StreamActivity::HypeTrain(h) if h.is_golden_kappa => {
+            gpui::rgb(p.activity_golden_kappa()).into()
+        }
+        StreamActivity::HypeTrain(h) if h.is_treasure => gpui::rgb(p.activity_treasure()).into(),
         StreamActivity::HypeTrain(_) => cx.theme().primary,
         StreamActivity::Poll(_) => cx.theme().primary,
-        StreamActivity::Prediction(_) => gpui::rgb(0xEC4899).into(),
-        StreamActivity::Goal(_) => gpui::rgb(0x10B981).into(),
-        StreamActivity::Charity(_) => gpui::rgb(0xEF4444).into(),
+        StreamActivity::Prediction(_) => gpui::rgb(p.activity_prediction()).into(),
+        StreamActivity::Goal(_) => gpui::rgb(p.activity_success()).into(),
+        StreamActivity::Charity(_) => gpui::rgb(p.activity_charity()).into(),
     }
 }
 

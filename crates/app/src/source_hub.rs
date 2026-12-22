@@ -264,7 +264,7 @@ impl SourceHub {
             }
             _ => None,
         };
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let event_arc = if let ChatEvent::Activity(ev) = event.as_ref()
             && ev.slot == bks_platform::ActivitySlot::SharedChat
             && let Some(bks_platform::StreamActivity::SharedChat(sc)) = &ev.activity
@@ -337,7 +337,7 @@ impl SourceHub {
     /// an event is either in the seed or the receiver, never lost between them.
     /// On lag, only unseen rows and state changes replay.
     pub fn subscribe(&self, after: u64) -> Subscription {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut seed: Vec<_> = inner
             .state
             .values()

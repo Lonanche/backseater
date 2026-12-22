@@ -13,47 +13,31 @@ impl SettingsView {
     ) -> gpui::AnyElement {
         let font_combobox = self.ensure_font_combobox(window, cx);
         let size = self.settings.font_size;
-        let stepper = h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new("font-smaller")
-                    .label("–")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_app(cx, |app, cx| app.adjust_font_size(-1.0, cx));
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(44.))
-                    .text_center()
-                    .text_size(px(13.))
-                    .child(SharedString::from(format!("{size:.0} px"))),
-            )
-            .child(
-                Button::new("font-larger")
-                    .label("+")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_app(cx, |app, cx| app.adjust_font_size(1.0, cx));
-                    })),
-            )
-            .child(
-                Button::new("font-reset")
-                    .label("Reset")
-                    .small()
-                    .ghost()
-                    .disabled(size == settings::DEFAULT_FONT_SIZE)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_app(cx, |app, cx| {
-                            let delta = settings::DEFAULT_FONT_SIZE - app.settings.font_size;
-                            app.adjust_font_size(delta, cx);
-                        });
-                    })),
-            );
+        let stepper = stepper_control(
+            "font-size",
+            format!("{size:.0} px"),
+            px(44.),
+            (false, false),
+            cx.listener(|this, _, _, cx| {
+                this.with_app(cx, |app, cx| app.adjust_font_size(-1.0, cx));
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.with_app(cx, |app, cx| app.adjust_font_size(1.0, cx));
+            }),
+        )
+        .child(
+            Button::new("font-reset")
+                .label("Reset")
+                .small()
+                .ghost()
+                .disabled(size == settings::DEFAULT_FONT_SIZE)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.with_app(cx, |app, cx| {
+                        let delta = settings::DEFAULT_FONT_SIZE - app.settings.font_size;
+                        app.adjust_font_size(delta, cx);
+                    });
+                })),
+        );
         v_flex()
             .gap_2()
             .child(section_title("Font"))
@@ -517,34 +501,18 @@ impl SettingsView {
     /// discoverable.
     pub(super) fn suppressed_opacity_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let pct = (self.settings.suppressed_opacity * 100.0).round() as i32;
-        let stepper = h_flex()
-            .items_center()
-            .gap_2()
-            .child(
-                Button::new("suppress-opacity-down")
-                    .label("–")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_app(cx, |app, cx| app.adjust_suppressed_opacity(-0.05, cx));
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(44.))
-                    .text_center()
-                    .text_size(px(13.))
-                    .child(SharedString::from(format!("{pct}%"))),
-            )
-            .child(
-                Button::new("suppress-opacity-up")
-                    .label("+")
-                    .small()
-                    .outline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.with_app(cx, |app, cx| app.adjust_suppressed_opacity(0.05, cx));
-                    })),
-            );
+        let stepper = stepper_control(
+            "suppress-opacity",
+            format!("{pct}%"),
+            px(44.),
+            (false, false),
+            cx.listener(|this, _, _, cx| {
+                this.with_app(cx, |app, cx| app.adjust_suppressed_opacity(-0.05, cx));
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.with_app(cx, |app, cx| app.adjust_suppressed_opacity(0.05, cx));
+            }),
+        );
         v_flex()
             .gap_2()
             .child(setting_card().child(setting_row(

@@ -34,6 +34,17 @@ pub const POPOUT_MIN_SIZE: Size<Pixels> = Size {
     height: px(240.),
 };
 
+/// Formats the window title for a popped-out tab using its effective
+/// [`TabConfig::display_name`] (falling back to channel names when unnamed).
+pub fn window_title(config: &TabConfig) -> String {
+    let name = config.display_name();
+    if name.is_empty() {
+        "Backseater".to_string()
+    } else {
+        format!("Backseater - {name}")
+    }
+}
+
 /// The root content of a popout window: it owns the popped-out [`ChatView`] and
 /// renders it full-bleed. When the view is dropped (its shared channel torn
 /// down, or the app shutting down) the window has nothing to show and removes
@@ -79,7 +90,7 @@ pub struct PopoutParams {
 /// Opens a popout window for the given tab. `parent_display` is the display the
 /// main window is on — it must travel with the bounds (see `child_window::open_owned`
 /// for why gpui otherwise relocates the window). Returns the window handle so
-/// the app can close it on shutdown; observe the `PopoutWindow` release (via the
+/// the app can retitle/close it; observe the `PopoutWindow` release (via the
 /// returned entity path in the caller) to learn the user closed it.
 pub async fn open(
     params: PopoutParams,
@@ -90,11 +101,7 @@ pub async fn open(
     let display_id =
         cx.update(|cx| crate::child_window::resolve_display(bounds, parent_display, cx));
 
-    let title = if params.config.name.is_empty() {
-        "Backseater".to_string()
-    } else {
-        format!("Backseater - {}", params.config.name)
-    };
+    let title = window_title(&params.config);
 
     let content = std::rc::Rc::new(std::cell::RefCell::new(None));
     let content_slot = content.clone();
@@ -155,6 +162,19 @@ pub struct MentionsWindow {
 }
 
 impl MentionsWindow {
+    pub fn new(
+        app: Entity<crate::BackseaterApp>,
+        mention_store: Entity<MentionStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            app: app.downgrade(),
+            _observe_mentions: cx.observe(&mention_store, |_, _, cx| cx.notify()),
+            mention_store,
+            feed: crate::mentions::FeedList::default(),
+        }
+    }
+
     /// Re-measures the popout's mention list (called when global font/layout
     /// settings change).
     pub fn remeasure(&mut self, cx: &mut Context<Self>) {
@@ -165,8 +185,6 @@ impl MentionsWindow {
 
 impl Render for MentionsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Un-stick hover state if the pointer left the window (see stale_hover.rs).
-        crate::stale_hover::clear(window, cx);
         let Some(app) = self.app.upgrade() else {
             // The app is gone (shutting down): nothing to show.
             window.remove_window();
@@ -189,52 +207,17 @@ pub const MENTIONS_WINDOW_SIZE: Size<Pixels> = Size {
     height: px(560.),
 };
 
-/// Opens the global Mentions feed in its own OS window (against `app`). Same
-/// display-id rule as [`open`]. Returns the handle + content entity (observe its
-/// release to learn the window closed).
-pub async fn open_mentions(
-    app: Entity<crate::BackseaterApp>,
-    mention_store: Entity<MentionStore>,
-    bounds: Bounds<Pixels>,
-    parent_display: Option<DisplayId>,
-    cx: &mut gpui::AsyncApp,
-) -> anyhow::Result<(AnyWindowHandle, Entity<MentionsWindow>)> {
-    let (display_id, title) = cx.update(|cx| {
-        (
-            crate::child_window::resolve_display(bounds, parent_display, cx),
-            app.read(cx).mentions_window_title(),
-        )
-    });
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let content = std::rc::Rc::new(std::cell::RefCell::new(None));
-    let content_slot = content.clone();
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                display_id,
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(title)),
-                    ..Default::default()
-                }),
-                window_min_size: Some(POPOUT_MIN_SIZE),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let view = cx.new(|cx| MentionsWindow {
-                    app: app.downgrade(),
-                    _observe_mentions: cx.observe(&mention_store, |_, _, cx| cx.notify()),
-                    mention_store,
-                    feed: crate::mentions::FeedList::default(),
-                });
-                *content_slot.borrow_mut() = Some(view.clone());
-                cx.new(|cx| Root::new(view, window, cx))
-            },
-        )
-        .await?;
-    let view = content
-        .borrow_mut()
-        .take()
-        .expect("build_root_view always runs");
-    Ok((handle.into(), view))
+    #[test]
+    fn window_title_uses_display_name_fallback_when_tab_unnamed() {
+        let mut cfg = TabConfig::empty();
+        cfg.twitch_channel = "streamer".into();
+        assert_eq!(window_title(&cfg), "Backseater - streamer");
+
+        cfg.name = "My Stream".into();
+        assert_eq!(window_title(&cfg), "Backseater - My Stream");
+    }
 }

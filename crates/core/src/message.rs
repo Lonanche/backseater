@@ -268,6 +268,55 @@ mod author_tests {
         assert!(std::mem::size_of::<super::MessageElement>() <= 32);
         assert!(std::mem::size_of::<super::Message>() <= 304);
     }
+
+    #[test]
+    fn elements_to_plain_text_flattens_every_element_variant() {
+        use super::{GifData, LinkData, MessageElement, elements_to_plain_text};
+        use crate::{Emote, EmoteTooltip};
+        use std::sync::Arc;
+
+        let elements = vec![
+            MessageElement::Text {
+                text: "hi ".into(),
+                color: None,
+            },
+            MessageElement::Mention {
+                login: "alice".into(),
+            },
+            MessageElement::Text {
+                text: " ".into(),
+                color: None,
+            },
+            MessageElement::Emote(Arc::new(Emote {
+                id: "1".into(),
+                name: "KEKW".into(),
+                url: "https://example.com/kekw.png".into(),
+                animated: false,
+                tooltip: EmoteTooltip::provider("Kick"),
+            })),
+            MessageElement::Text {
+                text: " ".into(),
+                color: None,
+            },
+            MessageElement::Gif(Box::new(GifData {
+                id: "g1".into(),
+                url: "https://example.com/g1.gif".into(),
+                text: "cat".into(),
+            })),
+            MessageElement::Text {
+                text: " ".into(),
+                color: None,
+            },
+            MessageElement::Link(Box::new(LinkData {
+                url: "https://example.com".into(),
+                display_text: Some("example.com".into()),
+            })),
+        ];
+        assert_eq!(
+            elements_to_plain_text(&elements),
+            "hi @alice KEKW cat example.com"
+        );
+    }
 }
 
 /// Normalizes a raw platform username into a bare identity name: strips a
@@ -322,6 +371,26 @@ pub enum MessageElement {
         login: String,
     },
     Link(Box<LinkData>),
+}
+
+/// Flattens a rendered element stream into plain text (emote names, `@login`
+/// mentions, GIF captions, link display text) for `raw_text`, search, and
+/// plain-text fallbacks.
+pub fn elements_to_plain_text(elements: &[MessageElement]) -> String {
+    let mut out = String::new();
+    for el in elements {
+        match el {
+            MessageElement::Text { text, .. } => out.push_str(text),
+            MessageElement::Emote(emote) => out.push_str(&emote.name),
+            MessageElement::Gif(gif) => out.push_str(&gif.text),
+            MessageElement::Mention { login } => {
+                out.push('@');
+                out.push_str(login);
+            }
+            MessageElement::Link(link) => out.push_str(link.display()),
+        }
+    }
+    out
 }
 
 pub type ChannelId = String;

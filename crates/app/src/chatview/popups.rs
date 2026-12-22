@@ -85,12 +85,12 @@ impl ChatView {
             )
         });
         let _dismiss = cx.subscribe(&menu, |this, _, _: &gpui::DismissEvent, cx| {
-            this.row_menu = None;
+            this.popups.row_menu = None;
             cx.notify();
         });
         // Focus the menu when opened (never mutate focus inside `Render::render`).
         gpui::Focusable::focus_handle(&menu, cx).focus(window, cx);
-        self.row_menu = Some(RowMenu {
+        self.popups.row_menu = Some(RowMenu {
             menu,
             position,
             _dismiss,
@@ -106,7 +106,7 @@ impl ChatView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let open = self.row_menu.as_ref()?;
+        let open = self.popups.row_menu.as_ref()?;
         Some(
             gpui::deferred(
                 gpui::anchored()
@@ -128,7 +128,7 @@ impl ChatView {
         pos: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        self.emote_popup = Some(EmotePopup::loading(id.clone(), pos));
+        self.popups.emote_popup = Some(EmotePopup::loading(id.clone(), pos));
         // `bks_emotes::fetch_emote` uses reqwest/hyper, which requires a Tokio
         // reactor — GPUI's foreground executor has none in production.
         let (tx, rx) = smol::channel::bounded(1);
@@ -145,6 +145,7 @@ impl ChatView {
             let _ = weak.update(cx, |this, cx| {
                 // Only apply if the loading popup for this id is still showing.
                 let still_loading = this
+                    .popups
                     .emote_popup
                     .as_ref()
                     .is_some_and(|p| p.loading && p.emote_id == id);
@@ -153,10 +154,10 @@ impl ChatView {
                 }
                 match result {
                     Ok(emote) => {
-                        this.emote_popup = Some(EmotePopup::from_emote(&emote, pos));
+                        this.popups.emote_popup = Some(EmotePopup::from_emote(&emote, pos));
                     }
                     Err(err) => {
-                        if let Some(p) = &mut this.emote_popup {
+                        if let Some(p) = &mut this.popups.emote_popup {
                             p.loading = false;
                             p.name = SharedString::from(format!("couldn't load emote: {err:#}"));
                         }
@@ -201,14 +202,14 @@ impl ChatView {
     ) {
         // Re-entering the same link (crossing a wrap seam) just marks it hovered
         // again — the fetch + show-delay are already running, so don't restart.
-        if let Some(p) = self.link_preview.as_mut().filter(|p| p.url == url) {
+        if let Some(p) = self.popups.link_preview.as_mut().filter(|p| p.url == url) {
             p.hovering = true;
             p.anchor = anchor;
             return;
         }
-        self.link_preview_gen += 1;
-        let generation = self.link_preview_gen;
-        self.link_preview = Some(LinkPreviewHover {
+        self.popups.link_preview_gen += 1;
+        let generation = self.popups.link_preview_gen;
+        self.popups.link_preview = Some(LinkPreviewHover {
             url: url.clone(),
             anchor,
             shown: false,
@@ -228,7 +229,12 @@ impl ChatView {
             cx.spawn(async move |this, cx| {
                 if rx.recv().await.is_ok() {
                     let _ = this.update(cx, |this, cx| {
-                        if this.link_preview.as_ref().is_some_and(|p| p.url == url) {
+                        if this
+                            .popups
+                            .link_preview
+                            .as_ref()
+                            .is_some_and(|p| p.url == url)
+                        {
                             cx.notify();
                         }
                     });
@@ -243,8 +249,8 @@ impl ChatView {
                 .timer(LINK_PREVIEW_SHOW_DELAY)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.link_preview_gen == generation
-                    && let Some(p) = &mut this.link_preview
+                if this.popups.link_preview_gen == generation
+                    && let Some(p) = &mut this.popups.link_preview
                     && p.hovering
                 {
                     p.shown = true;
@@ -259,20 +265,24 @@ impl ChatView {
     /// the pointer returned to the link meanwhile (re-checked via `hovering` at
     /// fire time, so crossing a wrapped link's seam doesn't dismiss it).
     pub(super) fn disarm_link_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = self.link_preview.as_mut() else {
+        let Some(p) = self.popups.link_preview.as_mut() else {
             return;
         };
         p.hovering = false;
-        let generation = self.link_preview_gen;
+        let generation = self.popups.link_preview_gen;
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(LINK_PREVIEW_HIDE_GRACE)
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.link_preview_gen == generation
-                    && this.link_preview.as_ref().is_some_and(|p| !p.hovering)
+                if this.popups.link_preview_gen == generation
+                    && this
+                        .popups
+                        .link_preview
+                        .as_ref()
+                        .is_some_and(|p| !p.hovering)
                 {
-                    this.link_preview = None;
+                    this.popups.link_preview = None;
                     cx.notify();
                 }
             });
@@ -358,7 +368,7 @@ impl ChatView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let hover = self.link_preview.as_ref()?;
+        let hover = self.popups.link_preview.as_ref()?;
         if !hover.shown {
             return None;
         }
@@ -445,23 +455,15 @@ impl ChatView {
             + title_h
             + meta_h;
 
-        let vw = f32::from(viewport.width);
-        let vh = f32::from(viewport.height);
-        let anchor_x = f32::from(hover.anchor.x);
-        let anchor_y = f32::from(hover.anchor.y);
-        // Center the card horizontally on the pointer, clamped to the viewport.
-        let x = (anchor_x - CARD_W / 2.).min(vw - CARD_W - 8.).max(8.);
-        // The pointer sits mid-glyph, so the link occupies roughly half a chat
-        // line above and below `anchor_y`. Prefer the card above the link (its
-        // bottom GAP px above the link's top); flip below only when it won't fit.
-        let half_line = self.font_size * 0.9;
-        let link_top = anchor_y - half_line;
-        let link_bottom = anchor_y + half_line;
-        let top = if link_top - GAP - card_h >= 8. {
-            link_top - GAP - card_h
-        } else {
-            (link_bottom + GAP).min(vh - card_h - 8.).max(8.)
-        };
+        let pos = flip_above_or_below(
+            hover.anchor,
+            viewport,
+            CARD_W,
+            card_h,
+            self.font_size * 0.9,
+            GAP,
+            8.,
+        );
 
         let mut card = v_flex()
             .w(px(CARD_W))
@@ -511,31 +513,29 @@ impl ChatView {
         // preserving the explicit above/below flip math computed above so the
         // hover card never overlaps the hovered link.
         Some(
-            gpui::deferred(
-                gpui::anchored()
-                    .position(gpui::point(px(x), px(top)))
-                    .child(card),
-            )
-            .into_any_element(),
+            gpui::deferred(gpui::anchored().position(pos).child(card))
+                .with_priority(1)
+                .into_any_element(),
         )
     }
 
     /// The emote-info popup overlay when one is open, else `None`. A transparent
     /// full-window backdrop (behind the card) closes it on any outside click; the
-    /// card itself is `occlude`d so clicking it doesn't close it.
+    /// card itself is `occlude`d and stops mouse-down propagation so clicking it
+    /// doesn't close it.
     pub(super) fn render_emote_popup(
         &self,
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let popup = self.emote_popup.as_ref()?;
+        let popup = self.popups.emote_popup.as_ref()?;
         const CARD_W: f32 = 260.;
         // Small vertical nudge below the clicked emote; `anchored().snap_to_window_with_margin`
         // keeps the card inside the window on all edges regardless of titlebar/tab-strip offsets.
         let anchor = gpui::point(popup.anchor.x, popup.anchor.y + px(14.));
 
         let mut card = v_flex()
-            .occlude()
+            .debug_selector(|| "emote-popup-card".to_string())
             .w(px(CARD_W))
             .p_3()
             .gap_2()
@@ -584,36 +584,23 @@ impl ChatView {
                     .small()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.open_url(&url);
-                        this.emote_popup = None;
+                        this.popups.emote_popup = None;
                         cx.notify();
                     })),
             );
         }
 
-        // Render backdrop + window-anchored card in a deferred overlay layer so
-        // `popup.anchor` (window coordinates) aligns accurately with the clicked emote.
-        Some(
-            gpui::deferred(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.emote_popup = None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        gpui::anchored()
-                            .position(anchor)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(card),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        Some(anchored_overlay(
+            "emote-popup-backdrop",
+            anchor,
+            Some(px(8.)),
+            None,
+            cx.listener(|this, _, _, cx| {
+                this.popups.emote_popup = None;
+                cx.notify();
+            }),
+            card,
+        ))
     }
 
     pub(super) fn open_filter_popup(
@@ -665,8 +652,8 @@ impl ChatView {
                 }))
         };
 
-        let mut card = v_flex()
-            .occlude()
+        let card = v_flex()
+            .debug_selector(|| "filter-popup-card".to_string())
             .w(px(236.))
             .p_3()
             .gap_2()
@@ -792,32 +779,86 @@ impl ChatView {
                     )),
             );
 
-        // Keep clicks on the card background from dismissing through the backdrop.
-        card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        Some(
-            gpui::deferred(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.filter_popup = None;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        gpui::anchored()
-                            .position(anchor)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(card),
-                    ),
-            )
-            .with_priority(1)
-            .into_any_element(),
-        )
+        Some(anchored_overlay(
+            "filter-popup-backdrop",
+            anchor,
+            Some(px(8.)),
+            None,
+            cx.listener(|this, _, _, cx| {
+                this.filter_popup = None;
+                cx.notify();
+            }),
+            card,
+        ))
     }
+}
+
+/// Computes window coordinates for a floating card centered horizontally on
+/// `anchor` and placed above the line (`anchor.y - half_line - gap - card_h`),
+/// flipping below (`anchor.y + half_line + gap`) only when it won't fit above,
+/// with both axes clamped inside `viewport` by `margin`.
+pub(super) fn flip_above_or_below(
+    anchor: Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    card_w: f32,
+    card_h: f32,
+    half_line: f32,
+    gap: f32,
+    margin: f32,
+) -> Point<Pixels> {
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let ax = f32::from(anchor.x);
+    let ay = f32::from(anchor.y);
+    let x = (ax - card_w / 2.).min(vw - card_w - margin).max(margin);
+    let line_top = ay - half_line;
+    let line_bottom = ay + half_line;
+    let top = if line_top - gap - card_h >= margin {
+        line_top - gap - card_h
+    } else {
+        (line_bottom + gap).min(vh - card_h - margin).max(margin)
+    };
+    gpui::point(px(x), px(top))
+}
+
+/// Renders a deferred full-window backdrop + anchored popup card with
+/// consistent dismissal behavior across all modal popovers:
+/// - `.with_priority(1)` so the overlay paints above chat rows/chrome,
+/// - clicking anywhere on the transparent backdrop invokes `on_dismiss`,
+/// - clicking inside the card is occluded and stops `MouseButton::Left`
+///   propagation so clicks on the card background never dismiss it.
+pub(super) fn anchored_overlay(
+    backdrop_id: &'static str,
+    position: Point<Pixels>,
+    snap_margin: Option<Pixels>,
+    image_cache: Option<Entity<crate::image_cache::LruImageCache>>,
+    on_dismiss: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static,
+    card: impl IntoElement,
+) -> gpui::AnyElement {
+    let mut anchored = gpui::anchored().position(position);
+    if let Some(margin) = snap_margin {
+        anchored = anchored.snap_to_window_with_margin(margin);
+    }
+    let card_wrap = div()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(card);
+    let backdrop = div()
+        .id(backdrop_id)
+        .debug_selector(move || backdrop_id.to_string())
+        .absolute()
+        .inset_0()
+        .on_mouse_down(MouseButton::Left, on_dismiss)
+        .child(anchored.child(card_wrap));
+    let layer: gpui::AnyElement = match image_cache {
+        Some(cache) => gpui::image_cache(cache)
+            .absolute()
+            .inset_0()
+            .child(backdrop)
+            .into_any_element(),
+        None => backdrop.into_any_element(),
+    };
+    gpui::deferred(layer).with_priority(1).into_any_element()
 }
 
 /// Builds the name-click callback for one message: clicking the author opens that
@@ -860,4 +901,61 @@ pub(super) fn mention_click_for_platform(
             cx.notify();
         });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flip_above_or_below_places_above_when_room_and_flips_near_top() {
+        let viewport = gpui::size(px(800.), px(600.));
+        // Plenty of room above: places card above anchor line, centered horizontally.
+        let pos = flip_above_or_below(
+            gpui::point(px(400.), px(450.)),
+            viewport,
+            200.,
+            150.,
+            12.,
+            8.,
+            8.,
+        );
+        assert_eq!(pos.x, px(300.));
+        assert_eq!(pos.y, px(450. - 12. - 8. - 150.));
+
+        // Near top edge: doesn't fit above, flips below the line.
+        let flipped = flip_above_or_below(
+            gpui::point(px(400.), px(60.)),
+            viewport,
+            200.,
+            150.,
+            12.,
+            8.,
+            8.,
+        );
+        assert_eq!(flipped.x, px(300.));
+        assert_eq!(flipped.y, px(60. + 12. + 8.));
+
+        // Clamps horizontally against left and right margins.
+        let left = flip_above_or_below(
+            gpui::point(px(20.), px(450.)),
+            viewport,
+            200.,
+            150.,
+            12.,
+            8.,
+            8.,
+        );
+        assert_eq!(left.x, px(8.));
+        let right = flip_above_or_below(
+            gpui::point(px(790.), px(450.)),
+            viewport,
+            200.,
+            150.,
+            12.,
+            8.,
+            8.,
+        );
+        assert_eq!(right.x, px(800. - 200. - 8.));
+    }
 }

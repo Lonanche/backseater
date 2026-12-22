@@ -18,6 +18,61 @@ use gpui_component::{ActiveTheme, h_flex, v_flex};
 use super::ChatView;
 use crate::{PICKER_COLUMNS, PICKER_GRID_HEIGHT};
 
+/// Grouped emote-picker state owned by [`ChatView`].
+/// (`picker_open` remains directly on `ChatView` for sibling-module access.)
+pub(super) struct PickerState {
+    #[cfg(test)]
+    pub(super) refresh_count: usize,
+    /// Which platform's emotes the picker is currently showing (its tab).
+    pub(super) tab: bks_core::Platform,
+    /// Search box filtering the emote picker by name (substring, ci).
+    pub(super) search: Entity<InputState>,
+    /// Virtualizes the picker grid: one list item per row (a section header or
+    /// a row of emotes), kept in lockstep with `rows`.
+    pub(super) list_state: gpui::ListState,
+    /// Display rows for the active tab: provider headers interleaved with rows
+    /// of emotes after applying the search filter.
+    pub(super) rows: Vec<PickerRow>,
+    /// Bounded LRU cache of lazily-created [`EmoteCell`] views keyed by `(url, name)`.
+    pub(super) cells: PickerCellCache,
+    _search_sub: gpui::Subscription,
+}
+
+impl PickerState {
+    pub(super) fn new(
+        config: &crate::tabs::TabConfig,
+        window: &mut Window,
+        cx: &mut Context<ChatView>,
+    ) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search emotes…"));
+        let _search_sub = cx.subscribe_in(&search, window, ChatView::on_picker_search_event);
+        // Small overdraw on purpose: overdrawn rows are laid out + painted (just
+        // clipped), so their emotes animate invisibly — a big overdraw nearly
+        // doubles how many cells tick while the picker is open.
+        let list_state = gpui::ListState::new(0, gpui::ListAlignment::Top, px(40.));
+        // Default the picker to the platform this tab actually has.
+        let tab = if !config.twitch_channel.is_empty() {
+            bks_core::Platform::Twitch
+        } else if !config.kick_channel.is_empty() {
+            bks_core::Platform::Kick
+        } else if !config.youtube_channel.is_empty() {
+            bks_core::Platform::YouTube
+        } else {
+            bks_core::Platform::TikTok
+        };
+        Self {
+            #[cfg(test)]
+            refresh_count: 0,
+            tab,
+            search,
+            list_state,
+            rows: Vec::new(),
+            cells: PickerCellCache::default(),
+            _search_sub,
+        }
+    }
+}
+
 /// One row in the (virtualized) emote-picker grid: a section header labelling a
 /// group of emotes (by provider) or a row of up to
 /// [`PICKER_COLUMNS`] emotes belonging to the group above it.
@@ -452,7 +507,7 @@ impl ChatView {
 
     /// The current emote-picker search text (lowercased), or empty for "show all".
     fn picker_query(&self, cx: &App) -> String {
-        self.picker_search.read(cx).value().trim().to_lowercase()
+        self.picker.search.read(cx).value().trim().to_lowercase()
     }
 
     /// The emotes for the picker's currently selected platform tab: the channel
@@ -461,7 +516,7 @@ impl ChatView {
     /// out so no model borrow is held.
     pub(super) fn picker_tab_emotes(&self, cx: &App) -> Vec<std::sync::Arc<bks_core::Emote>> {
         let model = self.channel.read(cx);
-        match self.picker_tab {
+        match self.picker.tab {
             bks_core::Platform::Twitch => model
                 .emotes(bks_core::Platform::Twitch)
                 .iter()
@@ -494,10 +549,10 @@ impl ChatView {
 
     /// Switches the picker to `platform`'s emotes, resetting the search and grid.
     fn set_picker_tab(&mut self, platform: bks_core::Platform, cx: &mut Context<Self>) {
-        if self.picker_tab == platform {
+        if self.picker.tab == platform {
             return;
         }
-        self.picker_tab = platform;
+        self.picker.tab = platform;
         self.refresh_picker_filter(cx);
     }
 
@@ -509,7 +564,7 @@ impl ChatView {
     pub(super) fn refresh_picker_filter(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
-            self.picker_refresh_count += 1;
+            self.picker.refresh_count += 1;
         }
         let query = self.picker_query(cx);
         // Filter, preserving order; group by provider with first-seen ordering.
@@ -546,7 +601,7 @@ impl ChatView {
         }
 
         // Preserve scroll if a source refresh produced the same grid.
-        if rows == self.picker_rows {
+        if rows == self.picker.rows {
             return;
         }
 
@@ -554,10 +609,10 @@ impl ChatView {
         // without eagerly allocating `Entity<EmoteCell>` for off-screen rows.
         // Cells are created lazily inside the virtualized `gpui::list` row
         // builder via `PickerCellCache::get_or_create`.
-        self.picker_cells.retain_shown(&rows);
+        self.picker.cells.retain_shown(&rows);
 
-        self.picker_rows = rows;
-        self.picker_list_state.reset(self.picker_rows.len());
+        self.picker.rows = rows;
+        self.picker.list_state.reset(self.picker.rows.len());
         cx.notify();
     }
 
@@ -599,7 +654,7 @@ impl ChatView {
         platform: bks_core::Platform,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let selected = self.picker_tab == platform;
+        let selected = self.picker.tab == platform;
         let color = platform.color().to_u32();
         div()
             .id(SharedString::from(format!(
@@ -647,13 +702,13 @@ impl ChatView {
             div()
                 .debug_selector(|| "picker-search".into())
                 .flex_1()
-                .child(Input::new(&self.picker_search)),
+                .child(Input::new(&self.picker.search)),
         );
 
-        let body = if self.picker_rows.is_empty() {
+        let body = if self.picker.rows.is_empty() {
             let msg = if !self.picker_query(cx).is_empty() {
                 "No emotes match your search.".to_string()
-            } else if self.picker_tab == bks_core::Platform::Kick {
+            } else if self.picker.tab == bks_core::Platform::Kick {
                 "No Kick emotes yet (loads on connect).".to_string()
             } else {
                 "No emotes yet (channel emotes load on connect; log into Twitch for your own)."
@@ -680,10 +735,10 @@ impl ChatView {
                 .child(
                     image_cache(self.image_cache.clone()).size_full().child(
                         list(
-                            self.picker_list_state.clone(),
+                            self.picker.list_state.clone(),
                             move |row_ix, _window, cx| {
                                 let host = entity.downgrade();
-                                entity.update(cx, |this, cx| match this.picker_rows.get(row_ix) {
+                                entity.update(cx, |this, cx| match this.picker.rows.get(row_ix) {
                                     Some(PickerRow::Header(label)) => div()
                                         .w_full()
                                         .px_1()
@@ -704,7 +759,8 @@ impl ChatView {
                                             .iter()
                                             .map(|emote| {
                                                 let cell = this
-                                                    .picker_cells
+                                                    .picker
+                                                    .cells
                                                     .get_or_create(emote, &host, cx);
                                                 gpui::AnyView::from(cell)
                                                     .cached(picker_cell_style())
@@ -868,7 +924,7 @@ mod tests {
                 view.picker_open = true;
                 view.refresh_picker_filter(cx);
                 assert_eq!(
-                    view.picker_cells.len(),
+                    view.picker.cells.len(),
                     0,
                     "refresh_picker_filter must not eagerly allocate EmoteCell entities"
                 );
@@ -882,7 +938,7 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         visual.update(|_, cx| {
-            let cached = chat.read(cx).picker_cells.len();
+            let cached = chat.read(cx).picker.cells.len();
             assert!(cached > 0, "visible picker rows must lazily create cells");
             assert!(
                 cached < 120,

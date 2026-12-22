@@ -1048,13 +1048,15 @@ impl ChatView {
                 "Sending to Twitch + Kick",
             ),
         };
-        // A subtle accent ring in the active platform's color (Both → neutral).
-        let ring = match self.controller.send_target() {
-            controller::SendTarget::Twitch => 0x9147ff,
-            controller::SendTarget::Kick => 0x53fc18,
-            controller::SendTarget::YouTube => 0xff0033,
-            controller::SendTarget::Both => 0x808080,
+        // A subtle accent ring in the active platform's brand color (Both → neutral),
+        // contrast-adjusted against the chrome surface so light themes stay legible.
+        let ring_platform = match self.controller.send_target() {
+            controller::SendTarget::Twitch => Some(Platform::Twitch),
+            controller::SendTarget::Kick => Some(Platform::Kick),
+            controller::SendTarget::YouTube => Some(Platform::YouTube),
+            controller::SendTarget::Both => None,
         };
+        let ring = render::palette().platform_ring_color(ring_platform);
         let icons = platforms.iter().filter_map(|p| {
             crate::assets::platform_icon_url(*p).map(|url| {
                 img(SharedString::from(url))

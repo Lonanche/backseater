@@ -9,7 +9,6 @@ mod actions;
 mod api;
 mod builder;
 mod connector;
-mod official;
 mod preview;
 mod resolve;
 mod seen;
@@ -18,10 +17,7 @@ mod streams;
 pub use actions::{AuthExpired, MAX_MESSAGE_CHARS, OnRefreshed, YoutubeActions};
 pub use connector::YouTubeSource;
 pub use preview::YoutubePreviewProvider;
-pub use seen::{
-    AuthorRoles, author_roles, channel_id_for, last_chat_time, live_video, login_for,
-    set_official_chat,
-};
+pub use seen::{AuthorRoles, author_roles, channel_id_for, live_video, login_for};
 
 // Re-exported for unit testing the resolver + renderer parser in isolation.
 pub use builder::build_item;

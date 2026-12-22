@@ -117,6 +117,7 @@ impl SettingsView {
                     selected: bool,
                     swatch: u32,
                     name_color: u32,
+                    text_color: u32,
                     choice: settings::ThemeChoice,
                     custom: Option<String>,
                     cx: &mut Context<Self>| {
@@ -183,7 +184,7 @@ impl SettingsView {
                                         .w(px(11.))
                                         .h(px(3.))
                                         .rounded_full()
-                                        .bg(gpui::rgb(0x808088)),
+                                        .bg(gpui::rgb(text_color)),
                                 ),
                         )
                         .child(
@@ -243,8 +244,9 @@ impl SettingsView {
             .child(chip(
                 SharedString::from("Dark"),
                 *active == settings::ThemeChoice::Dark,
-                0x1a1a1d,
-                0xa06bff,
+                render::Palette::DARK.chat_bg,
+                render::Palette::DARK.default_name,
+                render::Palette::DARK.timestamp,
                 settings::ThemeChoice::Dark,
                 None,
                 cx,
@@ -252,18 +254,25 @@ impl SettingsView {
             .child(chip(
                 SharedString::from("Light"),
                 *active == settings::ThemeChoice::Light,
-                0xf7f7f8,
-                0x7c3aed,
+                render::Palette::LIGHT.chat_bg,
+                render::Palette::LIGHT.default_name,
+                render::Palette::LIGHT.timestamp,
                 settings::ThemeChoice::Light,
                 None,
                 cx,
             ));
         for theme in &self.settings.custom_themes {
+            let base = if theme.base_dark {
+                render::Palette::DARK
+            } else {
+                render::Palette::LIGHT
+            };
             selector = selector.child(chip(
                 SharedString::from(theme.name.clone()),
                 active.custom_name() == Some(theme.name.as_str()),
                 theme.chat_bg,
                 theme.default_name,
+                base.timestamp,
                 settings::ThemeChoice::Custom(theme.name.clone()),
                 Some(theme.name.clone()),
                 cx,

@@ -135,14 +135,7 @@ fn message(
     if elements.is_empty() {
         return None;
     }
-    let raw_text = elements
-        .iter()
-        .map(|e| match e {
-            MessageElement::Text { text, .. } => text.as_str(),
-            MessageElement::Emote(e) => &e.name,
-            _ => "",
-        })
-        .collect::<String>();
+    let raw_text = bks_core::elements_to_plain_text(&elements);
     Some(Message {
         id: common.msg_id.to_string(),
         platform: Platform::TikTok,

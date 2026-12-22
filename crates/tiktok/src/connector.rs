@@ -1,10 +1,7 @@
-use std::{
-    collections::{HashSet, VecDeque},
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bks_core::Platform;
+use bks_core::{BoundedSet, Platform};
 use bks_platform::{ChannelMeta, ChatEvent, ChatSink, ChatSource, ChatStream, EventKind};
 use piratetok_live_rs::{
     TikTokLive,
@@ -57,34 +54,8 @@ async fn next_event(
     }
 }
 
-#[derive(Default)]
-struct Seen {
-    keys: HashSet<String>,
-    order: VecDeque<String>,
-}
-
-impl Seen {
-    fn insert(&mut self, key: String) -> bool {
-        if !self.keys.insert(key.clone()) {
-            return false;
-        }
-        self.order.push_back(key);
-        if self.order.len() > SEEN_LIMIT
-            && let Some(old) = self.order.pop_front()
-        {
-            self.keys.remove(&old);
-        }
-        true
-    }
-
-    fn event(&mut self, kind: &str, id: i64) -> bool {
-        id > 0 && self.insert(format!("{kind}:{id}"))
-    }
-}
-
-#[derive(Default)]
 struct State {
-    seen: Seen,
+    seen: BoundedSet<String>,
     live: Option<bool>,
     room_id: String,
     title: String,
@@ -92,7 +63,23 @@ struct State {
     viewers: Option<u64>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            seen: BoundedSet::new(SEEN_LIMIT),
+            live: None,
+            room_id: String::new(),
+            title: String::new(),
+            started_at: None,
+            viewers: None,
+        }
+    }
+}
+
 impl State {
+    fn mark_seen_event(&mut self, kind: &str, id: i64) -> bool {
+        id > 0 && self.seen.insert(format!("{kind}:{id}"))
+    }
     fn live_event(&self, channel: &str, live: bool) -> ChatEvent {
         ChatEvent::Live(Box::new(bks_platform::LiveEvent {
             platform: Platform::TikTok,
@@ -172,7 +159,7 @@ impl State {
             }
             TikTokLiveEvent::SubNotify(msg) => {
                 let id = msg.common.as_ref().map_or(0, |c| c.msg_id);
-                self.seen.event("subscription", id).then(|| {
+                self.mark_seen_event("subscription", id).then(|| {
                     builder::event(
                         EventKind::Sub,
                         msg.sender.as_ref(),
@@ -187,7 +174,7 @@ impl State {
             }
             TikTokLiveEvent::Follow(msg) => {
                 let id = msg.common.as_ref().map_or(0, |c| c.msg_id);
-                self.seen.event("follow", id).then(|| {
+                self.mark_seen_event("follow", id).then(|| {
                     builder::event(
                         EventKind::Other,
                         msg.user.as_ref(),
@@ -437,8 +424,7 @@ mod tests {
         for id in 0..SEEN_LIMIT + 50 {
             state.seen.insert(id.to_string());
         }
-        assert_eq!(state.seen.keys.len(), SEEN_LIMIT);
-        assert_eq!(state.seen.order.len(), SEEN_LIMIT);
+        assert_eq!(state.seen.len(), SEEN_LIMIT);
     }
 
     #[test]

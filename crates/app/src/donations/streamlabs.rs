@@ -299,13 +299,13 @@ pub(crate) async fn run(
                 return;
             }
             SessionOutcome::Reconnect(reason) => {
+                if started.elapsed() >= Duration::from_secs(30) {
+                    backoff = Duration::from_secs(2);
+                }
                 tracing::warn!(
                     "Streamlabs socket disconnected ({reason}); retrying in {}s",
                     backoff.as_secs()
                 );
-                if started.elapsed() >= Duration::from_secs(30) {
-                    backoff = Duration::from_secs(2);
-                }
                 update_provider_status(
                     &status_tx,
                     DonationProvider::Streamlabs,

@@ -215,26 +215,6 @@ pub fn parse_content(content: &str, text_color: Option<Color>) -> Vec<MessageEle
     bks_core::mentionize(bks_core::linkify(elements))
 }
 
-/// Flattens parsed elements into human-readable text (replacing Kick's
-/// `[emote:id:name]` markers with bare emote names) for plain-text fallbacks
-/// like the OBS overlay or legacy reply previews.
-fn plain_text_from_elements(elements: &[MessageElement]) -> String {
-    let mut out = String::new();
-    for el in elements {
-        match el {
-            MessageElement::Text { text, .. } => out.push_str(text),
-            MessageElement::Emote(emote) => out.push_str(&emote.name),
-            MessageElement::Gif(gif) => out.push_str(&gif.text),
-            MessageElement::Mention { login } => {
-                out.push('@');
-                out.push_str(login);
-            }
-            MessageElement::Link(link) => out.push_str(link.display()),
-        }
-    }
-    out
-}
-
 /// The subscriber badge image for `months` of tenure: the highest tier whose
 /// `months` threshold the chatter meets. `None` if no tier qualifies.
 fn subscriber_badge_url(badges: &[SubscriberBadge], months: u64) -> Option<&str> {
@@ -401,7 +381,7 @@ pub fn build_message(
             .map(|o| (o.content, o.id))
             .unwrap_or_default();
         let reply_elements = parse_content(&raw_content, None);
-        let text = plain_text_from_elements(&reply_elements);
+        let text = bks_core::elements_to_plain_text(&reply_elements);
         Some(Box::new(ReplyParent {
             author,
             text,

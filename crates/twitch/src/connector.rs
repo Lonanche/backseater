@@ -59,7 +59,7 @@ impl TwitchSource {
     /// connection, which PARTs the channel. Used when swapping connections on
     /// login/logout so no channel stays joined for a gone tab.
     pub fn cancel(&self) {
-        *self.registration.lock().unwrap() = None;
+        *self.registration.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -69,7 +69,7 @@ impl ChatSource for TwitchSource {
         let channel = normalize_channel(channel);
         let (tx, rx) = bks_platform::chat_channel();
         let reg = irc_manager::register(self.auth.clone(), channel, tx);
-        *self.registration.lock().unwrap() = Some(reg);
+        *self.registration.lock().unwrap_or_else(|e| e.into_inner()) = Some(reg);
         Ok(rx)
     }
 
@@ -101,7 +101,7 @@ impl TwitchSource {
 
     /// Hands a message to the shared write client via this tab's registration.
     fn enqueue(&self, text: &str, reply_parent_id: Option<String>) -> anyhow::Result<()> {
-        let guard = self.registration.lock().unwrap();
+        let guard = self.registration.lock().unwrap_or_else(|e| e.into_inner());
         let reg = guard
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("not connected"))?;

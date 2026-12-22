@@ -27,7 +27,7 @@ use serde_json::Value;
 
 /// The green YouTube uses for a channel member's name when they carry a
 /// membership badge but no explicit name color.
-pub(crate) const MEMBER_NAME_COLOR: Color = Color::rgb(43, 166, 64);
+const MEMBER_NAME_COLOR: Color = Color::rgb(43, 166, 64);
 
 /// The result of parsing one chat item: a chat message, a highlighted event, or
 /// nothing (an item kind we don't render).
@@ -81,7 +81,7 @@ fn build_text_message(channel: &str, r: &Value) -> ParsedItem {
 
     let mut elements = parse_message_runs(&r["message"]);
     elements = bks_core::mentionize(bks_core::linkify(elements));
-    let raw_text = elements_to_text(&elements);
+    let raw_text = bks_core::elements_to_plain_text(&elements);
     let timestamp = parse_timestamp_usec(&str_field(r, "timestampUsec"));
 
     ParsedItem::Message(Arc::new(Message {
@@ -191,7 +191,7 @@ fn attached_message(
     if elements.is_empty() {
         return None;
     }
-    let raw_text = elements_to_text(&elements);
+    let raw_text = bks_core::elements_to_plain_text(&elements);
     Some(Arc::new(Message {
         id: str_field(r, "id"),
         platform: Platform::YouTube,
@@ -526,24 +526,6 @@ pub fn parse_runs_text(value: &Value) -> String {
         }
     }
     text.trim().to_string()
-}
-
-/// The plain text of a rendered element stream, for `raw_text`/search.
-fn elements_to_text(elements: &[MessageElement]) -> String {
-    let mut out = String::new();
-    for el in elements {
-        match el {
-            MessageElement::Text { text, .. } => out.push_str(text),
-            MessageElement::Emote(e) => out.push_str(&e.name),
-            MessageElement::Gif(gif) => out.push_str(&gif.text),
-            MessageElement::Mention { login } => {
-                out.push('@');
-                out.push_str(login);
-            }
-            MessageElement::Link(link) => out.push_str(link.display()),
-        }
-    }
-    out
 }
 
 /// Parses a microsecond epoch string (`timestampUsec`) into a UTC datetime,
