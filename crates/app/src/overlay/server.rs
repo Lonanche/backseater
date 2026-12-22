@@ -146,6 +146,7 @@ async fn controller_loop(
                         set_status(ServerStatus::Running { bind_addr, lan_ip });
                         let (shutdown_tx, shutdown_rx) = watch::channel(false);
                         let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+                        let mut accept_backoff = Duration::from_millis(10);
                         loop {
                             tokio::select! {
                                 changed = rx.changed() => {
@@ -157,16 +158,35 @@ async fn controller_loop(
                                     break;
                                 }
                                 accepted = listener.accept() => {
-                                    if let Ok((stream, _peer)) = accepted
-                                        && let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned()
-                                    {
-                                        let hub = Arc::clone(&hub);
-                                        let cfg = cfg.clone();
-                                        let shutdown = shutdown_rx.clone();
-                                        tokio::spawn(async move {
-                                            let _permit = permit;
-                                            handle_connection(stream, cfg, hub, shutdown).await;
-                                        });
+                                    match accepted {
+                                        Ok((stream, _peer)) => {
+                                            accept_backoff = Duration::from_millis(10);
+                                            if let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() {
+                                                let hub = Arc::clone(&hub);
+                                                let cfg = cfg.clone();
+                                                let shutdown = shutdown_rx.clone();
+                                                tokio::spawn(async move {
+                                                    let _permit = permit;
+                                                    handle_connection(stream, cfg, hub, shutdown).await;
+                                                });
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!("overlay server accept failed: {err}");
+                                            let wait = accept_backoff;
+                                            accept_backoff = (accept_backoff * 2).min(Duration::from_millis(250));
+                                            tokio::select! {
+                                                changed = rx.changed() => {
+                                                    let _ = shutdown_tx.send(true);
+                                                    drop(listener);
+                                                    if changed.is_err() {
+                                                        return;
+                                                    }
+                                                    break;
+                                                }
+                                                () = tokio::time::sleep(wait) => {}
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -310,7 +330,25 @@ async fn handle_websocket(
                             break;
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(
+                            slug = %slug,
+                            skipped,
+                            "overlay websocket lagged; sending full resync snapshot"
+                        );
+                        let Some((resync_payload, next_rx)) = hub.subscribe_resync(&slug) else {
+                            let _ = ws.close(None).await;
+                            break;
+                        };
+                        rx = next_rx;
+                        if ws
+                            .send(WsMessage::Text(resync_payload.as_ref().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         let _ = ws.close(None).await;
                         break;
@@ -760,6 +798,106 @@ mod tests {
         let second_text = second.into_text().unwrap();
         assert!(second_text.contains("\"t\":\"del\""));
         assert!(second_text.contains("\"id\":\"m99\""));
+
+        let _ = ws.close(None).await;
+        let _ = shutdown.send(true);
+    }
+
+    #[tokio::test]
+    async fn websocket_lagged_receiver_resyncs_with_reset_style_and_current_history() {
+        use crate::overlay::wire::{WireMsg, WirePart, WireUser};
+
+        let make_msg = |id: &str, text: &str| {
+            WireFrame::Msg(WireMsg {
+                id: id.into(),
+                p: "twitch",
+                p_icon: None,
+                ts: 1000,
+                user: WireUser {
+                    n: "Alice".into(),
+                    login: "alice".into(),
+                    c: "#ffffff".into(),
+                    paint_grad: None,
+                },
+                badges: Vec::new(),
+                parts: vec![WirePart::T {
+                    v: text.into(),
+                    c: None,
+                }],
+                kind: None,
+                reply: None,
+            })
+        };
+
+        let hub = Arc::new(OverlayHub::new());
+        hub.upsert(
+            "tab1",
+            &WireStyle::from(&OverlayConfig::default()),
+            20,
+            false,
+        );
+        let (addr, shutdown) = spawn_test_server(false, Arc::clone(&hub)).await;
+
+        let req = tokio_tungstenite::tungstenite::http::Request::builder()
+            .uri(format!("ws://127.0.0.1:{}/o/tab1/ws", addr.port()))
+            .header("Host", format!("127.0.0.1:{}", addr.port()))
+            .header("Origin", format!("http://127.0.0.1:{}", addr.port()))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        // Consume initial style snapshot.
+        let init = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(init.contains("\"t\":\"style\""));
+
+        // Receive one live message before lagging.
+        hub.publish_batch("tab1", vec![make_msg("m-deleted", "should disappear")]);
+        let msg_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(msg_frame.contains("\"m-deleted\""));
+
+        // Overflow the 256-slot broadcast buffer synchronously before the server task
+        // can drain it, deleting `m-deleted` and inserting `m-surviving`.
+        hub.publish_batch(
+            "tab1",
+            vec![
+                WireFrame::Del {
+                    p: "twitch",
+                    id: "m-deleted".into(),
+                },
+                make_msg("m-surviving", "still here"),
+            ],
+        );
+        for i in 0..300usize {
+            hub.publish_batch(
+                "tab1",
+                vec![WireFrame::Del {
+                    p: "twitch",
+                    id: format!("noop-{i}"),
+                }],
+            );
+        }
+
+        // Next WebSocket payload must be a full `[reset, style, ...history]` resync
+        // containing `m-surviving` and NOT `m-deleted`.
+        let resync_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        let frames: Vec<serde_json::Value> = serde_json::from_str(&resync_text).unwrap();
+        assert!(
+            frames.len() >= 3,
+            "expected reset, style, and surviving msg: {resync_text}"
+        );
+        assert_eq!(frames[0]["t"], "reset");
+        assert_eq!(frames[1]["t"], "style");
+        assert!(resync_text.contains("\"m-surviving\""));
+        assert!(!resync_text.contains("\"m-deleted\""));
+
+        // Live streaming continues cleanly on the re-subscribed receiver.
+        hub.publish_batch("tab1", vec![make_msg("m-after", "live again")]);
+        let after_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(after_text.contains("\"m-after\""));
 
         let _ = ws.close(None).await;
         let _ = shutdown.send(true);

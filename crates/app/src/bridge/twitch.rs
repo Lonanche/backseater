@@ -193,9 +193,16 @@ impl Drop for TaskGuard {
 
 /// Seeds Twitch channel state (pinned message, shared chat, poll, prediction,
 /// creator goal, charity campaign) concurrently via `tokio::join!`.
-async fn seed_twitch_helix_state(auth: EventsubAuth, channel_id: String, tx: Sink) {
+/// Sends into `tx` (`run_twitch`'s side-feed channel) so seeded pins pass
+/// through 3rd-party emote resolution before reaching the UI.
+async fn seed_twitch_helix_state(
+    auth: EventsubAuth,
+    channel_id: String,
+    channel_name: String,
+    tx: bks_platform::ChatSink,
+) {
     let pinned_fut = async {
-        match bks_twitch::fetch_pinned_message(&auth, &channel_id).await {
+        match bks_twitch::fetch_pinned_message(&auth, &channel_id, &channel_name).await {
             Ok(Some((message, pinned_by, ends_at))) => {
                 let _ = tx
                     .send(ChatEvent::PinMessage {
@@ -364,19 +371,24 @@ pub async fn run_twitch(
 
     let mut side_feeds_started = false;
     let mut side_feeds = TaskGuard::default();
+    let (side_tx, mut side_rx) = bks_platform::chat_channel();
+    let mut channel_name = bks_core::channel_login(&channel);
     let mut history_done = false;
+    let mut emotes_loaded = false;
+    let mut cheermotes_loaded = false;
     let mut last_seen = chrono::Utc::now();
     let mut pending: VecDeque<ChatEvent> = VecDeque::new();
     let mut seventv = SeventvLiveDriver::new(bks_core::Platform::Twitch);
 
     loop {
-        let event = match pending.pop_front() {
-            Some(ev) => ev,
+        let (event, from_irc) = match pending.pop_front() {
+            Some(ev) => (ev, true),
             None => tokio::select! {
                 ev = stream.recv() => match ev {
-                    Some(ev) => ev,
+                    Some(ev) => (ev, true),
                     None => break,
                 },
+                Some(ev) = side_rx.recv() => (ev, false),
                 ev = seventv.next_event() => {
                     seventv.apply_event(ev, &mut registry, &[], &tx).await;
                     continue;
@@ -385,21 +397,47 @@ pub async fn run_twitch(
         };
         let forward = match event {
             ChatEvent::Channel(meta) => {
+                channel_name = meta.name.clone();
                 if !side_feeds_started {
                     side_feeds_started = true;
-                    spawn_pubsub(meta.id.clone(), tx.clone(), &mut side_feeds);
+                    let topic_mask = eventsub
+                        .as_ref()
+                        .map_or(bks_twitch::PubsubRegistration::TOPICS_ALL, |auth| {
+                            auth.pubsub_topic_mask(&meta.id)
+                        });
+                    side_feeds.set_pubsub(Some(bks_twitch::register_pubsub(
+                        meta.id.clone(),
+                        meta.name.clone(),
+                        topic_mask,
+                        side_tx.clone(),
+                    )));
                     if let Some(auth) = eventsub.clone() {
-                        spawn_eventsub(auth.clone(), meta.id.clone(), tx.clone(), &mut side_feeds);
+                        side_feeds.set_eventsub(bks_twitch::register_eventsub(
+                            auth.clone(),
+                            meta.id.clone(),
+                            side_tx.clone(),
+                        ));
                         side_feeds.add(runtime().spawn(seed_twitch_helix_state(
                             auth,
                             meta.id.clone(),
-                            tx.clone(),
+                            meta.name.clone(),
+                            side_tx.clone(),
                         )));
                     }
                 }
+                let need_emotes = !history_done || !emotes_loaded;
+                let need_badges = !history_done || badges.is_empty();
+                let need_cheermotes = !history_done || !cheermotes_loaded;
                 let raw_history;
+                let cheer_ok;
                 {
-                    let badge_fut = load_badges(&meta.name);
+                    let badge_fut = async {
+                        if need_badges {
+                            load_badges(&meta.name).await
+                        } else {
+                            None
+                        }
+                    };
                     let history_fut = async {
                         if history_done {
                             let now = chrono::Utc::now();
@@ -412,29 +450,50 @@ pub async fn run_twitch(
                             bks_twitch::fetch_recent(&meta.name, HISTORY_LIMIT).await
                         }
                     };
-                    let emote_fut = load_emotes(&mut registry, &emote_providers, &meta);
-                    let cheer_fut = async {
-                        if let Some(auth) = eventsub.as_ref()
-                            && let Err(err) =
-                                bks_twitch::load_cheermotes(auth, &meta.name, &meta.id).await
-                        {
-                            tracing::warn!("failed to load Twitch cheermotes: {err:#}");
+                    let emote_fut = async {
+                        if need_emotes {
+                            load_emotes(&mut registry, &emote_providers, &meta).await;
                         }
                     };
-                    let (_, b, h, _) = drain_while(&mut stream, &mut pending, async {
-                        tokio::join!(emote_fut, badge_fut, history_fut, cheer_fut)
-                    })
-                    .await;
-                    badges = b;
+                    let cheer_fut = async {
+                        if !need_cheermotes {
+                            return false;
+                        }
+                        let Some(auth) = eventsub.as_ref() else {
+                            return false;
+                        };
+                        match bks_twitch::load_cheermotes(auth, &meta.name, &meta.id).await {
+                            Ok(()) => true,
+                            Err(err) => {
+                                tracing::warn!("failed to load Twitch cheermotes: {err:#}");
+                                false
+                            }
+                        }
+                    };
+                    let (_, loaded_badges, h, c_ok) =
+                        drain_while(&mut stream, &mut pending, async {
+                            tokio::join!(emote_fut, badge_fut, history_fut, cheer_fut)
+                        })
+                        .await;
+                    merge_badges(&mut badges, loaded_badges);
                     raw_history = h;
+                    cheer_ok = c_ok;
+                }
+                if need_emotes {
+                    emotes_loaded = true;
+                }
+                if cheer_ok {
+                    cheermotes_loaded = true;
                 }
                 seventv.sync(&meta);
-                let _ = tx
-                    .send(ChatEvent::Emotes {
-                        platform: bks_core::Platform::Twitch,
-                        emotes: Arc::from(registry.emotes(&meta.name)),
-                    })
-                    .await;
+                if need_emotes {
+                    let _ = tx
+                        .send(ChatEvent::Emotes {
+                            platform: bks_core::Platform::Twitch,
+                            emotes: Arc::from(registry.emotes(&meta.name)),
+                        })
+                        .await;
+                }
                 history_done = true;
                 last_seen = chrono::Utc::now();
                 emit_history(
@@ -456,7 +515,8 @@ pub async fn run_twitch(
                 ChatEvent::Message(msg)
             }
             ChatEvent::Event(ev) => {
-                let resolved = resolve_chat_event(&registry, &badges, ChatEvent::Event(ev));
+                let resolved =
+                    resolve_chat_event(&registry, &badges, &channel_name, ChatEvent::Event(ev));
                 if let ChatEvent::Event(ev) = &resolved {
                     if let Some(source) = &ev.details.source {
                         sources.enqueue_id(ev.platform, &source.id);
@@ -467,12 +527,14 @@ pub async fn run_twitch(
                 }
                 resolved
             }
-            other => resolve_chat_event(&registry, &badges, other),
+            other => resolve_chat_event(&registry, &badges, &channel_name, other),
         };
         if tx.send(forward).await.is_err() {
             break; // UI side dropped the receiver.
         }
-        last_seen = chrono::Utc::now();
+        if from_irc {
+            last_seen = chrono::Utc::now();
+        }
     }
 }
 
@@ -486,7 +548,12 @@ fn jitter_ms() -> u64 {
     u64::from(nanos) % 100
 }
 
-fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEvent) -> ChatEvent {
+fn resolve_chat_event(
+    registry: &EmoteRegistry,
+    badges: &BadgeMap,
+    channel_name: &str,
+    event: ChatEvent,
+) -> ChatEvent {
     match event {
         ChatEvent::Message(mut msg) => {
             resolve_message(Arc::make_mut(&mut msg), registry, badges);
@@ -495,6 +562,9 @@ fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEv
         ChatEvent::Event(mut ev) => {
             if let Some(msg) = &mut ev.message {
                 let resolved = Arc::make_mut(msg);
+                if resolved.channel.is_empty() {
+                    resolved.channel = channel_name.to_string();
+                }
                 if ev.platform == bks_core::Platform::Twitch
                     && ev.kind == bks_platform::EventKind::Bits
                     && ev.details.bits.is_some()
@@ -511,12 +581,34 @@ fn resolve_chat_event(registry: &EmoteRegistry, badges: &BadgeMap, event: ChatEv
             mut message,
             ends_at,
         } => {
-            resolve_message(Arc::make_mut(&mut message), registry, badges);
+            let resolved = Arc::make_mut(&mut message);
+            if resolved.channel.is_empty() {
+                resolved.channel = channel_name.to_string();
+            }
+            resolve_message(resolved, registry, badges);
             ChatEvent::PinMessage {
                 platform,
                 pinned_by,
                 message,
                 ends_at,
+            }
+        }
+        ChatEvent::Suspicious {
+            platform,
+            status,
+            detail,
+            mut message,
+        } => {
+            let resolved = Arc::make_mut(&mut message);
+            if resolved.channel.is_empty() {
+                resolved.channel = channel_name.to_string();
+            }
+            resolve_message(resolved, registry, badges);
+            ChatEvent::Suspicious {
+                platform,
+                status,
+                detail,
+                message,
             }
         }
         other => other,
@@ -567,7 +659,7 @@ async fn emit_history(
         }
     };
     for event in events {
-        let event = resolve_chat_event(registry, badges, event);
+        let event = resolve_chat_event(registry, badges, channel, event);
         if let ChatEvent::Message(msg) = &event {
             cosmetics.enqueue(&msg.author.user_id, msg.platform);
             sources.enqueue(msg);
@@ -585,37 +677,25 @@ async fn emit_history(
     }
 }
 
-fn spawn_pubsub(channel_id: String, tx: Sink, guard: &mut TaskGuard) {
-    let (ptx, mut prx) = bks_platform::chat_channel();
-    let registration = bks_twitch::register_pubsub(channel_id, ptx);
-    guard.set_pubsub(Some(registration));
-    guard.add(runtime().spawn(async move {
-        while let Some(event) = prx.recv().await {
-            if tx.send(event).await.is_err() {
-                break; // UI side dropped the receiver.
-            }
-        }
-    }));
+/// Replaces `current` with `candidate` only when `candidate` is `Some` and
+/// non-empty, preserving previously loaded state across transient reconnect failures.
+fn preserve_non_empty<T>(current: &mut T, candidate: Option<T>, is_empty: impl Fn(&T) -> bool) {
+    if let Some(next) = candidate
+        && !is_empty(&next)
+    {
+        *current = next;
+    }
 }
 
-fn spawn_eventsub(auth: EventsubAuth, broadcaster_id: String, tx: Sink, guard: &mut TaskGuard) {
-    let (etx, mut erx) = bks_platform::chat_channel();
-    let registration = bks_twitch::register_eventsub(auth, broadcaster_id, etx);
-    guard.set_eventsub(registration);
-    guard.add(runtime().spawn(async move {
-        while let Some(event) = erx.recv().await {
-            if tx.send(event).await.is_err() {
-                break; // UI side dropped the receiver.
-            }
-        }
-    }));
+fn merge_badges(current: &mut BadgeMap, loaded: Option<BadgeMap>) {
+    preserve_non_empty(current, loaded, BadgeMap::is_empty);
 }
 
-async fn load_badges(channel: &str) -> BadgeMap {
+async fn load_badges(channel: &str) -> Option<BadgeMap> {
     let mut delay = std::time::Duration::from_millis(500);
     for attempt in 0..3 {
         match bks_twitch::fetch_badges(channel).await {
-            Ok(map) => return map,
+            Ok(map) => return Some(map),
             Err(err) if attempt < 2 => {
                 tracing::debug!("Twitch badge load for {channel} failed, retrying: {err:#}");
                 tokio::time::sleep(delay).await;
@@ -626,7 +706,7 @@ async fn load_badges(channel: &str) -> BadgeMap {
             }
         }
     }
-    BadgeMap::default()
+    None
 }
 
 fn resolve_badges(msg: &mut bks_core::Message, badges: &BadgeMap) {
@@ -643,4 +723,115 @@ fn resolve_badges(msg: &mut bks_core::Message, badges: &BadgeMap) {
         .iter()
         .filter_map(|badge| badges.resolve_with_info(&badge.id, badge.info.as_deref()))
         .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bks_core::{Author, Emote, EmoteTooltip, Message, MessageElement, Platform};
+
+    fn test_message(channel: &str, text: &str) -> Message {
+        Message {
+            id: "m1".into(),
+            platform: Platform::Twitch,
+            channel: channel.into(),
+            timestamp: chrono::Utc::now(),
+            author: Author::default(),
+            raw_text: text.into(),
+            elements: vec![MessageElement::Text {
+                text: text.into(),
+                color: None,
+            }],
+            reply: None,
+            first_message: false,
+            highlighted: false,
+            historical: false,
+            is_action: false,
+            returning_chatter: false,
+            effect: None,
+            reward_id: None,
+            source: None,
+        }
+    }
+
+    fn registry_with_channel_emote(channel: &str, name: &str) -> EmoteRegistry {
+        let mut registry = EmoteRegistry::new();
+        registry.insert_channel(
+            channel,
+            Emote {
+                id: "e1".into(),
+                name: name.into(),
+                url: "https://cdn.7tv.app/emote/e1/2x.webp".into(),
+                animated: false,
+                tooltip: EmoteTooltip::provider("7TV"),
+            },
+        );
+        registry
+    }
+
+    #[test]
+    fn preserve_non_empty_keeps_loaded_badges_on_reconnect_failure() {
+        let mut current = vec!["subscriber/12"];
+        // Failed reconnect fetch (None) must not wipe existing entries.
+        preserve_non_empty(&mut current, None, Vec::is_empty);
+        assert_eq!(current, vec!["subscriber/12"]);
+
+        // Empty fallback must not wipe existing entries.
+        preserve_non_empty(&mut current, Some(Vec::new()), Vec::is_empty);
+        assert_eq!(current, vec!["subscriber/12"]);
+
+        // Fresh non-empty map replaces old entries.
+        preserve_non_empty(&mut current, Some(vec!["moderator/1"]), Vec::is_empty);
+        assert_eq!(current, vec!["moderator/1"]);
+    }
+
+    #[test]
+    fn resolve_chat_event_resolves_third_party_emotes_on_pins_and_suspicious() {
+        let registry = registry_with_channel_emote("streamer", "KEKW");
+        let badges = BadgeMap::default();
+
+        // PinMessage with empty channel gets channel_name filled and resolves 3rd-party emote.
+        let pin = ChatEvent::PinMessage {
+            platform: Platform::Twitch,
+            pinned_by: "Mod".into(),
+            message: Arc::new(test_message("", "hello KEKW")),
+            ends_at: None,
+        };
+        let ChatEvent::PinMessage { message, .. } =
+            resolve_chat_event(&registry, &badges, "streamer", pin)
+        else {
+            panic!("expected PinMessage");
+        };
+        assert_eq!(message.channel, "streamer");
+        assert!(
+            message
+                .elements
+                .iter()
+                .any(|el| matches!(el, MessageElement::Emote(e) if e.name == "KEKW")),
+            "expected KEKW emote in pinned message, got {:?}",
+            message.elements
+        );
+
+        // Suspicious message resolves 3rd-party emotes as well.
+        let suspicious = ChatEvent::Suspicious {
+            platform: Platform::Twitch,
+            status: bks_platform::SuspiciousStatus::Restricted,
+            detail: "likely ban evader".into(),
+            message: Arc::new(test_message("", "KEKW test")),
+        };
+        let ChatEvent::Suspicious { message, .. } =
+            resolve_chat_event(&registry, &badges, "streamer", suspicious)
+        else {
+            panic!("expected Suspicious");
+        };
+        assert_eq!(message.channel, "streamer");
+        assert!(
+            message
+                .elements
+                .iter()
+                .any(|el| matches!(el, MessageElement::Emote(e) if e.name == "KEKW")),
+            "expected KEKW emote in suspicious message, got {:?}",
+            message.elements
+        );
+    }
 }

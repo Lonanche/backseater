@@ -5,6 +5,7 @@
 //! single redirect request and returns its parameters, then serves a "you can
 //! close this tab" page.
 
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
@@ -14,12 +15,57 @@ use tokio::net::{TcpListener, TcpStream};
 /// Wait at most this long for the user to approve in the browser.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Binds `127.0.0.1:port` for the OAuth redirect. Returned before opening the
+/// Loopback listener bound to `127.0.0.1` and (when available) `[::1]` on the
+/// same port so `http://localhost:<port>` redirects succeed whether the browser
+/// resolves `localhost` to IPv4 or IPv6.
+pub struct LoopbackListener {
+    v4: TcpListener,
+    v6: Option<TcpListener>,
+}
+
+impl LoopbackListener {
+    /// Returns the IPv4 loopback socket address.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.v4.local_addr()
+    }
+
+    #[cfg(test)]
+    fn local_addr_v6(&self) -> Option<SocketAddr> {
+        self.v6.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        match &self.v6 {
+            Some(v6) => tokio::select! {
+                res = self.v4.accept() => res,
+                res = v6.accept() => res,
+            },
+            None => self.v4.accept().await,
+        }
+    }
+}
+
+/// Binds `127.0.0.1:port` and, when IPv6 loopback is available,
+/// `[::1]:<bound_port>` for the OAuth redirect. Returned before opening the
 /// browser so the server is ready for the redirect.
-pub async fn bind(port: u16) -> anyhow::Result<TcpListener> {
-    TcpListener::bind(("127.0.0.1", port))
+pub async fn bind(port: u16) -> anyhow::Result<LoopbackListener> {
+    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
-        .with_context(|| format!("binding redirect server on port {port}"))
+        .with_context(|| format!("binding redirect server on port {port}"))?;
+    let bound_port = v4
+        .local_addr()
+        .context("reading redirect server address")?
+        .port();
+    let v6 = match TcpListener::bind((Ipv6Addr::LOCALHOST, bound_port)).await {
+        Ok(listener) => Some(listener),
+        Err(err) => {
+            tracing::debug!(
+                "IPv6 loopback bind on [::1]:{bound_port} unavailable, falling back to IPv4 only: {err}"
+            );
+            None
+        }
+    };
+    Ok(LoopbackListener { v4, v6 })
 }
 
 /// Waits (up to the login timeout) for the redirect and returns its parameters
@@ -28,13 +74,23 @@ pub async fn bind(port: u16) -> anyhow::Result<TcpListener> {
 /// implicit flow, where the token is in the fragment and never reaches the
 /// server — a POST body also keeps it out of browser history); otherwise the
 /// query string is read directly.
+///
+/// Only completes once a request carries either a matching `expected_state` +
+/// non-empty `expected_param` or a provider `error` (without a conflicting
+/// `state`). Unrelated local probes receive `400`/`404` without aborting the
+/// login.
 pub async fn wait_for_redirect(
-    listener: &TcpListener,
+    listener: &LoopbackListener,
     forward_fragment: bool,
+    expected_state: &str,
+    expected_param: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
-    tokio::time::timeout(LOGIN_TIMEOUT, accept(listener, forward_fragment))
-        .await
-        .map_err(|_| anyhow!("login timed out after {}s", LOGIN_TIMEOUT.as_secs()))?
+    tokio::time::timeout(
+        LOGIN_TIMEOUT,
+        accept(listener, forward_fragment, expected_state, expected_param),
+    )
+    .await
+    .map_err(|_| anyhow!("login timed out after {}s", LOGIN_TIMEOUT.as_secs()))?
 }
 
 /// Per-connection I/O timeout so a stalled browser preconnect or idle socket
@@ -47,15 +103,22 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_CONNS: usize = 32;
 
 async fn accept(
-    listener: &TcpListener,
+    listener: &LoopbackListener,
     forward_fragment: bool,
+    expected_state: &str,
+    expected_param: &str,
 ) -> anyhow::Result<Vec<(String, String)>> {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept(), if tasks.len() < MAX_CONCURRENT_CONNS => {
                 let (stream, _) = accepted.context("accepting redirect")?;
-                tasks.spawn(handle_connection(stream, forward_fragment));
+                tasks.spawn(handle_connection(
+                    stream,
+                    forward_fragment,
+                    expected_state.to_string(),
+                    expected_param.to_string(),
+                ));
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 match joined {
@@ -73,9 +136,67 @@ async fn accept(
     }
 }
 
+enum RedirectMatch {
+    /// Matches `expected_state` and contains a non-empty `expected_param`.
+    Success,
+    /// Provider returned an explicit `error` parameter (with matching or omitted `state`).
+    ProviderError,
+    /// Unrelated probe, mismatched/missing `state`, or missing `expected_param`.
+    Ignore,
+}
+
+fn classify_redirect(
+    params: &[(String, String)],
+    expected_state: &str,
+    expected_param: &str,
+) -> RedirectMatch {
+    let get = |key: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let state = get("state");
+    if get("error").is_some_and(|e| !e.is_empty()) {
+        if state.is_none() || state == Some(expected_state) {
+            return RedirectMatch::ProviderError;
+        }
+        return RedirectMatch::Ignore;
+    }
+    if state == Some(expected_state) && get(expected_param).is_some_and(|v| !v.is_empty()) {
+        return RedirectMatch::Success;
+    }
+    RedirectMatch::Ignore
+}
+
+async fn finish_redirect_params(
+    stream: &mut TcpStream,
+    params: Vec<(String, String)>,
+    expected_state: &str,
+    expected_param: &str,
+) -> Option<Vec<(String, String)>> {
+    match classify_redirect(&params, expected_state, expected_param) {
+        RedirectMatch::Success => {
+            let _ = tokio::time::timeout(READ_TIMEOUT, respond(stream, done_page())).await;
+            Some(params)
+        }
+        RedirectMatch::ProviderError => {
+            let _ =
+                tokio::time::timeout(READ_TIMEOUT, respond_error_html(stream, error_page())).await;
+            Some(params)
+        }
+        RedirectMatch::Ignore => {
+            let _ = tokio::time::timeout(READ_TIMEOUT, respond_bad_request(stream)).await;
+            None
+        }
+    }
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     forward_fragment: bool,
+    expected_state: String,
+    expected_param: String,
 ) -> Option<Vec<(String, String)>> {
     let request = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
         Ok(Ok(req)) => req,
@@ -105,19 +226,23 @@ async fn handle_connection(
     // Implicit flow: the bootstrap page POSTs the fragment's parameters as
     // the request body (a fetch, not a reload — so the token never becomes a
     // GET URL that lands in browser history).
-    if forward_fragment && request.method == "POST" {
-        let params = parse_pairs(&request.body);
-        let _ = tokio::time::timeout(READ_TIMEOUT, respond(&mut stream, done_page())).await;
-        if !params.is_empty() {
-            return Some(params);
+    if request.method == "POST" {
+        if !forward_fragment {
+            let _ = tokio::time::timeout(READ_TIMEOUT, respond_bad_request(&mut stream)).await;
+            return None;
         }
+        let params = parse_pairs(&request.body);
+        return finish_redirect_params(&mut stream, params, &expected_state, &expected_param).await;
+    }
+
+    if request.method != "GET" {
+        let _ = tokio::time::timeout(READ_TIMEOUT, respond_bad_request(&mut stream)).await;
         return None;
     }
 
     let params = parse_query(&request.target);
     if !params.is_empty() {
-        let _ = tokio::time::timeout(READ_TIMEOUT, respond(&mut stream, done_page())).await;
-        return Some(params);
+        return finish_redirect_params(&mut stream, params, &expected_state, &expected_param).await;
     }
 
     if forward_fragment {
@@ -163,11 +288,16 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
     let mut request_line = lines.next().unwrap_or("").split_whitespace();
     let method = request_line.next().unwrap_or("").to_string();
     let target = request_line.next().unwrap_or("/").to_string();
-    let content_length = lines
+    let content_length = match lines
         .filter_map(|l| l.split_once(':'))
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
+    {
+        Some((_, v)) => v
+            .trim()
+            .parse::<usize>()
+            .context("invalid Content-Length header")?,
+        None => 0,
+    };
     anyhow::ensure!(content_length <= MAX, "request body too large");
 
     let mut body = buf[header_end..].to_vec();
@@ -176,9 +306,12 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
             .read(&mut tmp)
             .await
             .context("reading request body")?;
-        if n == 0 {
-            break;
-        }
+        anyhow::ensure!(
+            n > 0,
+            "connection closed before full request body ({} of {} bytes received)",
+            body.len(),
+            content_length
+        );
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(content_length);
@@ -253,6 +386,25 @@ async fn respond_not_found(stream: &mut TcpStream) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn respond_bad_request(stream: &mut TcpStream) -> anyhow::Result<()> {
+    stream
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn respond_error_html(stream: &mut TcpStream, body: &str) -> anyhow::Result<()> {
+    let response = format!(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 fn bootstrap_page() -> &'static str {
     // The token arrives in the URL fragment. Forward it as a POST body and
     // scrub the fragment from the tab's URL/history via `history.replaceState`.
@@ -264,7 +416,11 @@ fn bootstrap_page() -> &'static str {
        var frag = location.hash.slice(1);\
        try { history.replaceState(null, '', '/'); } catch (e) {}\
        fetch('/', {method:'POST', body: frag})\
-         .then(function(){ document.body.textContent = 'Logged in. You can close this tab and return to Backseater.'; })\
+         .then(function(r){\
+           document.body.textContent = r.ok\
+             ? 'Logged in. You can close this tab and return to Backseater.'\
+             : 'Login failed or was cancelled. You can close this tab and return to Backseater.';\
+         })\
          .catch(function(){ document.body.textContent = 'Login failed. Return to Backseater and try again.'; });\
      } else {\
        document.body.textContent = 'Nothing to finish. You can close this tab.';\
@@ -276,6 +432,12 @@ fn done_page() -> &'static str {
     "<!doctype html><meta charset=utf-8><title>Backseater login</title>\
      <body style=\"background:#111;color:#eee;font-family:sans-serif\">\
      <p>Logged in. You can close this tab and return to Backseater.</p></body>"
+}
+
+fn error_page() -> &'static str {
+    "<!doctype html><meta charset=utf-8><title>Backseater login failed</title>\
+     <body style=\"background:#111;color:#eee;font-family:sans-serif\">\
+     <p>Login failed or was cancelled. You can close this tab and return to Backseater.</p></body>"
 }
 
 /// A random URL-safe token of `len` chars, for PKCE verifiers and OAuth `state`
@@ -348,7 +510,7 @@ pub(crate) async fn run_redirect_flow(
     open::that(&auth_url).with_context(|| format!("opening browser for {provider} login"))?;
     tracing::info!("opened browser for {provider} login; waiting for approval");
 
-    let params = wait_for_redirect(&listener, forward_fragment).await?;
+    let params = wait_for_redirect(&listener, forward_fragment, &state, expected_param).await?;
     let value = validate_redirect_params(provider, &params, &state, expected_param)?;
     Ok(RedirectOutcome {
         value,
@@ -506,7 +668,8 @@ mod tests {
         let _stalled_1 = TcpStream::connect(addr).await.unwrap();
         let _stalled_2 = TcpStream::connect(addr).await.unwrap();
 
-        let server_task = tokio::spawn(async move { accept(&listener, false).await });
+        let server_task =
+            tokio::spawn(async move { accept(&listener, false, "xyz", "code").await });
 
         // Give the accept loop a moment to accept the stalled sockets first.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -541,7 +704,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let _stalled = TcpStream::connect(addr).await.unwrap();
-        let server_task = tokio::spawn(async move { accept(&listener, true).await });
+        let server_task =
+            tokio::spawn(async move { accept(&listener, true, "st456", "access_token").await });
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Favicon probe should get 404 and not abort the flow.
@@ -584,5 +748,172 @@ mod tests {
                 ("state".into(), "st456".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn accept_ignores_unrelated_probes_and_wrong_state_until_real_redirect() {
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task =
+            tokio::spawn(async move { accept(&listener, false, "expected-state", "code").await });
+
+        // 1) Unrelated query probe gets 400 and does NOT terminate accept().
+        let mut probe = TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET /?foo=bar HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        probe.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+        assert!(!resp.contains("Logged in."), "got: {resp}");
+
+        // 2) Wrong state probe gets 400 and does NOT terminate accept().
+        let mut wrong_state = TcpStream::connect(addr).await.unwrap();
+        wrong_state
+            .write_all(b"GET /?code=evil&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        resp.clear();
+        wrong_state.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+
+        // 3) Spoofed error with wrong state gets 400 and does NOT terminate accept().
+        let mut spoof_err = TcpStream::connect(addr).await.unwrap();
+        spoof_err
+            .write_all(b"GET /?error=access_denied&state=wrong HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        resp.clear();
+        spoof_err.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+
+        // 4) Real redirect succeeds with 200 OK + Logged in.
+        let mut real = TcpStream::connect(addr).await.unwrap();
+        real.write_all(
+            b"GET /?code=good123&state=expected-state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let params = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("real redirect must complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            params,
+            vec![
+                ("code".into(), "good123".into()),
+                ("state".into(), "expected-state".into()),
+            ]
+        );
+        resp.clear();
+        real.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "got: {resp}");
+        assert!(resp.contains("Logged in."), "got: {resp}");
+    }
+
+    #[tokio::test]
+    async fn accept_serves_error_html_instead_of_logged_in_on_provider_error() {
+        let listener = bind(0).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task =
+            tokio::spawn(async move { accept(&listener, false, "st1", "code").await });
+
+        let mut req = TcpStream::connect(addr).await.unwrap();
+        req.write_all(
+            b"GET /?error=access_denied&error_description=denied&state=st1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await
+        .unwrap();
+
+        let params = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("provider error must finish redirect wait")
+            .unwrap()
+            .unwrap();
+        let err = validate_redirect_params("Kick", &params, "st1", "code")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Kick refused the login: access_denied (denied)");
+
+        let mut resp = String::new();
+        req.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got: {resp}");
+        assert!(
+            !resp.contains("Logged in."),
+            "provider error must not display 'Logged in.': {resp}"
+        );
+        assert!(
+            resp.contains("Login failed or was cancelled"),
+            "got: {resp}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_request_errors_on_truncated_post_body() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let writer = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(
+                    b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 40\r\n\r\naccess_token=partial",
+                )
+                .await
+                .unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let err = match read_request(&mut server_stream).await {
+            Ok(_) => panic!("truncated POST body must return an error"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("connection closed before full request body"),
+            "unexpected error: {err:#}"
+        );
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_accepts_ipv6_loopback_when_available_and_falls_back_to_ipv4() {
+        let listener = bind(0).await.unwrap();
+        if let Some(addr_v6) = listener.local_addr_v6() {
+            let server_task =
+                tokio::spawn(async move { accept(&listener, false, "v6st", "code").await });
+
+            let mut client = TcpStream::connect(addr_v6).await.unwrap();
+            client
+                .write_all(b"GET /?code=v6code&state=v6st HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+
+            let params = tokio::time::timeout(Duration::from_secs(2), server_task)
+                .await
+                .expect("IPv6 loopback redirect must be accepted")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                params,
+                vec![
+                    ("code".into(), "v6code".into()),
+                    ("state".into(), "v6st".into()),
+                ]
+            );
+
+            // Also verify graceful IPv4-only fallback when [::1]:port is already taken.
+            let occupant = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+            let port = occupant.local_addr().unwrap().port();
+            if let Ok(fallback) = bind(port).await {
+                assert!(fallback.local_addr_v6().is_none());
+                assert_eq!(fallback.local_addr().unwrap().port(), port);
+            }
+        }
     }
 }

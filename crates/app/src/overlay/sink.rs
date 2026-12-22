@@ -87,8 +87,13 @@ impl OverlaySink {
         };
         self.rows_generation = rows_generation;
         self.events_watermark = events_watermark;
-        self.sent_msgs.clear();
-        self.pending.clear();
+        if reset {
+            self.sent_msgs.clear();
+            self.pending.clear();
+        } else if !self.pending.is_empty() {
+            let batch = std::mem::take(&mut self.pending);
+            self.hub.publish_batch(&self.slug, batch);
+        }
         self._sub = cx.subscribe(model, Self::on_channel_event);
         self.model = model.downgrade();
         if reset {

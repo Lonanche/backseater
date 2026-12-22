@@ -108,20 +108,34 @@ pub(super) async fn run_youtube(
                     let merged = merge_picker_emotes(&registry, ch, &native_emotes);
                     emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
                 }
-                {
-                    let resolved = Arc::make_mut(&mut msg);
-                    if !registry.is_empty() {
-                        let els = std::mem::take(&mut resolved.elements);
-                        resolved.elements = registry.resolve_elements(&resolved.channel, els);
-                    }
-                    let els = std::mem::take(&mut resolved.elements);
-                    resolved.elements = resolve_youtube_emojis(els, &native_emotes);
-                }
+                let fallback = seventv.channel_name().unwrap_or(&channel);
+                resolve_youtube_message(
+                    Arc::make_mut(&mut msg),
+                    fallback,
+                    &registry,
+                    &native_emotes,
+                );
                 let me = session.login_state().youtube_channel_id;
                 if let Some(status) = mod_status.own_message(me.as_deref(), &msg) {
                     let _ = tx.send(status).await;
                 }
                 ChatEvent::Message(msg)
+            }
+            ChatEvent::Event(mut ev) => {
+                if let Some(msg) = &ev.message
+                    && native_emotes.len() < 1024
+                    && harvest_emotes(msg, &mut native_emotes, &mut seen_native_names)
+                {
+                    let ch = seventv
+                        .channel_name()
+                        .or_else(|| (!msg.channel.is_empty()).then_some(msg.channel.as_str()))
+                        .unwrap_or(&channel);
+                    let merged = merge_picker_emotes(&registry, ch, &native_emotes);
+                    emit_emotes(bks_core::Platform::YouTube, merged, &tx).await;
+                }
+                let fallback = seventv.channel_name().unwrap_or(&channel);
+                resolve_youtube_event(&mut ev, fallback, &registry, &native_emotes);
+                ChatEvent::Event(ev)
             }
             ChatEvent::Channel(meta) => {
                 let me = session.login_state().youtube_channel_id;
@@ -282,6 +296,49 @@ impl OfficialChat {
     }
 }
 
+/// Resolves 7TV emotes and learned `:shortcut:` YouTube custom emojis on one
+/// message, filling `msg.channel` from `fallback_channel` if it was empty.
+fn resolve_youtube_message(
+    msg: &mut bks_core::Message,
+    fallback_channel: &str,
+    registry: &EmoteRegistry,
+    native_emotes: &[Arc<bks_core::Emote>],
+) {
+    if msg.channel.is_empty() && !fallback_channel.is_empty() {
+        msg.channel = fallback_channel.to_string();
+    }
+    if !registry.is_empty() {
+        let ch = if msg.channel.is_empty() {
+            fallback_channel
+        } else {
+            &msg.channel
+        };
+        let els = std::mem::take(&mut msg.elements);
+        msg.elements = registry.resolve_elements(ch, els);
+    }
+    let els = std::mem::take(&mut msg.elements);
+    msg.elements = resolve_youtube_emojis(els, native_emotes);
+}
+
+/// Resolves 7TV + `:shortcut:` YouTube emotes on an event's attached message
+/// (e.g. Super Chat / Membership milestone comment), ensuring `msg.channel` is
+/// populated.
+fn resolve_youtube_event(
+    ev: &mut bks_platform::EventPayload,
+    fallback_channel: &str,
+    registry: &EmoteRegistry,
+    native_emotes: &[Arc<bks_core::Emote>],
+) {
+    if let Some(msg) = &mut ev.message {
+        resolve_youtube_message(
+            Arc::make_mut(msg),
+            fallback_channel,
+            registry,
+            native_emotes,
+        );
+    }
+}
+
 /// Replaces `:shortcut:` words with the matching custom channel emoji images
 /// (learned from InnerTube messages). Only colon-wrapped names, so ordinary
 /// words never turn into images.
@@ -334,6 +391,7 @@ fn resolve_youtube_emojis(
 #[derive(Default)]
 struct YoutubeModStatus {
     owner: Option<String>,
+    roles: Option<bks_youtube::AuthorRoles>,
     reported: Option<(bool, bool)>,
 }
 
@@ -343,11 +401,16 @@ impl YoutubeModStatus {
     }
 
     fn owner_known(&mut self, me: Option<String>, owner: String) -> Option<ChatEvent> {
-        self.owner = (!owner.is_empty()).then_some(owner);
-        self.recompute(me, None)
+        let next = (!owner.is_empty()).then_some(owner);
+        if self.owner.is_some() && next.is_some() && self.owner != next {
+            self.roles = None;
+        }
+        self.owner = next;
+        self.recompute(me, self.roles)
     }
 
     fn login_changed(&mut self, me: Option<String>) -> Option<ChatEvent> {
+        self.roles = None;
         self.reported = None;
         self.recompute(me, None)
     }
@@ -358,6 +421,7 @@ impl YoutubeModStatus {
             return None;
         }
         let roles = bks_youtube::author_roles(&msg.channel, me).unwrap_or_default();
+        self.roles = Some(roles);
         self.recompute(Some(me.to_string()), Some(roles))
     }
 
@@ -369,8 +433,8 @@ impl YoutubeModStatus {
         let owner = me.is_some() && me == self.owner;
         let (is_mod, is_broadcaster) = match (me, roles) {
             (None, _) => (false, false),
-            (Some(_), Some(r)) => (true, owner || r.owner),
-            (Some(_), None) => (true, owner),
+            (Some(_), Some(r)) => (owner || r.owner || r.moderator, owner || r.owner),
+            (Some(_), None) => (owner, owner),
         };
         if self.reported == Some((is_mod, is_broadcaster)) {
             return None;
@@ -381,5 +445,168 @@ impl YoutubeModStatus {
             is_mod,
             is_broadcaster,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bks_core::{Author, Emote, EmoteTooltip, Message, MessageElement, Platform};
+    use bks_platform::{EventDetails, EventKind, EventPayload};
+
+    fn assert_mod_status(ev: Option<ChatEvent>, expect_mod: bool, expect_broadcaster: bool) {
+        assert!(
+            matches!(
+                ev,
+                Some(ChatEvent::ModStatus {
+                    platform: Platform::YouTube,
+                    is_mod,
+                    is_broadcaster,
+                }) if is_mod == expect_mod && is_broadcaster == expect_broadcaster
+            ),
+            "unexpected ModStatus event: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn youtube_mod_status_respects_owner_and_moderator_roles() {
+        let mut status = YoutubeModStatus::default();
+
+        // Logged out -> neither mod nor broadcaster.
+        assert_mod_status(status.login_changed(None), false, false);
+        assert!(!status.is_mod());
+
+        // Logged-in regular viewer (not owner, no mod role) must NOT get mod controls.
+        assert_mod_status(status.login_changed(Some("UC_viewer".into())), false, false);
+        assert!(!status.is_mod());
+        assert!(
+            status
+                .owner_known(Some("UC_viewer".into()), "UC_streamer".into())
+                .is_none()
+        );
+        assert!(!status.is_mod());
+
+        // Regular viewer message with no mod/owner badges stays non-mod.
+        assert!(
+            status
+                .recompute(
+                    Some("UC_viewer".into()),
+                    Some(bks_youtube::AuthorRoles {
+                        moderator: false,
+                        owner: false,
+                    }),
+                )
+                .is_none()
+        );
+        assert!(!status.is_mod());
+
+        // Moderator role grants is_mod without is_broadcaster.
+        status.roles = Some(bks_youtube::AuthorRoles {
+            moderator: true,
+            owner: false,
+        });
+        assert_mod_status(
+            status.recompute(Some("UC_viewer".into()), status.roles),
+            true,
+            false,
+        );
+        assert!(status.is_mod());
+
+        // Re-receiving owner_known for the same channel keeps learned moderator status.
+        assert!(
+            status
+                .owner_known(Some("UC_viewer".into()), "UC_streamer".into())
+                .is_none()
+        );
+        assert!(status.is_mod());
+
+        // Losing moderator role revokes is_mod cleanly.
+        assert_mod_status(
+            status.recompute(
+                Some("UC_viewer".into()),
+                Some(bks_youtube::AuthorRoles {
+                    moderator: false,
+                    owner: false,
+                }),
+            ),
+            false,
+            false,
+        );
+        assert!(!status.is_mod());
+
+        // Channel owner gets both is_mod and is_broadcaster even before speaking.
+        assert_mod_status(status.login_changed(Some("UC_streamer".into())), true, true);
+        assert!(status.is_mod());
+    }
+
+    #[test]
+    fn youtube_event_resolves_seventv_and_shortcut_emotes_and_fills_channel() {
+        let mut registry = EmoteRegistry::new();
+        registry.upsert_channel_emote(
+            "@streamer",
+            Emote {
+                id: "7tv1".into(),
+                name: "catJam".into(),
+                url: "https://cdn.7tv.app/emote/7tv1/1x.webp".into(),
+                animated: true,
+                tooltip: EmoteTooltip::provider("7TV"),
+            },
+        );
+        let native_emotes = vec![Arc::new(Emote {
+            id: "yt1".into(),
+            name: ":ytcool:".into(),
+            url: "https://yt3.ggpht.com/cool.png".into(),
+            animated: false,
+            tooltip: EmoteTooltip::provider("YouTube"),
+        })];
+
+        let mut payload = EventPayload {
+            platform: Platform::YouTube,
+            kind: EventKind::Bits,
+            text: "Carol sent $5.00".into(),
+            timestamp: chrono::Utc::now(),
+            message: Some(Arc::new(Message {
+                id: "sc1".into(),
+                platform: Platform::YouTube,
+                channel: String::new(),
+                timestamp: chrono::Utc::now(),
+                author: Author {
+                    login: "carol".into(),
+                    display_name: "Carol".into(),
+                    color: None,
+                    badges: Vec::new(),
+                    user_id: "UC_carol".into(),
+                },
+                elements: vec![MessageElement::Text {
+                    text: "hype catJam :ytcool: gg".into(),
+                    color: None,
+                }],
+                raw_text: "hype catJam :ytcool: gg".into(),
+                reply: None,
+                first_message: false,
+                highlighted: false,
+                historical: false,
+                is_action: false,
+                returning_chatter: false,
+                effect: None,
+                reward_id: None,
+                source: None,
+            })),
+            details: EventDetails::default(),
+        };
+
+        resolve_youtube_event(&mut payload, "@streamer", &registry, &native_emotes);
+
+        let msg = payload.message.as_ref().expect("attached message");
+        assert_eq!(msg.channel, "@streamer");
+        let emote_names: Vec<&str> = msg
+            .elements
+            .iter()
+            .filter_map(|el| match el {
+                MessageElement::Emote(e) => Some(e.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emote_names, vec!["catJam", ":ytcool:"]);
     }
 }

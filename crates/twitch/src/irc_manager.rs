@@ -42,7 +42,7 @@ use std::time::Duration;
 use bks_core::Platform;
 use bks_platform::transport::{ErrorReport, KeepaliveAction, OutageTracker, WsKeepalive};
 use bks_platform::{ChatEvent, ChatModes, ChatSink};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::connector::{
     SelfState, TwitchAuth, build_channel_meta, clearchat_event, privmsg_to_message,
@@ -79,6 +79,9 @@ enum Command {
         text: String,
         reply_parent_id: Option<String>,
     },
+    /// Explicitly retire this socket task (e.g. on auth rebind while older
+    /// `Registration` guards still hold clones of the command sender).
+    Shutdown,
 }
 
 /// A live channel registration on the shared IRC connection. The channel stays
@@ -116,6 +119,9 @@ struct ManagerState {
     /// Sends commands to the running socket task. `None` until the first
     /// `register` binds it.
     tx: Option<mpsc::UnboundedSender<Command>>,
+    /// Signals immediate shutdown to the previous socket task even while it is
+    /// still connecting or old `Registration` guards still hold clones of `tx`.
+    shutdown: Option<watch::Sender<bool>>,
     /// The auth the current socket task is bound to. A different auth (login
     /// change) resets the manager so the new credentials' sockets replace the old.
     auth_key: Option<AuthKey>,
@@ -172,10 +178,18 @@ pub fn register(auth: Option<TwitchAuth>, channel: String, sink: ChatSink) -> Re
         if state.auth_key.as_ref() != Some(&key)
             || state.tx.as_ref().is_none_or(|tx| tx.is_closed())
         {
+            if let Some(prev_tx) = state.tx.take() {
+                let _ = prev_tx.send(Command::Shutdown);
+            }
+            if let Some(prev_shutdown) = state.shutdown.take() {
+                let _ = prev_shutdown.send(true);
+            }
             let (tx, rx) = mpsc::unbounded_channel::<Command>();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
             state.tx = Some(tx);
+            state.shutdown = Some(shutdown_tx);
             state.auth_key = Some(key);
-            tokio::spawn(async move { socket_task(auth, rx).await });
+            tokio::spawn(async move { socket_task(auth, rx, shutdown_rx).await });
         }
         state.tx.as_ref().expect("tx bound").clone()
     };
@@ -386,17 +400,41 @@ impl JoinBucket {
     }
 }
 
-/// Drives the shared connection for one auth until the command sender is dropped
-/// (login change / manager reset). Reconnects with backoff internally.
-async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
+/// Drives the shared connection for one auth until shutdown (explicit cancel on
+/// login change or all command senders dropped). Reconnects with backoff internally.
+async fn socket_task(
+    auth: Option<TwitchAuth>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     // The set of registered channels survives reconnects; only their live JOIN /
     // self-state is rebuilt each session.
     let mut channels: HashMap<String, Channel> = HashMap::new();
     let mut outage = OutageTracker::default();
 
     loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        // Never hold idle IRC sockets open when zero tabs are registered.
+        if channels.is_empty()
+            && wait_for_channel(&mut channels, &mut commands, &mut shutdown).await
+        {
+            break;
+        }
         let started = std::time::Instant::now();
-        let outcome = run_session(&auth, &mut channels, &mut commands).await;
+        let outcome = run_session(&auth, &mut channels, &mut commands, &mut shutdown).await;
         // A reconnect re-JOINs and re-observes ROOMSTATE, so reset the per-session
         // flags (but keep the channels + sinks + cached channel ids).
         for ch in channels.values_mut() {
@@ -406,7 +444,10 @@ async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedRece
             }
         }
         match outcome {
-            SessionOutcome::Shutdown => break, // command sender dropped — task retired
+            SessionOutcome::Shutdown => break, // command sender dropped or replaced — task retired
+            SessionOutcome::Idle => {
+                outage.reset();
+            }
             SessionOutcome::AuthFailed(err) => {
                 tracing::warn!("twitch IRC authentication failed: {err:#}; stopping reconnects");
                 broadcast_channels(
@@ -437,7 +478,9 @@ async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedRece
                         );
                     }
                 }
-                if sleep_or_shutdown(decision.delay, &mut channels, &mut commands).await {
+                if sleep_or_shutdown(decision.delay, &mut channels, &mut commands, &mut shutdown)
+                    .await
+                {
                     break;
                 }
             }
@@ -445,9 +488,12 @@ async fn socket_task(auth: Option<TwitchAuth>, mut commands: mpsc::UnboundedRece
     }
 }
 
+#[derive(Debug)]
 enum SessionOutcome {
-    /// The command channel closed — the task should retire.
+    /// The command channel closed or explicit shutdown arrived — the task should retire.
     Shutdown,
+    /// Zero registered channels remain — close read/write sockets and park until a tab opens.
+    Idle,
     /// Twitch rejected our OAuth token — surface once and stop reconnecting.
     AuthFailed(anyhow::Error),
     /// A transient failure (socket drop, connect error, reconnect request).
@@ -468,23 +514,39 @@ async fn run_session(
     auth: &Option<TwitchAuth>,
     channels: &mut HashMap<String, Channel>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> SessionOutcome {
     use anyhow::Context;
+
+    if *shutdown.borrow() {
+        return SessionOutcome::Shutdown;
+    }
+    if channels.is_empty() {
+        return SessionOutcome::Idle;
+    }
 
     // The read client receives chat for every channel. When authenticated we open
     // a second, write client: sends go out on it, and it also
     // receives USERSTATE/NOTICE responses to our sends. Anonymous connections have
     // no write client (sending errors upstream before reaching here).
-    let mut read = match connect(auth).await.context("connecting to Twitch (read)") {
-        Ok(c) => Some(c),
-        Err(err) if is_auth_failure(&err) => return SessionOutcome::AuthFailed(err),
-        Err(err) => return SessionOutcome::Transient(err),
-    };
-    let mut write = if auth.is_some() {
-        match connect(auth).await.context("connecting to Twitch (write)") {
+    let mut read = tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown) => return SessionOutcome::Shutdown,
+        res = connect(auth) => match res.context("connecting to Twitch (read)") {
             Ok(c) => Some(c),
             Err(err) if is_auth_failure(&err) => return SessionOutcome::AuthFailed(err),
             Err(err) => return SessionOutcome::Transient(err),
+        },
+    };
+    let mut write = if auth.is_some() {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown) => return SessionOutcome::Shutdown,
+            res = connect(auth) => match res.context("connecting to Twitch (write)") {
+                Ok(c) => Some(c),
+                Err(err) if is_auth_failure(&err) => return SessionOutcome::AuthFailed(err),
+                Err(err) => return SessionOutcome::Transient(err),
+            },
         }
     } else {
         None
@@ -522,10 +584,14 @@ async fn run_session(
     let mut pending_sends: VecDeque<(String, String, Option<String>)> = VecDeque::new();
 
     loop {
+        if channels.is_empty() {
+            return SessionOutcome::Idle;
+        }
         tokio::select! {
             biased;
+            _ = wait_shutdown(shutdown) => return SessionOutcome::Shutdown,
             cmd = commands.recv() => match cmd {
-                None => return SessionOutcome::Shutdown,
+                None | Some(Command::Shutdown) => return SessionOutcome::Shutdown,
                 Some(Command::Register { channel, id, sink }) => {
                     if add_sink(channels, channel.clone(), id, sink) {
                         if !pending_joins.iter().any(|c| c == &channel) {
@@ -589,6 +655,9 @@ async fn run_session(
                                 .collect();
                             let part = format!("PART {clean}\r\n");
                             let _ = r.send_raw(part.as_str()).await;
+                        }
+                        if channels.is_empty() {
+                            return SessionOutcome::Idle;
                         }
                     }
                 }
@@ -1213,24 +1282,54 @@ fn channel_key(channel: &str) -> String {
     format!("#{}", bks_core::channel_login(channel))
 }
 
-/// Sleeps for `dur` but wakes early (returning `true`) if the command channel
-/// closes meanwhile, so a retired task doesn't dawdle in a backoff sleep.
-/// Commands arriving during the sleep are **applied to the channel map**, not
-/// discarded (the old version dropped them: a tab registered during a backoff
-/// was never joined, and a dropped Unregister leaked its sink + JOIN forever) —
-/// the upcoming session JOINs everything registered, so no join happens here.
-/// A `Send` has no connection to go out on; its channel's sinks get the error.
+/// Waits until at least one channel is registered, or returns `true` on shutdown.
+async fn wait_for_channel(
+    channels: &mut HashMap<String, Channel>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    while channels.is_empty() {
+        tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown) => return true,
+            cmd = commands.recv() => match cmd {
+                None | Some(Command::Shutdown) => return true,
+                Some(Command::Register { channel, id, sink }) => {
+                    add_sink(channels, channel, id, sink);
+                }
+                Some(Command::Unregister { channel, id }) => {
+                    remove_sink(channels, &channel, id);
+                }
+                Some(Command::Send { .. }) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Sleeps for `dur` but wakes early (returning `true`) if shutdown is signaled
+/// or the command channel closes meanwhile, so a retired task doesn't dawdle in
+/// a backoff sleep. Commands arriving during the sleep are **applied to the
+/// channel map**, not discarded — the upcoming session JOINs everything
+/// registered, so no join happens here. A `Send` has no connection to go out
+/// on; its channel's sinks get the error.
 async fn sleep_or_shutdown(
     dur: Duration,
     channels: &mut HashMap<String, Channel>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
     let deadline = tokio::time::Instant::now() + dur;
     loop {
+        if channels.is_empty() {
+            return false;
+        }
         tokio::select! {
+            biased;
+            _ = wait_shutdown(shutdown) => return true,
             _ = tokio::time::sleep_until(deadline) => return false,
             cmd = commands.recv() => match cmd {
-                None => return true,
+                None | Some(Command::Shutdown) => return true,
                 Some(Command::Register { channel, id, sink }) => {
                     add_sink(channels, channel, id, sink);
                 }
@@ -1551,5 +1650,40 @@ mod tests {
         let mut channels = HashMap::from([("#chan".to_string(), ch)]);
         broadcast_channels(&mut channels, ChatEvent::Error("boom".into()));
         assert!(matches!(rx_ok.try_recv(), Ok(ChatEvent::Error(t)) if t == "boom"));
+    }
+
+    #[tokio::test]
+    async fn run_session_returns_idle_when_channels_empty() {
+        let mut channels = HashMap::new();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let outcome = run_session(&None, &mut channels, &mut rx, &mut shutdown_rx).await;
+        assert!(matches!(outcome, SessionOutcome::Idle));
+    }
+
+    #[tokio::test]
+    async fn explicit_shutdown_retires_wait_and_sleep_even_with_live_senders() {
+        let mut channels = HashMap::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        tx.send(Command::Shutdown).unwrap();
+        assert!(wait_for_channel(&mut channels, &mut rx, &mut shutdown_rx).await);
+
+        let (sink_tx, _sink_rx) = bks_platform::chat_channel();
+        add_sink(&mut channels, "#chan".into(), 1, sink_tx);
+        shutdown_tx.send(true).unwrap();
+        let retired = tokio::time::timeout(
+            Duration::from_secs(2),
+            sleep_or_shutdown(
+                Duration::from_secs(60),
+                &mut channels,
+                &mut rx,
+                &mut shutdown_rx,
+            ),
+        )
+        .await
+        .expect("shutdown signal must wake sleep_or_shutdown immediately");
+        assert!(retired);
+        drop(tx);
     }
 }

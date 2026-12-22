@@ -23,10 +23,17 @@ pub(crate) fn preview(path: Option<&str>, volume: f32) {
 }
 
 /// Signals the background sound worker thread to stop playback and exit cleanly.
-#[allow(dead_code)] // Wired up on app quit in Wave 2.
 pub fn shutdown() {
     #[cfg(windows)]
     shutdown_worker();
+}
+
+/// Re-arms sound playback after a [`shutdown`] that did not end up exiting the
+/// process (e.g. a failed update restart). The worker thread will respawn lazily
+/// on the next sound request.
+pub(crate) fn resume() {
+    #[cfg(windows)]
+    resume_worker();
 }
 
 /// Scales uncompressed PCM (8-bit unsigned or 16-bit signed) WAV data by
@@ -166,6 +173,17 @@ fn shutdown_worker() {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(windows)]
+fn resume_worker() {
+    use std::sync::atomic::Ordering;
+
+    let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, WorkerState::Stopped) {
+        *guard = WorkerState::Uninit;
+    }
+    SHUTDOWN.store(false, Ordering::Release);
 }
 
 #[cfg(windows)]

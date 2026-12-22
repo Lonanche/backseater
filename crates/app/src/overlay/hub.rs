@@ -179,21 +179,47 @@ impl OverlayHub {
     /// Subscribes a newly connected WebSocket client, returning the initial
     /// `[style, ...history]` JSON payload (if any) and the live broadcast receiver.
     pub fn subscribe(&self, slug: &str) -> Option<(Arc<str>, broadcast::Receiver<Arc<str>>)> {
+        self.subscribe_with_reset(slug, false)
+    }
+
+    /// Re-subscribes a lagged WebSocket client, returning a full
+    /// `[reset, style, ...history]` resync snapshot and a fresh broadcast receiver.
+    pub fn subscribe_resync(
+        &self,
+        slug: &str,
+    ) -> Option<(Arc<str>, broadcast::Receiver<Arc<str>>)> {
+        self.subscribe_with_reset(slug, true)
+    }
+
+    fn subscribe_with_reset(
+        &self,
+        slug: &str,
+        prepend_reset: bool,
+    ) -> Option<(Arc<str>, broadcast::Receiver<Arc<str>>)> {
         let ch = {
             let channels = self.channels.read().unwrap_or_else(|e| e.into_inner());
             channels.get(slug).cloned()
         }?;
         let st = ch.state.lock().unwrap_or_else(|e| e.into_inner());
         let rx = ch.tx.subscribe();
-        let mut initial_frames = Vec::with_capacity(1 + st.history.len());
+        let mut initial_frames = Vec::with_capacity(st.history.len());
         // Style frame is stored pre-serialized; deserialize-free emit: build array string directly.
         for entry in &st.history {
             if let Ok(item) = serde_json::to_string(&entry.frame) {
                 initial_frames.push(item);
             }
         }
-        let mut combined = String::with_capacity(st.style_json.len() + initial_frames.len() * 128);
+        let reset_json = prepend_reset.then(|| {
+            serde_json::to_string(&WireFrame::Reset).expect("WireFrame::Reset serialization")
+        });
+        let extra = reset_json.as_ref().map_or(0, |r| r.len() + 1);
+        let mut combined =
+            String::with_capacity(2 + extra + st.style_json.len() + initial_frames.len() * 128);
         combined.push('[');
+        if let Some(reset) = reset_json {
+            combined.push_str(&reset);
+            combined.push(',');
+        }
         combined.push_str(&st.style_json);
         for item in initial_frames {
             combined.push(',');
@@ -289,5 +315,24 @@ mod tests {
         hub.upsert("slug1", &style, 3, true);
         let (init3, _) = hub.subscribe("slug1").unwrap();
         assert!(!init3.contains("\"four-edited\""));
+    }
+
+    #[test]
+    fn subscribe_resync_prepends_reset_before_style_and_history() {
+        let hub = OverlayHub::new();
+        let style = WireStyle::from(&OverlayConfig::default());
+        hub.upsert("slug1", &style, 5, false);
+        hub.publish_batch(
+            "slug1",
+            vec![sample_msg("twitch", "10", "alice", 100, "hi")],
+        );
+
+        let (payload, _) = hub.subscribe_resync("slug1").unwrap();
+        let frames: Vec<serde_json::Value> = serde_json::from_str(&payload).unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["t"], "reset");
+        assert_eq!(frames[1]["t"], "style");
+        assert_eq!(frames[2]["t"], "msg");
+        assert_eq!(frames[2]["id"], "10");
     }
 }

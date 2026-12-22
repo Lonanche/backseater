@@ -134,6 +134,86 @@ pub fn purge_image_cache() {
     }
 }
 
+#[cfg(windows)]
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
+}
+
+#[cfg(not(windows))]
+fn is_retryable_rename_error(_err: &std::io::Error) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_retryable_read_error(err: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(not(windows))]
+fn is_retryable_read_error(_err: &std::io::Error) -> bool {
+    false
+}
+
+fn rename_with_retry(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    const MAX_RETRIES: u32 = 5;
+    let mut delay = std::time::Duration::from_millis(10);
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::rename(tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < MAX_RETRIES && is_retryable_rename_error(&err) => {
+                attempt += 1;
+                tracing::debug!(
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "retrying atomic rename of {} after transient error: {err}",
+                    path.display()
+                );
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn read_with_retry(path: &Path) -> std::io::Result<Vec<u8>> {
+    const MAX_RETRIES: u32 = 4;
+    let mut delay = std::time::Duration::from_millis(10);
+    let mut attempt = 0u32;
+    loop {
+        match std::fs::read(path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if attempt < MAX_RETRIES && is_retryable_read_error(&err) => {
+                attempt += 1;
+                tracing::debug!(
+                    attempt,
+                    delay_ms = delay.as_millis() as u64,
+                    "retrying read of {} after transient sharing error: {err}",
+                    path.display()
+                );
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -155,7 +235,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
 
-    if let Err(err) = std::fs::rename(&tmp, path) {
+    if let Err(err) = rename_with_retry(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -170,20 +250,50 @@ fn write_json_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn load_path<T: DeserializeOwned>(path: &Path) -> anyhow::Result<Option<T>> {
-    match std::fs::read_to_string(path) {
-        Ok(json) => Ok(Some(
-            serde_json::from_str(&json).with_context(|| format!("parsing {}", path.display()))?,
-        )),
+/// Error returned by [`load`], distinguishing I/O or OS-level read failures
+/// from corrupt/unparseable JSON on disk.
+#[derive(Debug)]
+pub enum LoadError {
+    /// Failed to resolve the config directory or read the file from disk
+    /// (permissions, Windows sharing violation, disk error, etc.).
+    Io(anyhow::Error),
+    /// The file was read from disk, but its contents failed to parse as valid
+    /// JSON for the target type.
+    Parse(anyhow::Error),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) | Self::Parse(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) | Self::Parse(err) => Some(err.as_ref()),
+        }
+    }
+}
+
+fn load_path<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, LoadError> {
+    match read_with_retry(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            LoadError::Parse(anyhow::Error::new(e).context(format!("parsing {}", path.display())))
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        Err(e) => Err(LoadError::Io(
+            anyhow::Error::new(e).context(format!("reading {}", path.display())),
+        )),
     }
 }
 
 /// Loads saved JSON data from `<config>/backseater/<name>.json`, or `None` if
 /// it does not exist yet.
-pub fn load<T: DeserializeOwned>(name: &str) -> anyhow::Result<Option<T>> {
-    let path = path(name)?;
+pub fn load<T: DeserializeOwned>(name: &str) -> Result<Option<T>, LoadError> {
+    let path = path(name).map_err(LoadError::Io)?;
     load_path(&path)
 }
 
@@ -267,6 +377,19 @@ struct FileSlot {
 struct WriterState {
     slots: HashMap<String, FileSlot>,
     shutdown: bool,
+    worker_alive: bool,
+}
+
+fn take_next_pending(state: &mut WriterState) -> Option<(String, u64, Vec<u8>)> {
+    state
+        .slots
+        .iter_mut()
+        .find(|(_, slot)| slot.in_flight.is_none() && slot.pending.is_some())
+        .map(|(name, slot)| {
+            let (generation, bytes) = slot.pending.take().unwrap();
+            slot.in_flight = Some(generation);
+            (name.clone(), generation, bytes)
+        })
 }
 
 struct WriterInner {
@@ -289,21 +412,53 @@ impl PersistenceWriter {
             state: Mutex::new(WriterState {
                 slots: HashMap::new(),
                 shutdown: false,
+                worker_alive: true,
             }),
             work_cv: Condvar::new(),
             flush_cv: Condvar::new(),
         });
         let worker_inner = Arc::clone(&inner);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("bks-persistence".into())
-            .spawn(move || writer_loop(worker_inner));
+            .spawn(move || writer_loop(worker_inner))
+        {
+            tracing::error!(
+                "failed to spawn persistence worker thread; falling back to synchronous saves: {err}"
+            );
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.worker_alive = false;
+            inner.flush_cv.notify_all();
+        }
+        Self { inner }
+    }
+
+    #[cfg(test)]
+    fn new_without_worker(base_dir: PathBuf) -> Self {
+        let inner = Arc::new(WriterInner {
+            base_dir,
+            state: Mutex::new(WriterState {
+                slots: HashMap::new(),
+                shutdown: false,
+                worker_alive: false,
+            }),
+            work_cv: Condvar::new(),
+            flush_cv: Condvar::new(),
+        });
         Self { inner }
     }
 
     /// Enqueues serialized JSON bytes for `name`, superseding any older pending
-    /// payload for the same file.
+    /// payload for the same file. Falls back to a synchronous write if the
+    /// background worker thread is not running.
     pub fn enqueue_bytes(&self, name: &str, bytes: Vec<u8>) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.worker_alive {
+            drop(state);
+            if let Err(err) = self.save_sync_bytes(name, &bytes) {
+                tracing::warn!("fallback synchronous save failed for {name}: {err:#}");
+            }
+            return;
+        }
         let slot = state.slots.entry(name.to_string()).or_default();
         slot.generation += 1;
         let generation = slot.generation;
@@ -353,14 +508,47 @@ impl PersistenceWriter {
     }
 
     /// Blocks until every queued and in-flight write has finished.
+    /// If the background worker failed to spawn (or exited), drains any pending
+    /// writes synchronously instead of waiting on `flush_cv` forever.
     pub fn flush_all(&self) {
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.work_cv.notify_one();
-        while state
-            .slots
-            .values()
-            .any(|slot| slot.pending.is_some() || slot.in_flight.is_some())
-        {
+        loop {
+            if !state.worker_alive {
+                if let Some((name, generation, bytes)) = take_next_pending(&mut state) {
+                    drop(state);
+                    let path = json_path(&self.inner.base_dir, &name);
+                    let result = write_json_bytes(&path, &bytes);
+                    if let Err(ref err) = result {
+                        tracing::warn!("fallback flush save failed for {name}: {err:#}");
+                    }
+                    state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = state.slots.get_mut(&name) {
+                        if result.is_ok() {
+                            slot.persisted_gen = slot.persisted_gen.max(generation);
+                        }
+                        slot.in_flight = None;
+                    }
+                    self.inner.flush_cv.notify_all();
+                    continue;
+                }
+                if state.slots.values().any(|slot| slot.in_flight.is_some()) {
+                    state = self
+                        .inner
+                        .flush_cv
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                break;
+            }
+            if !state
+                .slots
+                .values()
+                .any(|slot| slot.pending.is_some() || slot.in_flight.is_some())
+            {
+                break;
+            }
             state = self
                 .inner
                 .flush_cv
@@ -378,21 +566,34 @@ impl Drop for PersistenceWriter {
     }
 }
 
+struct WorkerExitGuard {
+    inner: Arc<WriterInner>,
+    active_name: Option<String>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(name) = self.active_name.take()
+            && let Some(slot) = state.slots.get_mut(&name)
+        {
+            slot.in_flight = None;
+        }
+        state.worker_alive = false;
+        self.inner.flush_cv.notify_all();
+    }
+}
+
 fn writer_loop(inner: Arc<WriterInner>) {
+    let mut exit_guard = WorkerExitGuard {
+        inner: Arc::clone(&inner),
+        active_name: None,
+    };
     loop {
         let next = {
             let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                let candidate = state
-                    .slots
-                    .iter_mut()
-                    .find(|(_, slot)| slot.in_flight.is_none() && slot.pending.is_some())
-                    .map(|(name, slot)| {
-                        let (generation, bytes) = slot.pending.take().unwrap();
-                        slot.in_flight = Some(generation);
-                        (name.clone(), generation, bytes)
-                    });
-                if let Some(job) = candidate {
+                if let Some(job) = take_next_pending(&mut state) {
                     break Some(job);
                 }
                 if state.shutdown {
@@ -406,6 +607,7 @@ fn writer_loop(inner: Arc<WriterInner>) {
             break;
         };
 
+        exit_guard.active_name = Some(name.clone());
         let path = json_path(&inner.base_dir, &name);
         let result = write_json_bytes(&path, &bytes);
         if let Err(ref err) = result {
@@ -413,6 +615,7 @@ fn writer_loop(inner: Arc<WriterInner>) {
         }
 
         let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        exit_guard.active_name = None;
         if let Some(slot) = state.slots.get_mut(&name) {
             if result.is_ok() {
                 slot.persisted_gen = slot.persisted_gen.max(generation);
@@ -509,6 +712,71 @@ mod tests {
         clear_path(&file).unwrap();
         assert_eq!(load_path::<serde_json::Value>(&file).unwrap(), None);
         clear_path(&file).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_path_distinguishes_parse_errors_from_io_errors() {
+        let dir = temp_dir("load-errors");
+
+        // Missing file -> Ok(None).
+        let missing = json_path(&dir, "missing");
+        assert!(matches!(load_path::<serde_json::Value>(&missing), Ok(None)));
+
+        // Corrupt JSON syntax -> LoadError::Parse.
+        let bad_json = json_path(&dir, "bad_json");
+        std::fs::write(&bad_json, "{not valid json").unwrap();
+        assert!(matches!(
+            load_path::<serde_json::Value>(&bad_json),
+            Err(LoadError::Parse(_))
+        ));
+
+        // Invalid UTF-8 bytes inside file -> LoadError::Parse (corrupt content, not I/O).
+        let bad_utf8 = json_path(&dir, "bad_utf8");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(matches!(
+            load_path::<serde_json::Value>(&bad_utf8),
+            Err(LoadError::Parse(_))
+        ));
+
+        // Unreadable path (directory where a file is expected) -> LoadError::Io.
+        let as_dir = json_path(&dir, "actually_a_dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert!(matches!(
+            load_path::<serde_json::Value>(&as_dir),
+            Err(LoadError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flush_all_never_deadlocks_when_worker_failed_to_spawn() {
+        let dir = temp_dir("no-worker");
+        let writer = PersistenceWriter::new_without_worker(dir.clone());
+
+        // Enqueue falls back to synchronous persistence when worker is absent.
+        writer.enqueue_bytes("settings", br#"{"font_size":19}"#.to_vec());
+        writer.flush_all();
+        let loaded: serde_json::Value = load_path(&json_path(&dir, "settings"))
+            .unwrap()
+            .expect("settings written via fallback");
+        assert_eq!(loaded, serde_json::json!({"font_size": 19}));
+
+        // Even if a pending slot was already queued before the worker died,
+        // `flush_all` drains it synchronously instead of waiting on `flush_cv`.
+        {
+            let mut state = writer.inner.state.lock().unwrap();
+            let slot = state.slots.entry("tabs".into()).or_default();
+            slot.generation += 1;
+            slot.pending = Some((slot.generation, br#"[1,2,3]"#.to_vec()));
+        }
+        writer.flush_all();
+        let tabs: Vec<u32> = load_path(&json_path(&dir, "tabs"))
+            .unwrap()
+            .expect("pending tabs drained by flush_all");
+        assert_eq!(tabs, vec![1, 2, 3]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

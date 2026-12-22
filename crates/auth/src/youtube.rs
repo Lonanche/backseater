@@ -181,7 +181,8 @@ pub async fn revoke(creds: &Credentials) {
         .post(REVOKE_URL)
         .form(&[("token", creds.refresh_token.as_str())])
         .send()
-        .await;
+        .await
+        .and_then(reqwest::Response::error_for_status);
     if let Err(err) = result {
         tracing::debug!("revoking YouTube token failed: {err:#}");
     }
@@ -243,7 +244,7 @@ fn expiry(expires_in: Option<i64>) -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default();
-    now + expires_in.unwrap_or(3600)
+    now.saturating_add(expires_in.unwrap_or(3600))
 }
 
 pub fn save(creds: &Credentials) -> anyhow::Result<()> {
@@ -292,5 +293,11 @@ mod tests {
             url.contains(&format!("redirect_uri=http%3A%2F%2F127.0.0.1%3A{port}")),
             "got: {url}"
         );
+    }
+
+    #[test]
+    fn expiry_saturates_instead_of_overflowing() {
+        assert_eq!(expiry(Some(i64::MAX)), i64::MAX);
+        assert!(expiry(None) > 0);
     }
 }

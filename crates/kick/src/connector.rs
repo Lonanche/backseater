@@ -16,12 +16,12 @@ use bks_platform::transport::{
     DEFAULT_HEALTHY_THRESHOLD, ErrorReport, OutageTracker, ReconnectPolicy, until_closed,
 };
 use bks_platform::{ChannelMeta, ChatEvent, ChatSink, ChatSource, ChatStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::api::{self, Realtime};
 use crate::events::EventState;
-use crate::feed_manager::FeedEvent;
+use crate::feed_manager::ControlState;
 use crate::pusher::{self, PusherFrame};
 
 /// Anonymous Kick connector. Each `join` resolves the channel and runs its own
@@ -112,7 +112,9 @@ enum Transport {
     },
     Centrifugo {
         _reg: crate::feed_manager::FeedRegistration,
-        rx: mpsc::Receiver<FeedEvent>,
+        ctrl_rx: watch::Receiver<ControlState>,
+        frame_rx: mpsc::Receiver<PusherFrame>,
+        last_reconnect_gen: u64,
         pending: VecDeque<PusherFrame>,
     },
 }
@@ -140,24 +142,105 @@ async fn emit_channel_state(info: &api::ChannelInfo, tx: &ChatSink) {
 }
 
 /// Waits until the Centrifugo shard confirms the primary chatroom subscription,
-/// preserving any frames that arrive ahead of the ack.
+/// preserving any frames that arrive ahead of the ack. Uses the dedicated
+/// control channel so chat-frame backpressure can never drop or delay `Connected`.
 async fn wait_for_centrifugo_connected(
-    rx: &mut mpsc::Receiver<FeedEvent>,
+    ctrl_rx: &mut watch::Receiver<ControlState>,
+    frame_rx: &mut mpsc::Receiver<PusherFrame>,
     chatroom: &str,
-) -> anyhow::Result<VecDeque<PusherFrame>> {
+) -> anyhow::Result<(VecDeque<PusherFrame>, u64)> {
+    const MAX_PENDING: usize = 256;
     let mut pending = VecDeque::new();
-    loop {
-        match rx.recv().await {
-            Some(FeedEvent::Connected | FeedEvent::Reconnected) => return Ok(pending),
-            Some(FeedEvent::Frame(frame)) => pending.push_back(frame),
-            Some(FeedEvent::PrimaryUnsubscribed) => {
-                anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+    let check_state = |state: ControlState| -> anyhow::Result<Option<u64>> {
+        if state.primary_unsubscribed {
+            anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+        }
+        if state.connected {
+            return Ok(Some(state.reconnect_gen));
+        }
+        Ok(None)
+    };
+
+    if let Some(reconnect_gen) = check_state(*ctrl_rx.borrow_and_update())? {
+        while pending.len() < MAX_PENDING {
+            match frame_rx.try_recv() {
+                Ok(frame) => pending.push_back(frame),
+                Err(_) => break,
             }
-            None => {
-                anyhow::bail!("Kick realtime closed before confirming {chatroom}");
+        }
+        return Ok((pending, reconnect_gen));
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            res = ctrl_rx.changed() => {
+                let state = *ctrl_rx.borrow_and_update();
+                if let Some(reconnect_gen) = check_state(state)? {
+                    while pending.len() < MAX_PENDING {
+                        match frame_rx.try_recv() {
+                            Ok(frame) => pending.push_back(frame),
+                            Err(_) => break,
+                        }
+                    }
+                    return Ok((pending, reconnect_gen));
+                }
+                if res.is_err() {
+                    anyhow::bail!("Kick realtime closed before confirming {chatroom}");
+                }
+            }
+            frame = frame_rx.recv() => match frame {
+                Some(frame) => {
+                    if pending.len() >= MAX_PENDING {
+                        pending.pop_front();
+                    }
+                    pending.push_back(frame);
+                }
+                None => {
+                    let state = *ctrl_rx.borrow_and_update();
+                    let _ = check_state(state)?;
+                    anyhow::bail!("Kick realtime closed before confirming {chatroom}");
+                }
             }
         }
     }
+}
+
+fn spawn_reconnect_refresh(
+    background_tasks: &mut JoinSet<()>,
+    tx: &ChatSink,
+    channel: &str,
+    channel_id: u64,
+    subscriber_badges: &[api::SubscriberBadge],
+    last_seen: chrono::DateTime<chrono::Utc>,
+) {
+    let (tx, channel) = (tx.clone(), channel.to_string());
+    let sub_badges = subscriber_badges.to_vec();
+    let after = last_seen - chrono::Duration::seconds(30);
+    background_tasks.spawn(async move {
+        let (gap_res, info_res) = tokio::join!(
+            crate::history::fetch_gap(&channel, channel_id, &sub_badges, after),
+            api::fetch_channel_info(&channel),
+        );
+        match gap_res {
+            Ok(events) => {
+                for event in events {
+                    if tx.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("kick gap history fetch failed: {err:#}");
+            }
+        }
+        match info_res {
+            Ok(fresh) => emit_channel_state(&fresh, &tx).await,
+            Err(err) => {
+                tracing::debug!("kick channel state refresh failed: {err:#}");
+            }
+        }
+    });
 }
 
 /// One connection attempt: resolve the channel, subscribe to its feed, pump
@@ -212,17 +295,21 @@ async fn run_client(
             Transport::Pusher { session, pending }
         }
         Realtime::Centrifugo { url } => {
-            let (ftx, mut frx) = mpsc::channel(256);
-            let reg = crate::feed_manager::register(url, chatroom.clone(), aliases, ftx);
-            let pending = tokio::time::timeout(
+            let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+            let (frame_tx, mut frame_rx) = mpsc::channel(256);
+            let reg =
+                crate::feed_manager::register(url, chatroom.clone(), aliases, ctrl_tx, frame_tx);
+            let (pending, last_reconnect_gen) = tokio::time::timeout(
                 Duration::from_secs(20),
-                wait_for_centrifugo_connected(&mut frx, &chatroom),
+                wait_for_centrifugo_connected(&mut ctrl_rx, &mut frame_rx, &chatroom),
             )
             .await
             .context("Kick chat connection/subscription timed out")??;
             Transport::Centrifugo {
                 _reg: reg,
-                rx: frx,
+                ctrl_rx,
+                frame_rx,
+                last_reconnect_gen,
                 pending,
             }
         }
@@ -316,70 +403,85 @@ async fn run_client(
                     }
                 },
             },
-            Transport::Centrifugo { rx, pending, .. } => match pending.pop_front() {
-                Some(frame) => frame,
-                None => {
-                    let recv_fut = async {
-                        match events.gift_deadline() {
-                            Some(dl) => match tokio::time::timeout_at(dl, rx.recv()).await {
-                                Ok(msg) => Ok(msg),
-                                Err(_) => Err(()),
-                            },
-                            None => Ok(rx.recv().await),
-                        }
-                    };
-                    match recv_fut.await {
-                        Ok(Some(FeedEvent::Frame(frame))) => frame,
-                        Ok(Some(FeedEvent::Connected)) => continue,
-                        Ok(Some(FeedEvent::Reconnected)) => {
-                            let (tx, channel) = (tx.clone(), channel.clone());
-                            let sub_badges = info.subscriber_badges.clone();
-                            let channel_id = info.channel_id;
-                            let after = *last_seen - chrono::Duration::seconds(30);
-                            background_tasks.spawn(async move {
-                                let (gap_res, info_res) = tokio::join!(
-                                    crate::history::fetch_gap(
+            Transport::Centrifugo {
+                ctrl_rx,
+                frame_rx,
+                last_reconnect_gen,
+                pending,
+                ..
+            } => {
+                let ctrl_changed = ctrl_rx.has_changed();
+                if matches!(ctrl_changed, Ok(true) | Err(_)) {
+                    let state = *ctrl_rx.borrow_and_update();
+                    if state.primary_unsubscribed {
+                        anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+                    }
+                    if state.reconnect_gen != *last_reconnect_gen {
+                        *last_reconnect_gen = state.reconnect_gen;
+                        spawn_reconnect_refresh(
+                            &mut background_tasks,
+                            &tx,
+                            &channel,
+                            info.channel_id,
+                            &info.subscriber_badges,
+                            *last_seen,
+                        );
+                    }
+                    if ctrl_changed.is_err() {
+                        break;
+                    }
+                }
+                match pending.pop_front() {
+                    Some(frame) => frame,
+                    None => {
+                        let deadline = events.gift_deadline();
+                        let sleep = async {
+                            match deadline {
+                                Some(dl) => tokio::time::sleep_until(dl).await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        tokio::select! {
+                            biased;
+                            res = ctrl_rx.changed() => {
+                                let state = *ctrl_rx.borrow_and_update();
+                                if state.primary_unsubscribed {
+                                    anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+                                }
+                                if state.reconnect_gen != *last_reconnect_gen {
+                                    *last_reconnect_gen = state.reconnect_gen;
+                                    spawn_reconnect_refresh(
+                                        &mut background_tasks,
+                                        &tx,
                                         &channel,
-                                        channel_id,
-                                        &sub_badges,
-                                        after
-                                    ),
-                                    api::fetch_channel_info(&channel),
-                                );
-                                match gap_res {
-                                    Ok(events) => {
-                                        for event in events {
-                                            if tx.send(event).await.is_err() {
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("kick gap history fetch failed: {err:#}");
-                                    }
+                                        info.channel_id,
+                                        &info.subscriber_badges,
+                                        *last_seen,
+                                    );
                                 }
-                                match info_res {
-                                    Ok(fresh) => emit_channel_state(&fresh, &tx).await,
-                                    Err(err) => {
-                                        tracing::debug!(
-                                            "kick channel state refresh failed: {err:#}"
-                                        );
-                                    }
+                                if res.is_err() {
+                                    break;
                                 }
-                            });
-                            continue;
-                        }
-                        Ok(Some(FeedEvent::PrimaryUnsubscribed)) => {
-                            anyhow::bail!("Kick realtime unsubscribed {chatroom}");
-                        }
-                        Ok(None) => break,
-                        Err(()) => {
-                            events.flush_stale_gifts(&tx).await;
-                            continue;
+                                continue;
+                            }
+                            frame = frame_rx.recv() => match frame {
+                                Some(frame) => frame,
+                                None => {
+                                    let state = *ctrl_rx.borrow_and_update();
+                                    if state.primary_unsubscribed {
+                                        anyhow::bail!("Kick realtime unsubscribed {chatroom}");
+                                    }
+                                    break;
+                                }
+                            },
+                            _ = sleep => {
+                                events.flush_stale_gifts(&tx).await;
+                                continue;
+                            }
                         }
                     }
                 }
-            },
+            }
         };
 
         if !events
@@ -451,32 +553,42 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_centrifugo_connected_buffers_early_frames_and_rejects_unsub() {
-        let (tx, mut rx) = mpsc::channel(8);
-        tx.send(FeedEvent::Frame(PusherFrame {
-            event: "ChatMessageEvent".into(),
-            channel: Some("chatrooms.1.v2".into()),
-            data: r#"{"id":"early"}"#.into(),
-        }))
-        .await
-        .unwrap();
-        tx.send(FeedEvent::Connected).await.unwrap();
-
-        let pending = wait_for_centrifugo_connected(&mut rx, "chatrooms.1.v2")
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+        let (frame_tx, mut frame_rx) = mpsc::channel(1);
+        // Saturate the frame channel before Connected arrives.
+        frame_tx
+            .send(PusherFrame {
+                event: "ChatMessageEvent".into(),
+                channel: Some("chatrooms.1.v2".into()),
+                data: r#"{"id":"early"}"#.into(),
+            })
             .await
             .unwrap();
+        ctrl_tx.send_modify(|s| s.connected = true);
+
+        let (pending, reconnect_gen) =
+            wait_for_centrifugo_connected(&mut ctrl_rx, &mut frame_rx, "chatrooms.1.v2")
+                .await
+                .unwrap();
+        assert_eq!(reconnect_gen, 0);
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].data, r#"{"id":"early"}"#);
 
-        let (tx, mut rx) = mpsc::channel(4);
-        tx.send(FeedEvent::PrimaryUnsubscribed).await.unwrap();
-        let err = wait_for_centrifugo_connected(&mut rx, "chatrooms.1.v2")
+        // PrimaryUnsubscribed still surfaces even if the sender drops immediately after.
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+        let (_frame_tx, mut frame_rx) = mpsc::channel(4);
+        ctrl_tx.send_modify(|s| s.primary_unsubscribed = true);
+        drop(ctrl_tx);
+        let err = wait_for_centrifugo_connected(&mut ctrl_rx, &mut frame_rx, "chatrooms.1.v2")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unsubscribed chatrooms.1.v2"));
 
-        let (tx, mut rx) = mpsc::channel(4);
-        drop(tx);
-        let err = wait_for_centrifugo_connected(&mut rx, "chatrooms.1.v2")
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+        let (frame_tx, mut frame_rx) = mpsc::channel(4);
+        drop(ctrl_tx);
+        drop(frame_tx);
+        let err = wait_for_centrifugo_connected(&mut ctrl_rx, &mut frame_rx, "chatrooms.1.v2")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("closed before confirming"));

@@ -4,9 +4,16 @@
 //! [`Session`](crate::session::Session) (login) these aren't security-sensitive;
 //! they're plain UI state the settings dialog reads and writes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::{Deserialize, Serialize};
 
 const STORE_NAME: &str = "settings";
+
+/// Set when `Settings::load` fails due to an I/O error (e.g. permissions or a
+/// locked file) so subsequent `Settings::save` calls do not silently clobber
+/// the unreadable user file with defaults.
+static LOAD_IO_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Which color theme the app uses. Dark by default (the original look); Light is
 /// a brighter palette; `Custom(name)` selects a user-defined
@@ -562,6 +569,7 @@ impl Settings {
     pub fn load() -> Self {
         match crate::storage::load::<Settings>(STORE_NAME) {
             Ok(Some(mut s)) => {
+                LOAD_IO_FAILED.store(false, Ordering::Relaxed);
                 s.font_size = s.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
                 if s.overlay_server.port < 1024 {
                     s.overlay_server.port = DEFAULT_OVERLAY_PORT;
@@ -577,10 +585,23 @@ impl Settings {
                 }
                 s
             }
-            Ok(None) => Settings::default(),
-            Err(err) => {
-                tracing::warn!("failed to load settings (backing up and using defaults): {err:#}");
+            Ok(None) => {
+                LOAD_IO_FAILED.store(false, Ordering::Relaxed);
+                Settings::default()
+            }
+            Err(crate::storage::LoadError::Parse(err)) => {
+                LOAD_IO_FAILED.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    "failed to parse settings (backing up corrupt file and using defaults): {err:#}"
+                );
                 crate::storage::backup_corrupt(STORE_NAME);
+                Settings::default()
+            }
+            Err(crate::storage::LoadError::Io(err)) => {
+                LOAD_IO_FAILED.store(true, Ordering::Relaxed);
+                tracing::error!(
+                    "failed to read settings (leaving existing file untouched and using in-memory defaults): {err:#}"
+                );
                 Settings::default()
             }
         }
@@ -602,6 +623,12 @@ impl Settings {
     /// Persists the settings asynchronously via the coalesced background writer,
     /// logging on serialization failure (not fatal to the UI).
     pub fn save(&self) {
+        if LOAD_IO_FAILED.load(Ordering::Relaxed) {
+            tracing::warn!(
+                "skipping settings save because initial load failed with an I/O error; preserving existing file"
+            );
+            return;
+        }
         if let Err(err) = crate::storage::save_async(STORE_NAME, self) {
             tracing::warn!("failed to save settings: {err:#}");
         }

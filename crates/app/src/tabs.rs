@@ -3,10 +3,15 @@
 //! Saved to `<config>/backseater/tabs.json` and restored on launch. A tab may
 //! have either channel blank (it then connects only the filled platform).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bks_platform::EventKind;
 use serde::{Deserialize, Serialize};
 
 const STORE_NAME: &str = "tabs";
+/// Set when `tabs::load` fails due to an I/O error so subsequent `tabs::save`
+/// calls do not silently clobber the user's unreadable `tabs.json` with an empty tab.
+static LOAD_IO_FAILED: AtomicBool = AtomicBool::new(false);
 /// Separate store for the index of the last-active tab, so reopening the app
 /// returns to the tab the user was on. Kept apart from the tab list so its
 /// (frequent) updates don't rewrite the whole list, and so old installs without
@@ -771,15 +776,29 @@ fn youtube_label(source: &str) -> String {
 pub fn load() -> Vec<TabConfig> {
     match crate::storage::load::<Vec<TabConfig>>(STORE_NAME) {
         Ok(Some(mut tabs)) if !tabs.is_empty() => {
+            LOAD_IO_FAILED.store(false, Ordering::Relaxed);
             for tab in &mut tabs {
                 tab.layout.sanitize();
             }
             tabs
         }
-        Ok(_) => vec![TabConfig::empty()],
-        Err(err) => {
-            tracing::warn!("failed to load tabs ({err:#}); backing up and resetting to default");
+        Ok(_) => {
+            LOAD_IO_FAILED.store(false, Ordering::Relaxed);
+            vec![TabConfig::empty()]
+        }
+        Err(crate::storage::LoadError::Parse(err)) => {
+            LOAD_IO_FAILED.store(false, Ordering::Relaxed);
+            tracing::warn!(
+                "failed to parse tabs ({err:#}); backing up corrupt file and resetting to default"
+            );
             crate::storage::backup_corrupt(STORE_NAME);
+            vec![TabConfig::empty()]
+        }
+        Err(crate::storage::LoadError::Io(err)) => {
+            LOAD_IO_FAILED.store(true, Ordering::Relaxed);
+            tracing::error!(
+                "failed to read tabs ({err:#}); leaving existing file untouched and using an in-memory default tab"
+            );
             vec![TabConfig::empty()]
         }
     }
@@ -788,6 +807,12 @@ pub fn load() -> Vec<TabConfig> {
 /// Persists the tab list asynchronously via the coalesced background writer,
 /// logging on serialization failure (not fatal to the UI).
 pub fn save(tabs: &[TabConfig]) {
+    if LOAD_IO_FAILED.load(Ordering::Relaxed) {
+        tracing::warn!(
+            "skipping tabs save because initial load failed with an I/O error; preserving existing file"
+        );
+        return;
+    }
     if let Err(err) = crate::storage::save_async(STORE_NAME, &tabs) {
         tracing::warn!("failed to save tabs: {err:#}");
     }

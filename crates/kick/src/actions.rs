@@ -34,6 +34,7 @@ use bks_platform::transport::{
 use serde::Deserialize;
 
 const API_BASE: &str = "https://api.kick.com/public/v1";
+const MAX_CACHED_BROADCASTER_IDS: usize = 512;
 
 /// Fired after a successful token refresh with the rotated `(access, refresh)`
 /// tokens, so the owner (the session) can persist them and update its snapshot.
@@ -63,9 +64,9 @@ pub struct KickActions {
     broker_url: String,
     /// Resolved slug → broadcaster id, cached because the mapping never changes
     /// and every send/moderation call needs it — without this each chat message
-    /// cost an extra channel-lookup round trip. Sync mutex: never held across
-    /// an await.
-    broadcaster_ids: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// cost an extra channel-lookup round trip. Bounded and sync-locked (never
+    /// held across an await).
+    broadcaster_ids: std::sync::Mutex<bks_core::BoundedMap<String, u64>>,
 }
 
 #[derive(Deserialize)]
@@ -101,7 +102,9 @@ impl KickActions {
             }),
             api_base: API_BASE.to_string(),
             broker_url,
-            broadcaster_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            broadcaster_ids: std::sync::Mutex::new(bks_core::BoundedMap::new(
+                MAX_CACHED_BROADCASTER_IDS,
+            )),
         }
     }
 
@@ -224,14 +227,22 @@ impl KickActions {
     /// lookup — the id never changes, and this runs before every send.
     pub async fn broadcaster_id(&self, slug: &str) -> anyhow::Result<u64> {
         let slug = bks_core::channel_login(slug);
-        if let Some(id) = self.broadcaster_ids.lock().unwrap().get(&slug) {
-            return Ok(*id);
+        if let Some(&id) = self
+            .broadcaster_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&slug)
+        {
+            return Ok(id);
         }
         let id = self
             .lookup_channel_user_id(&slug, "channel lookup")
             .await?
             .ok_or_else(|| anyhow!("no such Kick channel '{slug}'"))?;
-        self.broadcaster_ids.lock().unwrap().insert(slug, id);
+        self.broadcaster_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(slug, id);
         Ok(id)
     }
 
@@ -661,6 +672,36 @@ mod tests {
                 .await
                 .unwrap()
                 .contains(r#""refresh_token":"old-ref""#)
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcaster_id_cache_is_bounded_and_recovers_from_poison() {
+        let actions = KickActions::new("tok".into(), "ref".into(), "https://broker.invalid".into());
+        {
+            let mut map = actions
+                .broadcaster_ids
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for i in 0..(MAX_CACHED_BROADCASTER_IDS + 20) {
+                map.insert(format!("chan{i}"), i as u64);
+            }
+            assert_eq!(map.len(), MAX_CACHED_BROADCASTER_IDS);
+            assert!(!map.contains_key("chan0"));
+            assert_eq!(
+                map.get(&format!("chan{}", MAX_CACHED_BROADCASTER_IDS + 19)),
+                Some(&((MAX_CACHED_BROADCASTER_IDS + 19) as u64))
+            );
+        }
+        // Poison the mutex and ensure `broadcaster_id` still reads cached entries cleanly.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = actions.broadcaster_ids.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        let last_slug = format!("chan{}", MAX_CACHED_BROADCASTER_IDS + 19);
+        assert_eq!(
+            actions.broadcaster_id(&last_slug).await.unwrap(),
+            (MAX_CACHED_BROADCASTER_IDS + 19) as u64
         );
     }
 }

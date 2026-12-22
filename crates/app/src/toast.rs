@@ -20,10 +20,17 @@ pub(crate) fn notify(kind: ToastKind, title: &str, body: &str) {
 
 /// Signals the background toast worker thread to remove any active tray icon,
 /// destroy its message-only window, and exit cleanly.
-#[allow(dead_code)] // Wired up on app quit in Wave 2.
 pub fn shutdown() {
     #[cfg(windows)]
     shutdown_worker();
+}
+
+/// Re-arms desktop toasts after a [`shutdown`] that did not end up exiting the
+/// process (e.g. a failed update restart). The worker thread will respawn lazily
+/// on the next notification.
+pub(crate) fn resume() {
+    #[cfg(windows)]
+    resume_worker();
 }
 
 /// Encodes `text` into `buf` as NUL-terminated UTF-16 without splitting scalar
@@ -130,6 +137,17 @@ fn shutdown_worker() {
             let _ = handle.join();
         }
     }
+}
+
+#[cfg(windows)]
+fn resume_worker() {
+    use std::sync::atomic::Ordering;
+
+    let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, WorkerState::Stopped) {
+        *guard = WorkerState::Uninit;
+    }
+    SHUTDOWN.store(false, Ordering::Release);
 }
 
 #[cfg(windows)]

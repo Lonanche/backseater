@@ -99,12 +99,12 @@ impl PinnedChat {
 
     /// The pinned message as a renderable [`bks_core::Message`] (text + native
     /// emote + GIF fragments; no badges — the banner doesn't need them).
-    pub fn to_message(&self) -> bks_core::Message {
+    pub fn to_message(&self, channel: &str) -> bks_core::Message {
         let elements = fragments_to_elements(&self.message.fragments, &self.message.text);
         bks_core::Message {
             id: self.message_id.clone(),
             platform: bks_core::Platform::Twitch,
-            channel: String::new(),
+            channel: channel.to_string(),
             // The sent time isn't in the response; the pin time is close enough
             // for the banner's timestamp.
             timestamp: bks_core::parse_rfc3339(&self.starts_at).unwrap_or_else(chrono::Utc::now),
@@ -762,6 +762,7 @@ impl Helix {
 pub async fn fetch_pinned_message(
     auth: &crate::EventsubAuth,
     broadcaster_id: &str,
+    channel: &str,
 ) -> anyhow::Result<
     Option<(
         bks_core::Message,
@@ -777,7 +778,7 @@ pub async fn fetch_pinned_message(
     let pin = helix.pinned_message(broadcaster_id).await?;
     Ok(pin.map(|p| {
         let ends_at = p.ends_at();
-        (p.to_message(), p.pinned_by_user_name, ends_at)
+        (p.to_message(channel), p.pinned_by_user_name, ends_at)
     }))
 }
 
@@ -811,8 +812,9 @@ mod tests {
             }
         }))
         .unwrap();
-        let msg = pin.to_message();
+        let msg = pin.to_message("streamer");
         assert_eq!(msg.id, "pin-msg-1");
+        assert_eq!(msg.channel, "streamer");
         assert!(matches!(
             &msg.elements[0],
             MessageElement::Emote(e) if e.id == "25" && e.url == crate::builder::emote_url("25")

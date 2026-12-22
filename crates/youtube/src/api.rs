@@ -87,6 +87,38 @@ pub fn client() -> &'static Client {
     &CLIENT
 }
 
+/// Non-2xx HTTP response from an InnerTube endpoint, preserving the status code
+/// so callers only invalidate the cached context on auth/context rejections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InnertubeHttpError {
+    pub status: reqwest::StatusCode,
+}
+
+impl InnertubeHttpError {
+    /// Whether this HTTP status signals a stale/rejected InnerTube context
+    /// (`400 Bad Request`, `401 Unauthorized`, `403 Forbidden`).
+    pub fn is_context_rejection(&self) -> bool {
+        matches!(self.status.as_u16(), 400 | 401 | 403)
+    }
+}
+
+impl std::fmt::Display for InnertubeHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "InnerTube request returned {}", self.status)
+    }
+}
+
+impl std::error::Error for InnertubeHttpError {}
+
+/// Returns whether `err` represents an HTTP 400/401/403 InnerTube rejection.
+pub fn is_context_rejection(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<InnertubeHttpError>()
+            .is_some_and(InnertubeHttpError::is_context_rejection)
+    })
+}
+
 /// The InnerTube session parameters scraped from the bootstrap page. Every API
 /// call needs the key (URL param) + client version (context) and sends the
 /// visitor id as a header.
@@ -98,39 +130,99 @@ pub struct InnertubeContext {
 }
 
 const CONTEXT_TTL: Duration = Duration::from_secs(1800);
+/// Minimum interval between cache invalidations so concurrent or repeated
+/// failures cannot trigger an HTML-scrape bootstrap storm.
+const INVALIDATE_COOLDOWN: Duration = Duration::from_secs(30);
 
 struct CachedContext {
     ctx: Arc<InnertubeContext>,
     fetched_at: Instant,
 }
 
-fn shared_context_slot() -> &'static Mutex<Option<CachedContext>> {
-    static SLOT: OnceLock<Mutex<Option<CachedContext>>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+struct ContextCache {
+    cached: Option<CachedContext>,
+    last_invalidated: Option<Instant>,
+}
+
+impl ContextCache {
+    const fn new() -> Self {
+        Self {
+            cached: None,
+            last_invalidated: None,
+        }
+    }
+
+    fn get_valid(&self, now: Instant) -> Option<Arc<InnertubeContext>> {
+        let cached = self.cached.as_ref()?;
+        (now.saturating_duration_since(cached.fetched_at) < CONTEXT_TTL).then(|| cached.ctx.clone())
+    }
+
+    fn store(&mut self, ctx: Arc<InnertubeContext>, now: Instant) {
+        self.cached = Some(CachedContext {
+            ctx,
+            fetched_at: now,
+        });
+    }
+
+    /// Invalidates the cached context only when:
+    /// 1. `err` is an HTTP 400/401/403 auth/context rejection,
+    /// 2. the cached entry is still the exact `failed_ctx` instance (stamp match
+    ///    so concurrent failures from an old context never wipe a refreshed one),
+    /// 3. [`INVALIDATE_COOLDOWN`] has elapsed since the previous invalidation.
+    fn invalidate_if_rejected(
+        &mut self,
+        failed_ctx: &Arc<InnertubeContext>,
+        err: &anyhow::Error,
+        now: Instant,
+    ) -> bool {
+        if !is_context_rejection(err) {
+            return false;
+        }
+        let Some(cached) = self.cached.as_ref() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&cached.ctx, failed_ctx) {
+            return false;
+        }
+        if let Some(prev) = self.last_invalidated
+            && now.saturating_duration_since(prev) < INVALIDATE_COOLDOWN
+        {
+            return false;
+        }
+        self.cached = None;
+        self.last_invalidated = Some(now);
+        true
+    }
+}
+
+fn shared_context_slot() -> &'static Mutex<ContextCache> {
+    static SLOT: OnceLock<Mutex<ContextCache>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(ContextCache::new()))
 }
 
 impl InnertubeContext {
     /// Returns a process-wide cached [`InnertubeContext`], refreshing after
-    /// [`CONTEXT_TTL`] or when explicitly invalidated via [`Self::invalidate`].
+    /// [`CONTEXT_TTL`] or when invalidated via [`Self::invalidate_if_rejected`].
     pub async fn shared() -> anyhow::Result<Arc<Self>> {
         let mut guard = shared_context_slot().lock().await;
-        if let Some(cached) = guard.as_ref()
-            && cached.fetched_at.elapsed() < CONTEXT_TTL
-        {
-            return Ok(cached.ctx.clone());
+        let now = Instant::now();
+        if let Some(ctx) = guard.get_valid(now) {
+            return Ok(ctx);
         }
         let ctx = Arc::new(Self::bootstrap().await?);
-        *guard = Some(CachedContext {
-            ctx: ctx.clone(),
-            fetched_at: Instant::now(),
-        });
+        guard.store(ctx.clone(), Instant::now());
         Ok(ctx)
     }
 
-    /// Clears the shared [`InnertubeContext`] cache after a failed request so the
-    /// next caller bootstraps fresh keys/visitor data.
-    pub async fn invalidate() {
-        *shared_context_slot().lock().await = None;
+    /// Invalidates the shared [`InnertubeContext`] cache only if `err` is an
+    /// HTTP 400/401/403 auth/context rejection for the currently cached `ctx`
+    /// and outside the invalidation cooldown window.
+    pub async fn invalidate_if_rejected(ctx: &Arc<Self>, err: &anyhow::Error) -> bool {
+        if !is_context_rejection(err) {
+            return false;
+        }
+        let mut guard = shared_context_slot().lock().await;
+        guard.invalidate_if_rejected(ctx, err, Instant::now())
     }
 
     /// Scrapes a fresh context from the bootstrap embed page. Errors if any of the
@@ -205,7 +297,10 @@ impl InnertubeContext {
             .await
             .context("posting InnerTube request")?;
         if !resp.status().is_success() {
-            anyhow::bail!("InnerTube request returned {}", resp.status());
+            return Err(InnertubeHttpError {
+                status: resp.status(),
+            }
+            .into());
         }
         resp.json().await.context("parsing InnerTube response")
     }
@@ -225,3 +320,99 @@ static CLIENT_VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""INNERTUBE_CLIENT_VERSION":"([^"]+)""#).unwrap());
 static VISITOR_DATA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""visitorData":"([^"]+)""#).unwrap());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::StatusCode;
+
+    fn sample_ctx(key: &str) -> Arc<InnertubeContext> {
+        Arc::new(InnertubeContext {
+            api_key: key.to_string(),
+            client_version: "2.20260101.00.00".to_string(),
+            visitor_data: "visitor".to_string(),
+        })
+    }
+
+    fn http_err(status: StatusCode) -> anyhow::Error {
+        InnertubeHttpError { status }.into()
+    }
+
+    #[test]
+    fn only_invalidates_on_400_401_403_not_transient_errors() {
+        let now = Instant::now();
+        let mut cache = ContextCache::new();
+        let ctx = sample_ctx("k1");
+        cache.store(ctx.clone(), now);
+
+        // Generic network/parse errors and non-auth HTTP errors must not invalidate.
+        assert!(!cache.invalidate_if_rejected(&ctx, &anyhow::anyhow!("connection reset"), now));
+        assert!(!cache.invalidate_if_rejected(&ctx, &http_err(StatusCode::TOO_MANY_REQUESTS), now));
+        assert!(!cache.invalidate_if_rejected(
+            &ctx,
+            &http_err(StatusCode::INTERNAL_SERVER_ERROR),
+            now
+        ));
+        assert!(!cache.invalidate_if_rejected(
+            &ctx,
+            &http_err(StatusCode::SERVICE_UNAVAILABLE),
+            now
+        ));
+        assert!(!cache.invalidate_if_rejected(&ctx, &http_err(StatusCode::NOT_FOUND), now));
+        assert!(cache.get_valid(now).is_some());
+
+        // Wrapped 401/403/400 errors trigger invalidation.
+        let wrapped_403 = http_err(StatusCode::FORBIDDEN).context("calling next");
+        assert!(cache.invalidate_if_rejected(&ctx, &wrapped_403, now));
+        assert!(cache.get_valid(now).is_none());
+
+        // 400 and 401 also classify as context rejections.
+        assert!(is_context_rejection(&http_err(StatusCode::BAD_REQUEST)));
+        assert!(is_context_rejection(&http_err(StatusCode::UNAUTHORIZED)));
+        assert!(is_context_rejection(&http_err(StatusCode::FORBIDDEN)));
+    }
+
+    #[test]
+    fn stamp_and_cooldown_prevent_concurrent_thrashing() {
+        let t0 = Instant::now();
+        let mut cache = ContextCache::new();
+        let ctx1 = sample_ctx("k1");
+        cache.store(ctx1.clone(), t0);
+
+        // First 403 invalidates ctx1.
+        assert!(cache.invalidate_if_rejected(&ctx1, &http_err(StatusCode::FORBIDDEN), t0));
+        assert!(cache.get_valid(t0).is_none());
+
+        // A concurrent caller refreshes ctx2 immediately after.
+        let t1 = t0 + Duration::from_secs(1);
+        let ctx2 = sample_ctx("k2");
+        cache.store(ctx2.clone(), t1);
+
+        // A late concurrent failure from old ctx1 must NOT invalidate ctx2 (even past cooldown).
+        let t_late = t0 + INVALIDATE_COOLDOWN + Duration::from_secs(5);
+        assert!(!cache.invalidate_if_rejected(&ctx1, &http_err(StatusCode::FORBIDDEN), t_late));
+        assert!(cache.get_valid(t_late).is_some());
+
+        // A failure on ctx2 within cooldown is suppressed so HTML scrapes can't thrash.
+        let t_soon = t0 + Duration::from_secs(5);
+        assert!(!cache.invalidate_if_rejected(&ctx2, &http_err(StatusCode::BAD_REQUEST), t_soon));
+        assert!(cache.get_valid(t_soon).is_some());
+
+        // Once cooldown elapses, a rejection on ctx2 invalidates cleanly.
+        assert!(cache.invalidate_if_rejected(&ctx2, &http_err(StatusCode::UNAUTHORIZED), t_late));
+        assert!(cache.get_valid(t_late).is_none());
+    }
+
+    #[test]
+    fn cached_context_expires_after_ttl() {
+        let t0 = Instant::now();
+        let mut cache = ContextCache::new();
+        cache.store(sample_ctx("k1"), t0);
+        assert!(
+            cache
+                .get_valid(t0 + CONTEXT_TTL - Duration::from_secs(1))
+                .is_some()
+        );
+        assert!(cache.get_valid(t0 + CONTEXT_TTL).is_none());
+    }
+}

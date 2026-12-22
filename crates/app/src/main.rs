@@ -355,6 +355,10 @@ impl gpui::EventEmitter<settings_ui::SettingsChanged> for BackseaterApp {}
 
 impl BackseaterApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Snapshot the block-list generation before `Session::new` spawns its
+        // background sync so a fast sync completing before `_block_watch`
+        // subscribes below isn't missed.
+        let initial_block_gen = session::twitch_block_generation();
         // Loads saved logins synchronously so tabs connect authenticated from
         // their first join (no anonymous→authed reconnect at startup). Each tab
         // announces the current login state itself when it registers.
@@ -505,18 +509,22 @@ impl BackseaterApp {
         });
 
         let mut block_rx = session::subscribe_twitch_blocks();
+        let block_already_advanced = *block_rx.borrow() != initial_block_gen
+            || session::twitch_block_generation() != initial_block_gen;
         let _block_watch = cx.spawn(async move |weak, cx| {
+            if block_already_advanced
+                && weak
+                    .update(cx, |this, cx| {
+                        this.remeasure_tabs(cx);
+                        cx.notify();
+                    })
+                    .is_err()
+            {
+                return;
+            }
             while block_rx.changed().await.is_ok() {
                 let ok = weak.update(cx, |this, cx| {
                     this.remeasure_tabs(cx);
-                    this.mentions_feed.remeasure();
-                    if let Some(view) = this
-                        .mentions_window_view
-                        .as_ref()
-                        .and_then(WeakEntity::upgrade)
-                    {
-                        view.update(cx, |w, cx| w.remeasure(cx));
-                    }
                     cx.notify();
                 });
                 if ok.is_err() {
@@ -2050,6 +2058,10 @@ impl BackseaterApp {
             // Switch to a tab-scoped ChannelModel keeping all existing scrollback
             // and reusing all live Twitch/Kick/YouTube/TikTok shared sources.
             self.update_tab_views(ix, cx, |view, cx| view.reconnect(config.clone(), true, cx));
+            let channel = self.tabs[ix].view.read(cx).channel();
+            if let Some(sink) = &self.tabs[ix].overlay_sink {
+                sink.update(cx, |sink, cx| sink.rebind_model(&channel, false, cx));
+            }
         } else if let Some(key) = existing_key {
             donations::store::set_tokens(&key, tokens.clone());
             if tokens.is_empty() {

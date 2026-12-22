@@ -132,7 +132,11 @@ pub fn save_secret<T: Serialize>(name: &str, value: &T) -> anyhow::Result<()> {
             Ok(()) => {
                 // A stale plaintext copy would shadow nothing (keyring is read
                 // first) but shouldn't linger on disk.
-                let _ = clear(name);
+                if let Err(err) = clear(name) {
+                    tracing::warn!(
+                        "removing stale plaintext credentials for {name} failed: {err:#}"
+                    );
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -140,7 +144,12 @@ pub fn save_secret<T: Serialize>(name: &str, value: &T) -> anyhow::Result<()> {
                 // Remove any stale keyring entry so `load_secret` (which checks
                 // the keyring first) doesn't shadow the fresher fallback file
                 // with an old pre-refresh token on next launch.
-                let _ = entry.delete_credential();
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(del_err) => {
+                        tracing::warn!("removing stale keyring entry for {name} failed: {del_err}");
+                    }
+                }
             }
         }
     }

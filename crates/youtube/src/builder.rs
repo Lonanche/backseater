@@ -57,9 +57,9 @@ pub fn build_item(channel: &str, item: &Value) -> ParsedItem {
 
     match name.as_str() {
         "liveChatTextMessageRenderer" => build_text_message(channel, renderer),
-        "liveChatPaidMessageRenderer" => paid_event(renderer, EventKind::Bits, true),
-        "liveChatPaidStickerRenderer" => paid_event(renderer, EventKind::Bits, false),
-        "liveChatMembershipItemRenderer" => membership_event(renderer),
+        "liveChatPaidMessageRenderer" => paid_event(channel, renderer, EventKind::Bits, true),
+        "liveChatPaidStickerRenderer" => paid_event(channel, renderer, EventKind::Bits, false),
+        "liveChatMembershipItemRenderer" => membership_event(channel, renderer),
         "liveChatSponsorshipsGiftPurchaseAnnouncementRenderer" => gift_event(renderer),
         _ => ParsedItem::Ignored,
     }
@@ -144,7 +144,7 @@ fn build_author(
 /// inline emotes) so it renders as a chat line under the "sent $5.00" header
 /// rather than being flattened into the event text; the panel's compact row
 /// reads "**Author** · sent $5.00".
-fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
+fn paid_event(channel: &str, r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     let raw_author = parse_runs_text(&r["authorName"]);
     let author_name = bks_core::normalize_username(&raw_author).to_string();
     let amount = parse_runs_text(&r["purchaseAmountText"]);
@@ -160,7 +160,7 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
     // dark tiers), not a personal username color, so `attached_message` ignores
     // it and leaves body text uncolored for the active theme.
     let message = if with_body {
-        attached_message(r, &author_name, timestamp)
+        attached_message(channel, r, &author_name, timestamp)
     } else {
         None
     };
@@ -180,6 +180,7 @@ fn paid_event(r: &Value, kind: EventKind, with_body: bool) -> ParsedItem {
 /// a full chat [`Message`] (author color, badges, inline emotes), rendered as a
 /// line under the event header. `None` when there's no comment.
 fn attached_message(
+    channel: &str,
     r: &Value,
     author_name: &str,
     timestamp: chrono::DateTime<chrono::Utc>,
@@ -194,7 +195,7 @@ fn attached_message(
     Some(Arc::new(Message {
         id: str_field(r, "id"),
         platform: Platform::YouTube,
-        channel: String::new(),
+        channel: channel.to_string(),
         timestamp,
         author: build_author(r, author_name.to_string(), color, badges),
         elements,
@@ -217,7 +218,7 @@ fn attached_message(
 /// - Milestone: `headerPrimaryText` is "Member for N months", `headerSubtext`
 ///   is the membership tier name, and `message` holds the member's optional
 ///   comment, which rides as an attached chat line (like a Twitch resub).
-fn membership_event(r: &Value) -> ParsedItem {
+fn membership_event(channel: &str, r: &Value) -> ParsedItem {
     let raw_author = parse_runs_text(&r["authorName"]);
     let author = bks_core::normalize_username(&raw_author).to_string();
     if author.is_empty() {
@@ -245,7 +246,7 @@ fn membership_event(r: &Value) -> ParsedItem {
         kind: EventKind::Sub,
         text: format!("{author} {compact}"),
         timestamp,
-        message: attached_message(r, &author, timestamp),
+        message: attached_message(channel, r, &author, timestamp),
         actor: Some(author),
         compact: Some(compact),
     }
@@ -580,28 +581,21 @@ pub fn item_to_event(channel: &str, item: &Value) -> Option<ChatEvent> {
             kind,
             text,
             timestamp,
-            mut message,
+            message,
             actor,
             compact,
-        } => {
-            // The attached message is built without channel context in
-            // `build_item`; fill it in here (it's stored on each row).
-            if let Some(msg) = message.as_mut() {
-                Arc::make_mut(msg).channel = channel.to_string();
-            }
-            Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
-                platform: Platform::YouTube,
-                kind,
-                text,
-                timestamp,
-                message,
-                details: EventDetails {
-                    actor,
-                    compact,
-                    ..Default::default()
-                },
-            })))
-        }
+        } => Some(ChatEvent::Event(Box::new(bks_platform::EventPayload {
+            platform: Platform::YouTube,
+            kind,
+            text,
+            timestamp,
+            message,
+            details: EventDetails {
+                actor,
+                compact,
+                ..Default::default()
+            },
+        }))),
         ParsedItem::Ignored => None,
     }
 }
@@ -788,6 +782,7 @@ mod tests {
                 assert_eq!(actor.as_deref(), Some("Carol"));
                 assert_eq!(compact.as_deref(), Some("sent $5.00"));
                 let msg = message.expect("super chat body should attach a message");
+                assert_eq!(msg.channel, "chan");
                 assert_eq!(msg.author.display_name, "Carol");
                 assert_eq!(kinds(&msg.elements), vec!["T:great stream"]);
             }
@@ -876,6 +871,7 @@ mod tests {
                 assert_eq!(text, "Dave member for 6 months (Super Fan)");
                 assert_eq!(compact.as_deref(), Some("member for 6 months (Super Fan)"));
                 let msg = message.expect("comment should be attached");
+                assert_eq!(msg.channel, "chan");
                 assert_eq!(msg.raw_text, "half a year already!");
                 assert_eq!(msg.author.display_name, "Dave");
             }

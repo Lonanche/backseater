@@ -174,6 +174,25 @@ impl EventsubAuth {
         self.wants_own_channel(broadcaster_id)
             && self.scopes.iter().any(|s| s == "channel:read:charity")
     }
+
+    /// Hermes PubSub topic bitmask for `broadcaster_id`: always keeps `points`,
+    /// `pins`, and `viewers` (Hermes `reward-redeemed` emits `EventKind::Reward`,
+    /// whereas EventSub only emits `RedemptionsChanged`), and omits `hype`,
+    /// `polls`, and `predictions` whenever authenticated EventSub already
+    /// subscribes to those topics on this channel.
+    pub fn pubsub_topic_mask(&self, broadcaster_id: &str) -> u8 {
+        let mut mask = crate::pubsub::TOPICS_ALL;
+        if self.wants_hype_train(broadcaster_id) {
+            mask &= !crate::pubsub::TOPIC_HYPE_TRAIN;
+        }
+        if self.wants_polls(broadcaster_id) {
+            mask &= !crate::pubsub::TOPIC_POLLS;
+        }
+        if self.wants_predictions(broadcaster_id) {
+            mask &= !crate::pubsub::TOPIC_PREDICTIONS;
+        }
+        mask
+    }
 }
 
 /// `channel.moderate` v2 wants the full read-or-manage scope set below; a token

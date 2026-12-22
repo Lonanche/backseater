@@ -130,18 +130,28 @@ pub(crate) fn check_and_download() -> Option<String> {
 }
 
 /// Applies the downloaded update and restarts the app (exits this process).
-/// On failure the update is kept so the banner's button can retry.
+/// On failure the update is kept so the banner's button can retry, and audio/toast
+/// workers are re-armed so alerts keep working.
 pub(crate) fn restart_to_update() {
-    crate::window_state::flush();
-    crate::toast::shutdown();
-    crate::sound::shutdown();
-    crate::storage::flush_all();
-    let Some(update) = READY.lock().unwrap().take() else {
+    let Some(update) = READY.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let result = manager().and_then(|m| m.apply_updates_and_restart(&update));
-    if let Err(e) = result {
+    let m = match manager() {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!("failed to initialize updater for restart: {e}");
+            *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(update);
+            return;
+        }
+    };
+    crate::window_state::flush();
+    crate::storage::flush_all();
+    crate::toast::shutdown();
+    crate::sound::shutdown();
+    if let Err(e) = m.apply_updates_and_restart(&update) {
         tracing::error!("failed to apply update: {e}");
-        *READY.lock().unwrap() = Some(update);
+        *READY.lock().unwrap_or_else(|e| e.into_inner()) = Some(update);
+        crate::toast::resume();
+        crate::sound::resume();
     }
 }

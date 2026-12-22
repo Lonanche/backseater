@@ -342,6 +342,39 @@ async fn resolve_channel(
     parse_channel_me(&bytes).map_err(|err| ResolveError::Transient(format!("{err:#}")))
 }
 
+/// Returns whether a StreamElements Astro subscribe error explicitly signals an
+/// authentication/token rejection rather than a transient gateway failure.
+fn is_auth_rejection_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "unauthorized",
+        "unauthenticated",
+        "forbidden",
+        "invalid token",
+        "invalid jwt",
+        "invalid_token",
+        "invalid_jwt",
+        "expired token",
+        "token expired",
+        "jwt expired",
+        "expired jwt",
+        "jwt malformed",
+        "malformed jwt",
+        "malformed token",
+        "bad token",
+        "authentication failed",
+        "auth failed",
+        "not authorized",
+        "access denied",
+        "permission denied",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "401" | "403"))
+}
+
 enum SessionOutcome {
     Reconnect {
         reason: String,
@@ -359,22 +392,7 @@ pub(crate) async fn run(
     sink: EventSink,
     status_tx: watch::Sender<super::DonationStatus>,
 ) {
-    let client = match reqwest::Client::builder()
-        .use_rustls_tls()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()
-    {
-        Ok(c) => c,
-        Err(err) => {
-            update_provider_status(
-                &status_tx,
-                DonationProvider::StreamElements,
-                ProviderConnectionState::Error(format!("HTTP client error: {err}")),
-            );
-            return;
-        }
-    };
+    let client = bks_core::http::shared_client();
 
     let mut backoff = Duration::from_secs(2);
     let mut identity: Option<ChannelIdentity> = None;
@@ -393,7 +411,7 @@ pub(crate) async fn run(
 
         let channel = match &identity {
             Some(ch) => ch.clone(),
-            None => match resolve_channel(&client, &jwt).await {
+            None => match resolve_channel(client, &jwt).await {
                 Ok(ch) => {
                     identity = Some(ch.clone());
                     ch
@@ -515,6 +533,7 @@ async fn run_once(
     let mut pending_outgoing: VecDeque<WsMessage> = VecDeque::new();
     let mut sub_ok_count = 0u8;
     let mut sub_err_count = 0u8;
+    let mut auth_err: Option<String> = None;
     let mut idle_deadline = tokio::time::Instant::now() + ASTRO_IDLE_TIMEOUT;
 
     loop {
@@ -576,9 +595,18 @@ async fn run_once(
                             error: Some(err),
                         } => {
                             tracing::warn!("StreamElements subscribe ({nonce}) rejected: {err}");
+                            if is_auth_rejection_error(&err) && auth_err.is_none() {
+                                auth_err = Some(err.clone());
+                            }
                             sub_err_count = sub_err_count.saturating_add(1);
                             if sub_ok_count == 0 && sub_err_count >= 2 {
-                                return SessionOutcome::FatalAuth(err);
+                                if let Some(auth_msg) = auth_err {
+                                    return SessionOutcome::FatalAuth(auth_msg);
+                                }
+                                return SessionOutcome::Reconnect {
+                                    reason: format!("subscribe rejected: {err}"),
+                                    reconnect_token: None,
+                                };
                             }
                         }
                         AstroFrame::Tip(ev) => {
@@ -711,5 +739,34 @@ mod tests {
         let mut deduper = TipDeduper::default();
         assert!(deduper.accept(&ev));
         assert!(!deduper.accept(&ev));
+    }
+
+    #[test]
+    fn classifies_explicit_auth_errors_vs_transient_subscribe_errors() {
+        for err in [
+            "Unauthorized",
+            "invalid token",
+            "JWT expired",
+            "HTTP 401",
+            "403 Forbidden",
+            "access denied",
+        ] {
+            assert!(
+                is_auth_rejection_error(err),
+                "expected auth rejection for {err:?}"
+            );
+        }
+        for err in [
+            "internal server error",
+            "rate limit exceeded",
+            "service unavailable",
+            "gateway timeout",
+            "room 40123 busy",
+        ] {
+            assert!(
+                !is_auth_rejection_error(err),
+                "transient error must not be treated as FatalAuth: {err:?}"
+            );
+        }
     }
 }

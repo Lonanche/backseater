@@ -131,8 +131,19 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         self.emote_popup = Some(EmotePopup::loading(id.clone(), pos));
+        // `bks_emotes::fetch_emote` uses reqwest/hyper, which requires a Tokio
+        // reactor — GPUI's foreground executor has none in production.
+        let (tx, rx) = smol::channel::bounded(1);
+        let fetch_id = id.clone();
+        crate::bridge::runtime().spawn(async move {
+            let result = bks_emotes::fetch_emote(&fetch_id).await;
+            let _ = tx.try_send(result);
+        });
         cx.spawn(async move |weak, cx| {
-            let result = bks_emotes::fetch_emote(&id).await;
+            let result = match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(anyhow::anyhow!("emote fetch cancelled")),
+            };
             let _ = weak.update(cx, |this, cx| {
                 // Only apply if the loading popup for this id is still showing.
                 let still_loading = this

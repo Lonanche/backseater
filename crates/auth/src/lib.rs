@@ -28,13 +28,5 @@ pub fn random_token(len: usize) -> String {
 /// exchange, user lookup), with timeouts and redirects disabled so OAuth
 /// tokens/codes/verifiers are never replayed across redirects.
 pub(crate) fn http_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            bks_core::http::client_builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("building auth http client")
-        })
-        .clone()
+    bks_core::http::no_redirect_client().clone()
 }

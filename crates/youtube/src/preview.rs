@@ -59,8 +59,9 @@ impl LinkPreviewProvider for YoutubePreviewProvider {
         {
             Ok(resp) => resp,
             Err(err) => {
-                // A stale context can 400/403; drop it so the next attempt re-boots.
-                InnertubeContext::invalidate().await;
+                // Only invalidate on explicit HTTP 400/401/403 context rejection
+                // (cooldown + stamp guarded), never on transient network errors.
+                InnertubeContext::invalidate_if_rejected(&ctx, &err).await;
                 return Err(err);
             }
         };

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use bks_platform::transport::{OutageTracker, ReconnectPolicy};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
@@ -28,12 +28,16 @@ const MAX_SUBS_PER_SOCKET: usize = 112;
 const REFRESH_LEAD: Duration = Duration::from_secs(120);
 const REFRESH_RETRY: Duration = Duration::from_secs(30);
 
-#[derive(Debug)]
-pub(crate) enum FeedEvent {
-    Connected,
-    Frame(PusherFrame),
-    Reconnected,
-    PrimaryUnsubscribed,
+/// Dedicated out-of-band control state for a Kick Centrifugo registration.
+///
+/// Carried on its own `watch` channel so high-volume chat-frame backpressure on
+/// `frame_tx` can never drop `connected`, `reconnect_gen`, or
+/// `primary_unsubscribed` signals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ControlState {
+    pub connected: bool,
+    pub reconnect_gen: u64,
+    pub primary_unsubscribed: bool,
 }
 
 enum Command {
@@ -41,14 +45,13 @@ enum Command {
         id: u64,
         primary: String,
         aliases: Vec<String>,
-        tx: mpsc::Sender<FeedEvent>,
+        ctrl_tx: watch::Sender<ControlState>,
+        frame_tx: mpsc::Sender<PusherFrame>,
     },
     Unregister {
         id: u64,
     },
 }
-
-static NEXT_REG_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ShardMeta {
     broker_url: String,
@@ -60,12 +63,87 @@ struct ShardMeta {
 }
 
 struct ManagerInner {
-    shards: Mutex<Vec<ShardMeta>>,
+    next_reg_id: AtomicU64,
+    next_shard_id: AtomicU64,
+    shards: Mutex<HashMap<u64, ShardMeta>>,
+}
+
+impl ManagerInner {
+    fn new() -> Self {
+        Self {
+            next_reg_id: AtomicU64::new(1),
+            next_shard_id: AtomicU64::new(1),
+            shards: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register_with(
+        self: &Arc<Self>,
+        broker_url: String,
+        primary: String,
+        aliases: Vec<String>,
+        ctrl_tx: watch::Sender<ControlState>,
+        frame_tx: mpsc::Sender<PusherFrame>,
+        spawn_shard: impl FnOnce(String, mpsc::UnboundedReceiver<Command>),
+    ) -> FeedRegistration {
+        let id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
+        let mut all_channels = Vec::with_capacity(1 + aliases.len());
+        all_channels.push(primary.clone());
+        all_channels.extend(aliases.iter().cloned());
+
+        let shard_id = {
+            let mut shards = self.shards.lock().unwrap_or_else(|e| e.into_inner());
+            let existing_id = shards
+                .iter()
+                .filter(|(_, s)| {
+                    !s.tx.is_closed()
+                        && s.broker_url == broker_url
+                        && added_sub_count(&s.channel_refs, &all_channels) <= MAX_SUBS_PER_SOCKET
+                })
+                .map(|(&sid, _)| sid)
+                .min();
+            let sid = existing_id.unwrap_or_else(|| {
+                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+                let url = broker_url.clone();
+                spawn_shard(url, cmd_rx);
+                let sid = self.next_shard_id.fetch_add(1, Ordering::Relaxed);
+                shards.insert(
+                    sid,
+                    ShardMeta {
+                        broker_url,
+                        tx: cmd_tx,
+                        channel_refs: HashMap::new(),
+                        reg_channels: HashMap::new(),
+                    },
+                );
+                sid
+            });
+            let shard = shards.get_mut(&sid).expect("selected shard must exist");
+            for ch in &all_channels {
+                *shard.channel_refs.entry(ch.clone()).or_insert(0) += 1;
+            }
+            shard.reg_channels.insert(id, all_channels);
+            let _ = shard.tx.send(Command::Register {
+                id,
+                primary,
+                aliases,
+                ctrl_tx,
+                frame_tx,
+            });
+            sid
+        };
+
+        FeedRegistration {
+            id,
+            shard_id,
+            manager: self.clone(),
+        }
+    }
 }
 
 pub(crate) struct FeedRegistration {
     id: u64,
-    shard_idx: usize,
+    shard_id: u64,
     manager: Arc<ManagerInner>,
 }
 
@@ -76,7 +154,8 @@ impl Drop for FeedRegistration {
             .shards
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(shard) = shards.get_mut(self.shard_idx) {
+        let mut remove_shard = false;
+        if let Some(shard) = shards.get_mut(&self.shard_id) {
             if let Some(chs) = shard.reg_channels.remove(&self.id) {
                 for ch in chs {
                     if let Some(count) = shard.channel_refs.get_mut(&ch) {
@@ -88,70 +167,40 @@ impl Drop for FeedRegistration {
                 }
             }
             let _ = shard.tx.send(Command::Unregister { id: self.id });
+            if shard.reg_channels.is_empty() {
+                remove_shard = true;
+            }
+        }
+        if remove_shard {
+            // Removing the empty shard drops its `tx` handle so `socket_task`
+            // sees channel closure and exits instead of staying parked forever.
+            shards.remove(&self.shard_id);
         }
     }
 }
 
 fn manager() -> &'static Arc<ManagerInner> {
     static M: OnceLock<Arc<ManagerInner>> = OnceLock::new();
-    M.get_or_init(|| {
-        Arc::new(ManagerInner {
-            shards: Mutex::new(Vec::new()),
-        })
-    })
+    M.get_or_init(|| Arc::new(ManagerInner::new()))
 }
 
 pub(crate) fn register(
     broker_url: String,
     primary: String,
     aliases: Vec<String>,
-    tx: mpsc::Sender<FeedEvent>,
+    ctrl_tx: watch::Sender<ControlState>,
+    frame_tx: mpsc::Sender<PusherFrame>,
 ) -> FeedRegistration {
-    let mgr = manager();
-    let id = NEXT_REG_ID.fetch_add(1, Ordering::Relaxed);
-    let mut all_channels = Vec::with_capacity(1 + aliases.len());
-    all_channels.push(primary.clone());
-    all_channels.extend(aliases.iter().cloned());
-
-    let shard_idx = {
-        let mut shards = mgr.shards.lock().unwrap_or_else(|e| e.into_inner());
-        let idx = shards
-            .iter()
-            .position(|s| {
-                s.broker_url == broker_url
-                    && added_sub_count(&s.channel_refs, &all_channels) <= MAX_SUBS_PER_SOCKET
-            })
-            .unwrap_or_else(|| {
-                let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-                let url = broker_url.clone();
-                tokio::spawn(async move { socket_task(url, cmd_rx).await });
-                shards.push(ShardMeta {
-                    broker_url,
-                    tx: cmd_tx,
-                    channel_refs: HashMap::new(),
-                    reg_channels: HashMap::new(),
-                });
-                shards.len() - 1
-            });
-        let shard = &mut shards[idx];
-        for ch in &all_channels {
-            *shard.channel_refs.entry(ch.clone()).or_insert(0) += 1;
-        }
-        shard.reg_channels.insert(id, all_channels);
-        let _ = shard.tx.send(Command::Register {
-            id,
-            primary,
-            aliases,
-            tx,
-        });
-        idx
-    };
-
-    FeedRegistration {
-        id,
-        shard_idx,
-        manager: mgr.clone(),
-    }
+    manager().register_with(
+        broker_url,
+        primary,
+        aliases,
+        ctrl_tx,
+        frame_tx,
+        |url, cmd_rx| {
+            tokio::spawn(async move { socket_task(url, cmd_rx).await });
+        },
+    )
 }
 
 fn added_sub_count(existing: &HashMap<String, usize>, adding: &[String]) -> usize {
@@ -167,10 +216,11 @@ fn added_sub_count(existing: &HashMap<String, usize>, adding: &[String]) -> usiz
 struct RegEntry {
     primary: String,
     channels: Vec<String>,
-    tx: mpsc::Sender<FeedEvent>,
+    ctrl_tx: watch::Sender<ControlState>,
+    frame_tx: mpsc::Sender<PusherFrame>,
     /// True once this registration has completed at least one live socket connect
-    /// and subscribe, so subsequent reconnects trigger `FeedEvent::Reconnected`
-    /// only for previously connected tabs.
+    /// and subscribe, so subsequent reconnects bump `reconnect_gen` only for
+    /// previously connected tabs.
     ever_connected: bool,
 }
 
@@ -186,7 +236,8 @@ impl State {
         id: u64,
         primary: String,
         aliases: Vec<String>,
-        tx: mpsc::Sender<FeedEvent>,
+        ctrl_tx: watch::Sender<ControlState>,
+        frame_tx: mpsc::Sender<PusherFrame>,
     ) -> Vec<String> {
         let mut channels = Vec::with_capacity(1 + aliases.len());
         channels.push(primary.clone());
@@ -206,7 +257,8 @@ impl State {
             RegEntry {
                 primary,
                 channels,
-                tx,
+                ctrl_tx,
+                frame_tx,
                 ever_connected: false,
             },
         );
@@ -300,9 +352,10 @@ fn apply_offline(cmd: Command, state: &mut State) {
             id,
             primary,
             aliases,
-            tx,
+            ctrl_tx,
+            frame_tx,
         } => {
-            state.insert_reg(id, primary, aliases, tx);
+            state.insert_reg(id, primary, aliases, ctrl_tx, frame_tx);
         }
         Command::Unregister { id } => {
             state.remove_reg(id);
@@ -464,22 +517,19 @@ async fn on_channel_subscribed<S: tokio::io::AsyncRead + tokio::io::AsyncWrite +
         if reg.primary != channel || subs.confirmed_regs.contains(&id) {
             continue;
         }
-        subs.confirmed_regs.insert(id);
-        let event = if reg.ever_connected {
-            FeedEvent::Reconnected
-        } else {
-            reg.ever_connected = true;
-            FeedEvent::Connected
-        };
-        match reg.tx.try_send(event) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::debug!("skipping Kick connect/reconnect notice for stalled sink {id}");
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                dead.push(id);
-            }
+        if reg.ctrl_tx.is_closed() {
+            dead.push(id);
+            continue;
         }
+        subs.confirmed_regs.insert(id);
+        let is_reconnect = reg.ever_connected;
+        reg.ever_connected = true;
+        reg.ctrl_tx.send_modify(|ctrl| {
+            ctrl.connected = true;
+            if is_reconnect {
+                ctrl.reconnect_gen = ctrl.reconnect_gen.wrapping_add(1);
+            }
+        });
     }
     for id in dead {
         remove_and_unsubscribe(id, state, subs, session).await;
@@ -497,10 +547,11 @@ async fn handle_command<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
             id,
             primary,
             aliases,
-            tx,
+            ctrl_tx,
+            frame_tx,
         }) => {
             let already_confirmed = subs.confirmed_channels.contains(&primary);
-            let new_chs = state.insert_reg(id, primary.clone(), aliases, tx);
+            let new_chs = state.insert_reg(id, primary.clone(), aliases, ctrl_tx, frame_tx);
             let refs: Vec<&str> = new_chs.iter().map(String::as_str).collect();
             session.subscribe_many(&refs).await?;
             if already_confirmed {
@@ -536,11 +587,11 @@ async fn route_frame<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             continue;
         };
         let payload = if idx == last_idx {
-            FeedEvent::Frame(frame.take().unwrap())
+            frame.take().unwrap()
         } else {
-            FeedEvent::Frame(frame.as_ref().unwrap().clone())
+            frame.as_ref().unwrap().clone()
         };
-        match reg.tx.try_send(payload) {
+        match reg.frame_tx.try_send(payload) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::debug!("dropping Kick frame for stalled sink {id}");
@@ -569,15 +620,9 @@ async fn notify_primary_issue<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         .collect();
     for id in affected {
         if let Some(reg) = state.regs.get(&id) {
-            match reg.tx.try_send(FeedEvent::PrimaryUnsubscribed) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    tracing::debug!(
-                        "dropping Kick PrimaryUnsubscribed notice for stalled sink {id}"
-                    );
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            }
+            reg.ctrl_tx.send_modify(|ctrl| {
+                ctrl.primary_unsubscribed = true;
+            });
         }
         remove_and_unsubscribe(id, state, subs, session).await;
     }
@@ -603,15 +648,29 @@ mod tests {
 
     #[tokio::test]
     async fn state_routes_and_cleans_up_channels_on_unregister() {
-        let (tx1, _rx1) = mpsc::channel(4);
-        let (tx2, _rx2) = mpsc::channel(4);
+        let (ctx1, _crx1) = watch::channel(ControlState::default());
+        let (ftx1, _frx1) = mpsc::channel(4);
+        let (ctx2, _crx2) = watch::channel(ControlState::default());
+        let (ftx2, _frx2) = mpsc::channel(4);
         let mut state = State::default();
 
-        let new1 = state.insert_reg(1, "chatrooms.10.v2".into(), vec!["channel.10".into()], tx1);
+        let new1 = state.insert_reg(
+            1,
+            "chatrooms.10.v2".into(),
+            vec!["channel.10".into()],
+            ctx1,
+            ftx1,
+        );
         assert_eq!(new1, vec!["chatrooms.10.v2", "channel.10"]);
 
         // Second registration sharing `channel.10` must only subscribe to its own primary.
-        let new2 = state.insert_reg(2, "chatrooms.20.v2".into(), vec!["channel.10".into()], tx2);
+        let new2 = state.insert_reg(
+            2,
+            "chatrooms.20.v2".into(),
+            vec!["channel.10".into()],
+            ctx2,
+            ftx2,
+        );
         assert_eq!(new2, vec!["chatrooms.20.v2"]);
 
         let emptied1 = state.remove_reg(1);
@@ -651,27 +710,40 @@ mod tests {
     #[tokio::test]
     async fn primary_subscription_emits_connected_then_reconnected_on_next_session() {
         let (mut session, _server) = mock_session().await;
-        let (tx, mut rx) = mpsc::channel(4);
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+        let (frame_tx, _frame_rx) = mpsc::channel(4);
         let mut state = State::default();
-        state.insert_reg(1, "chatrooms.10.v2".into(), vec!["channel.10".into()], tx);
+        state.insert_reg(
+            1,
+            "chatrooms.10.v2".into(),
+            vec!["channel.10".into()],
+            ctrl_tx,
+            frame_tx,
+        );
 
         let mut subs = SessionSubs::default();
         // Alias confirmation must not trigger Connected.
         on_channel_subscribed("channel.10", &mut state, &mut subs, &mut session).await;
-        assert!(rx.try_recv().is_err());
+        assert!(!ctrl_rx.borrow().connected);
+        assert!(!ctrl_rx.has_changed().unwrap());
 
         // Primary confirmation triggers Connected once.
         on_channel_subscribed("chatrooms.10.v2", &mut state, &mut subs, &mut session).await;
-        assert!(matches!(rx.try_recv(), Ok(FeedEvent::Connected)));
+        assert!(ctrl_rx.has_changed().unwrap());
+        let s1 = *ctrl_rx.borrow_and_update();
+        assert!(s1.connected);
+        assert_eq!(s1.reconnect_gen, 0);
 
         // Registering a second tab on an already-confirmed primary emits Connected immediately.
-        let (tx2, mut rx2) = mpsc::channel(4);
+        let (ctrl_tx2, mut ctrl_rx2) = watch::channel(ControlState::default());
+        let (frame_tx2, _frame_rx2) = mpsc::channel(4);
         handle_command(
             Some(Command::Register {
                 id: 2,
                 primary: "chatrooms.10.v2".into(),
                 aliases: vec![],
-                tx: tx2,
+                ctrl_tx: ctrl_tx2,
+                frame_tx: frame_tx2,
             }),
             &mut state,
             &mut subs,
@@ -679,27 +751,81 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(matches!(rx2.try_recv(), Ok(FeedEvent::Connected)));
-        assert!(rx.try_recv().is_err());
+        let s2 = *ctrl_rx2.borrow_and_update();
+        assert!(s2.connected);
+        assert_eq!(s2.reconnect_gen, 0);
+        assert!(!ctrl_rx.has_changed().unwrap());
 
-        // On a fresh session (reconnect), primary confirmation emits Reconnected.
+        // On a fresh session (reconnect), primary confirmation bumps reconnect_gen.
         let mut next_subs = SessionSubs::default();
         on_channel_subscribed("chatrooms.10.v2", &mut state, &mut next_subs, &mut session).await;
-        assert!(matches!(rx.try_recv(), Ok(FeedEvent::Reconnected)));
-        assert!(matches!(rx2.try_recv(), Ok(FeedEvent::Reconnected)));
+        assert_eq!(ctrl_rx.borrow_and_update().reconnect_gen, 1);
+        assert_eq!(ctrl_rx2.borrow_and_update().reconnect_gen, 1);
+    }
+
+    #[tokio::test]
+    async fn control_signals_never_drop_under_chat_frame_backpressure() {
+        let (mut session, _server) = mock_session().await;
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlState::default());
+        let (frame_tx, _frame_rx) = mpsc::channel(1);
+        // Saturate the chat-frame channel completely.
+        frame_tx
+            .try_send(PusherFrame {
+                event: "ChatMessageEvent".into(),
+                channel: Some("chatrooms.10.v2".into()),
+                data: "{}".into(),
+            })
+            .unwrap();
+
+        let mut state = State::default();
+        state.insert_reg(1, "chatrooms.10.v2".into(), vec![], ctrl_tx, frame_tx);
+        let mut subs = SessionSubs::default();
+
+        // Connected still arrives immediately despite the full frame channel.
+        on_channel_subscribed("chatrooms.10.v2", &mut state, &mut subs, &mut session).await;
+        let s = *ctrl_rx.borrow_and_update();
+        assert!(s.connected);
+        assert_eq!(s.reconnect_gen, 0);
+
+        // Reconnected on a new session still arrives despite the full frame channel.
+        let mut next_subs = SessionSubs::default();
+        on_channel_subscribed("chatrooms.10.v2", &mut state, &mut next_subs, &mut session).await;
+        let s = *ctrl_rx.borrow_and_update();
+        assert!(s.connected);
+        assert_eq!(s.reconnect_gen, 1);
+
+        // PrimaryUnsubscribed still arrives despite the full frame channel.
+        notify_primary_issue("chatrooms.10.v2", &mut state, &mut next_subs, &mut session).await;
+        assert!(ctrl_rx.borrow_and_update().primary_unsubscribed);
+        assert!(state.regs.is_empty());
     }
 
     #[tokio::test]
     async fn notify_primary_issue_is_non_blocking_on_full_sink_and_prunes_closed() {
         let (mut session, _server) = mock_session().await;
-        let (tx_full, _rx_full) = mpsc::channel(1);
-        tx_full.try_send(FeedEvent::Connected).unwrap();
-        let (tx_closed, rx_closed) = mpsc::channel(1);
-        drop(rx_closed);
+        let (ctrl_full, mut ctrl_rx_full) = watch::channel(ControlState::default());
+        let (frame_full, _frame_rx_full) = mpsc::channel(1);
+        frame_full
+            .try_send(PusherFrame {
+                event: "ChatMessageEvent".into(),
+                channel: Some("chatrooms.10.v2".into()),
+                data: "{}".into(),
+            })
+            .unwrap();
+        let (ctrl_closed, ctrl_rx_closed) = watch::channel(ControlState::default());
+        let (frame_closed, frame_rx_closed) = mpsc::channel(1);
+        drop(ctrl_rx_closed);
+        drop(frame_rx_closed);
 
         let mut state = State::default();
-        state.insert_reg(1, "chatrooms.10.v2".into(), vec![], tx_full);
-        state.insert_reg(2, "chatrooms.10.v2".into(), vec![], tx_closed);
+        state.insert_reg(1, "chatrooms.10.v2".into(), vec![], ctrl_full, frame_full);
+        state.insert_reg(
+            2,
+            "chatrooms.10.v2".into(),
+            vec![],
+            ctrl_closed,
+            frame_closed,
+        );
         let mut subs = SessionSubs::default();
 
         // Must return immediately without blocking on the full sink.
@@ -710,7 +836,110 @@ mod tests {
         .await
         .expect("notify_primary_issue must not block on stalled sinks");
 
+        assert!(ctrl_rx_full.borrow_and_update().primary_unsubscribed);
         assert!(state.regs.is_empty());
         assert!(state.channel_to_regs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_shards_are_removed_and_close_command_channels_on_last_drop() {
+        let mgr = Arc::new(ManagerInner::new());
+        type RecordedShard = (String, mpsc::UnboundedReceiver<Command>);
+        let cmd_rxs: Arc<Mutex<Vec<RecordedShard>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let spawn_recorder = {
+            let cmd_rxs = cmd_rxs.clone();
+            move |url: String, rx: mpsc::UnboundedReceiver<Command>| {
+                cmd_rxs.lock().unwrap().push((url, rx));
+            }
+        };
+
+        let (ctx1, _crx1) = watch::channel(ControlState::default());
+        let (ftx1, _frx1) = mpsc::channel(4);
+        let reg1 = mgr.register_with(
+            "wss://broker-a.example/ws".into(),
+            "chatrooms.1.v2".into(),
+            vec![],
+            ctx1,
+            ftx1,
+            spawn_recorder.clone(),
+        );
+
+        let (ctx2, _crx2) = watch::channel(ControlState::default());
+        let (ftx2, _frx2) = mpsc::channel(4);
+        let reg2 = mgr.register_with(
+            "wss://broker-a.example/ws".into(),
+            "chatrooms.2.v2".into(),
+            vec![],
+            ctx2,
+            ftx2,
+            spawn_recorder.clone(),
+        );
+        // Same broker URL shares shard 1.
+        assert_eq!(reg1.shard_id, reg2.shard_id);
+        assert_eq!(mgr.shards.lock().unwrap().len(), 1);
+
+        let (ctx3, _crx3) = watch::channel(ControlState::default());
+        let (ftx3, _frx3) = mpsc::channel(4);
+        let reg3 = mgr.register_with(
+            "wss://broker-b.example/ws".into(),
+            "chatrooms.3.v2".into(),
+            vec![],
+            ctx3,
+            ftx3,
+            spawn_recorder,
+        );
+        assert_ne!(reg1.shard_id, reg3.shard_id);
+        assert_eq!(mgr.shards.lock().unwrap().len(), 2);
+
+        // Dropping one of two regs on shard A keeps shard A alive.
+        drop(reg1);
+        assert_eq!(mgr.shards.lock().unwrap().len(), 2);
+
+        // Dropping the last reg on shard A removes it and closes its command channel.
+        drop(reg2);
+        assert_eq!(mgr.shards.lock().unwrap().len(), 1);
+        {
+            let mut rxs = cmd_rxs.lock().unwrap();
+            let (_, rx_a) = &mut rxs[0];
+            let mut saw_none = false;
+            for _ in 0..8 {
+                match rx_a.try_recv() {
+                    Ok(_) => continue,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        saw_none = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            assert!(
+                saw_none,
+                "empty shard command channel must close on last drop"
+            );
+        }
+
+        // Dropping the last reg on shard B empties the shard map completely.
+        drop(reg3);
+        assert!(mgr.shards.lock().unwrap().is_empty());
+        {
+            let mut rxs = cmd_rxs.lock().unwrap();
+            let (_, rx_b) = &mut rxs[1];
+            let mut saw_none = false;
+            for _ in 0..8 {
+                match rx_b.try_recv() {
+                    Ok(_) => continue,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        saw_none = true;
+                        break;
+                    }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            assert!(
+                saw_none,
+                "second empty shard command channel must close on last drop"
+            );
+        }
     }
 }

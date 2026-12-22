@@ -381,7 +381,8 @@ pub type OnTokenRefreshed = Arc<dyn Fn(OAuthTokens) + Send + Sync>;
 /// requests with `bks_core::http::no_redirect_client()` so refresh tokens are
 /// never replayed across redirects.
 pub struct OAuthTokenManager {
-    tokens: Mutex<OAuthTokens>,
+    tokens: std::sync::RwLock<OAuthTokens>,
+    refresh_lock: Mutex<()>,
     on_refreshed: std::sync::Mutex<Option<OnTokenRefreshed>>,
     expiry_skew_secs: i64,
 }
@@ -391,7 +392,8 @@ impl OAuthTokenManager {
     /// [`DEFAULT_EXPIRY_SKEW_SECS`] proactive refresh skew.
     pub fn new(tokens: OAuthTokens) -> Self {
         Self {
-            tokens: Mutex::new(tokens),
+            tokens: std::sync::RwLock::new(tokens),
+            refresh_lock: Mutex::new(()),
             on_refreshed: std::sync::Mutex::new(None),
             expiry_skew_secs: DEFAULT_EXPIRY_SKEW_SECS,
         }
@@ -418,12 +420,19 @@ impl OAuthTokenManager {
 
     /// Returns a snapshot of the current access token.
     pub async fn access_token(&self) -> String {
-        self.tokens.lock().await.access_token.clone()
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .access_token
+            .clone()
     }
 
     /// Returns a full snapshot of the current credentials.
     pub async fn snapshot(&self) -> OAuthTokens {
-        self.tokens.lock().await.clone()
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns a valid access token, proactively running `refresh` if
@@ -437,7 +446,7 @@ impl OAuthTokenManager {
     {
         let now = now_secs();
         {
-            let tokens = self.tokens.lock().await;
+            let tokens = self.tokens.read().unwrap_or_else(|e| e.into_inner());
             if self.is_fresh(&tokens, now) {
                 return Ok(tokens.access_token.clone());
             }
@@ -475,28 +484,37 @@ impl OAuthTokenManager {
         Fut: Future<Output = Result<RefreshedTokens, RefreshError>>,
     {
         let updated = {
-            let mut tokens = self.tokens.lock().await;
-            match rejected_token {
-                Some(rejected) if tokens.access_token != rejected => {
-                    return Ok(tokens.access_token.clone());
-                }
-                None if self.is_fresh(&tokens, now_secs()) => {
-                    return Ok(tokens.access_token.clone());
-                }
-                _ => {}
-            }
+            // Single-flight network serialization without blocking token readers
+            // (`access_token`, `snapshot`, or fresh `fresh_token` fast paths).
+            let _refresh_guard = self.refresh_lock.lock().await;
 
-            let refresh_token = tokens.refresh_token.clone();
+            let refresh_token = {
+                let tokens = self.tokens.read().unwrap_or_else(|e| e.into_inner());
+                match rejected_token {
+                    Some(rejected) if tokens.access_token != rejected => {
+                        return Ok(tokens.access_token.clone());
+                    }
+                    None if self.is_fresh(&tokens, now_secs()) => {
+                        return Ok(tokens.access_token.clone());
+                    }
+                    _ => {}
+                }
+                tokens.refresh_token.clone()
+            };
+
+            // Network exchange runs with NO `tokens` lock held across `.await`.
             let refreshed = refresh(refresh_token).await?;
+
+            let mut tokens = self.tokens.write().unwrap_or_else(|e| e.into_inner());
             tokens.access_token = refreshed.access_token;
             if let Some(rotated) = refreshed.refresh_token {
                 tokens.refresh_token = rotated;
             }
-            if let Some(expires_at) = refreshed.expires_at {
-                tokens.expires_at = Some(expires_at);
-            }
+            // Always overwrite `expires_at` so omitting it clears a stale
+            // expired timestamp instead of causing infinite proactive refreshes.
+            tokens.expires_at = refreshed.expires_at;
             tokens.clone()
-        }; // Token lock is unconditionally dropped before invoking `on_refreshed`.
+        }; // Both `tokens` and `refresh_lock` are dropped before invoking `on_refreshed`.
 
         let cb = self
             .on_refreshed
@@ -652,11 +670,15 @@ mod tests {
             let m = Arc::clone(&manager);
             let unlocked = Arc::clone(&callback_saw_unlocked);
             manager.set_on_refreshed(Arc::new(move |tokens| {
-                // With no other waiters, try_lock() succeeds iff the manager
-                // released its token mutex before calling `on_refreshed`.
+                // With no other waiters, both try_write() and refresh_lock.try_lock()
+                // succeed iff the manager released both locks before calling `on_refreshed`.
                 assert!(
-                    m.tokens.try_lock().is_ok(),
+                    m.tokens.try_write().is_ok(),
                     "token lock must be dropped before invoking on_refreshed"
+                );
+                assert!(
+                    m.refresh_lock.try_lock().is_ok(),
+                    "refresh lock must be dropped before invoking on_refreshed"
                 );
                 assert_eq!(tokens.access_token, "new-access");
                 assert_eq!(tokens.refresh_token, "new-refresh");
@@ -796,5 +818,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(token2, "fresh");
+    }
+
+    #[tokio::test]
+    async fn oauth_manager_readers_do_not_block_during_inflight_refresh() {
+        let manager = Arc::new(OAuthTokenManager::new(OAuthTokens {
+            access_token: "current-access".into(),
+            refresh_token: "rt".into(),
+            expires_at: None,
+        }));
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let m = Arc::clone(&manager);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+        let task = tokio::spawn(async move {
+            m.refresh_if_stale("current-access", |_| async move {
+                entered_c.notify_one();
+                release_c.notified().await;
+                Ok(RefreshedTokens {
+                    access_token: "rotated-access".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                })
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        // While the network refresh is blocked mid-await, reads must return
+        // immediately without blocking on `refresh_lock`.
+        let tok = tokio::time::timeout(Duration::from_millis(100), manager.access_token())
+            .await
+            .expect("access_token must not block during in-flight refresh");
+        assert_eq!(tok, "current-access");
+        let snap = tokio::time::timeout(Duration::from_millis(100), manager.snapshot())
+            .await
+            .expect("snapshot must not block during in-flight refresh");
+        assert_eq!(snap.access_token, "current-access");
+
+        release.notify_one();
+        assert_eq!(task.await.unwrap().unwrap(), "rotated-access");
+        assert_eq!(manager.access_token().await, "rotated-access");
+    }
+
+    #[tokio::test]
+    async fn oauth_manager_clears_expired_timestamp_when_refresh_omits_expires_at() {
+        let now = now_secs();
+        let manager = OAuthTokenManager::new(OAuthTokens {
+            access_token: "expired-access".into(),
+            refresh_token: "rt".into(),
+            expires_at: Some(now - 300),
+        });
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let calls1 = Arc::clone(&refresh_calls);
+        let token = manager
+            .fresh_token(|_| async move {
+                calls1.fetch_add(1, Ordering::SeqCst);
+                Ok(RefreshedTokens {
+                    access_token: "fresh-no-expiry".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(token, "fresh-no-expiry");
+        assert_eq!(manager.snapshot().await.expires_at, None);
+
+        // Next `fresh_token` must NOT loop-refresh because `expires_at` was
+        // overwritten with `None` instead of keeping the old expired timestamp.
+        let calls2 = Arc::clone(&refresh_calls);
+        let token2 = manager
+            .fresh_token(|_| async move {
+                calls2.fetch_add(1, Ordering::SeqCst);
+                Ok(RefreshedTokens {
+                    access_token: "should-not-happen".into(),
+                    refresh_token: None,
+                    expires_at: None,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(token2, "fresh-no-expiry");
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
     }
 }

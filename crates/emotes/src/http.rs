@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use bks_core::Emote;
 
+use crate::seventv::SeventvChannelMeta;
+
 /// The preferred emote scale (`1` or `2`), from the shared `bks-core` setting (set
 /// once at startup from the display DPI). Providers fetch this size — a larger
 /// variant than the display needs is wasted bytes + decode + memory.
@@ -32,9 +34,18 @@ const MAX_CACHE_ENTRIES: usize = 512;
 /// Upper bound on tracked per-URL invalidation epochs so long sessions stay bounded.
 const MAX_EPOCH_ENTRIES: usize = 1024;
 
-/// A cached fetch: the emotes plus when they were stored (for TTL).
-type CacheEntry = (Instant, Vec<Emote>);
-type InFlightMap = HashMap<String, Arc<tokio::sync::OnceCell<Vec<Emote>>>>;
+/// Payload stored atomically per URL: the emote list plus optional 7TV
+/// channel metadata so emotes and EventAPI metadata share one TTL, one capacity
+/// cap, and one invalidation epoch (preventing split-brain cache hits).
+#[derive(Clone, Default)]
+pub(crate) struct CachedPayload {
+    pub(crate) emotes: Vec<Emote>,
+    pub(crate) meta: Option<SeventvChannelMeta>,
+}
+
+/// A cached fetch: the payload plus when it was stored (for TTL).
+type CacheEntry = (Instant, CachedPayload);
+type InFlightMap = HashMap<String, Arc<tokio::sync::OnceCell<CachedPayload>>>;
 
 /// Cached responses plus per-URL invalidation epochs under one mutex so
 /// invalidating one URL never causes unrelated concurrent fetches to skip caching,
@@ -69,10 +80,17 @@ impl CacheState {
         }
     }
 
-    fn put(&mut self, url: &str, emotes: &[Emote]) {
-        self.entries.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
+    fn get_at(&self, url: &str, now: Instant) -> Option<CachedPayload> {
+        self.entries.get(url).and_then(|(at, payload)| {
+            (now.saturating_duration_since(*at) < CACHE_TTL).then(|| payload.clone())
+        })
+    }
+
+    fn put_at(&mut self, url: &str, payload: CachedPayload, now: Instant, capacity: usize) {
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
         if !self.entries.contains_key(url)
-            && self.entries.len() >= MAX_CACHE_ENTRIES
+            && self.entries.len() >= capacity
             && let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -81,8 +99,11 @@ impl CacheState {
         {
             self.entries.remove(&oldest_key);
         }
-        self.entries
-            .insert(url.to_string(), (Instant::now(), emotes.to_vec()));
+        self.entries.insert(url.to_string(), (now, payload));
+    }
+
+    fn put(&mut self, url: &str, payload: CachedPayload) {
+        self.put_at(url, payload, Instant::now(), MAX_CACHE_ENTRIES);
     }
 }
 
@@ -99,7 +120,7 @@ fn in_flight() -> &'static Mutex<InFlightMap> {
 
 struct InFlightGuard {
     url: String,
-    cell: Arc<tokio::sync::OnceCell<Vec<Emote>>>,
+    cell: Arc<tokio::sync::OnceCell<CachedPayload>>,
 }
 
 impl Drop for InFlightGuard {
@@ -120,42 +141,63 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Returns the cached emotes for `url` if still within [`CACHE_TTL`].
-pub(crate) fn cache_get(url: &str) -> Option<Vec<Emote>> {
+/// Returns the cached payload (emotes + optional 7TV metadata) for `url` if
+/// still within [`CACHE_TTL`].
+pub(crate) fn cache_get_payload(url: &str) -> Option<CachedPayload> {
     let state = cache().lock().unwrap_or_else(|e| e.into_inner());
-    state
-        .entries
-        .get(url)
-        .and_then(|(at, emotes)| (at.elapsed() < CACHE_TTL).then(|| emotes.clone()))
+    state.get_at(url, Instant::now())
+}
+
+/// Returns the cached emotes for `url` if still within [`CACHE_TTL`].
+#[cfg(test)]
+pub(crate) fn cache_get(url: &str) -> Option<Vec<Emote>> {
+    cache_get_payload(url).map(|p| p.emotes)
+}
+
+/// Returns the cached 7TV channel metadata for `url` if still within [`CACHE_TTL`].
+pub(crate) fn cache_get_meta(url: &str) -> Option<SeventvChannelMeta> {
+    cache_get_payload(url).and_then(|p| p.meta)
 }
 
 /// Stores `emotes` for `url` with the current time as the freshness stamp,
 /// evicting expired entries and keeping total entries within [`MAX_CACHE_ENTRIES`].
 #[cfg(test)]
 pub(crate) fn cache_put(url: &str, emotes: &[Emote]) {
+    cache_put_payload(
+        url,
+        CachedPayload {
+            emotes: emotes.to_vec(),
+            meta: None,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn cache_put_payload(url: &str, payload: CachedPayload) {
     let mut state = cache().lock().unwrap_or_else(|e| e.into_inner());
-    state.put(url, emotes);
+    state.put(url, payload);
 }
 
 fn cache_epoch(url: &str) -> u64 {
     cache().lock().unwrap_or_else(|e| e.into_inner()).epoch(url)
 }
 
-/// Stores `emotes` for `url` only if `url` has not been invalidated since
+/// Stores `payload` for `url` only if `url` has not been invalidated since
 /// `expected_epoch`. Returns `true` if stored, `false` if skipped due to a
 /// concurrent invalidation of `url`.
-fn cache_put_if_epoch(url: &str, emotes: &[Emote], expected_epoch: u64) -> bool {
+fn cache_put_if_epoch(url: &str, payload: &CachedPayload, expected_epoch: u64) -> bool {
     let mut state = cache().lock().unwrap_or_else(|e| e.into_inner());
     if state.epoch(url) == expected_epoch {
-        state.put(url, emotes);
+        state.put(url, payload.clone());
         true
     } else {
         false
     }
 }
 
-/// Evicts `url` from both the response cache and any in-flight coalescing slot
-/// (e.g. after live EventAPI updates so the next reload fetches fresh state).
+/// Evicts `url` from both the response cache (including any attached 7TV
+/// metadata) and any in-flight coalescing slot (e.g. after live EventAPI
+/// updates so the next reload fetches fresh state).
 pub fn invalidate_url(url: &str) {
     // Lock `in_flight` before `cache` so removing the coalescing slot, evicting
     // the cached response, and bumping `url`'s epoch happen atomically relative
@@ -168,22 +210,24 @@ pub fn invalidate_url(url: &str) {
 }
 
 pub(crate) enum FetchOutcome {
-    Loaded(Vec<Emote>),
+    Loaded {
+        emotes: Vec<Emote>,
+        meta: Option<SeventvChannelMeta>,
+    },
     NotFound,
 }
 
 /// Single-flight + TTL-cache + per-URL invalidation scaffold shared by
-/// [`fetch_cached_with`] and unit tests.
-pub(crate) async fn fetch_single_flight_with<F, Fut>(
+/// [`fetch_cached_payload`], [`fetch_cached`], and unit tests.
+pub(crate) async fn fetch_single_flight<F, Fut>(
     url: &str,
     fetch: F,
-    on_not_found: impl FnOnce(),
-) -> anyhow::Result<Vec<Emote>>
+) -> anyhow::Result<CachedPayload>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = anyhow::Result<FetchOutcome>>,
 {
-    if let Some(cached) = cache_get(url) {
+    if let Some(cached) = cache_get_payload(url) {
         return Ok(cached);
     }
     let cell = {
@@ -200,22 +244,19 @@ where
     guard
         .cell
         .get_or_try_init(|| async move {
-            if let Some(cached) = cache_get(url) {
+            if let Some(cached) = cache_get_payload(url) {
                 return Ok(cached);
             }
             let epoch = cache_epoch(url);
-            match fetch().await? {
-                FetchOutcome::NotFound => {
-                    if cache_put_if_epoch(url, &[], epoch) {
-                        on_not_found();
-                    }
-                    Ok(Vec::new())
-                }
-                FetchOutcome::Loaded(emotes) => {
-                    cache_put_if_epoch(url, &emotes, epoch);
-                    Ok(emotes)
-                }
-            }
+            let payload = match fetch().await? {
+                FetchOutcome::NotFound => CachedPayload {
+                    emotes: Vec::new(),
+                    meta: None,
+                },
+                FetchOutcome::Loaded { emotes, meta } => CachedPayload { emotes, meta },
+            };
+            cache_put_if_epoch(url, &payload, epoch);
+            Ok(payload)
         })
         .await
         .cloned()
@@ -233,28 +274,28 @@ pub(crate) async fn fetch_cached<Resp: serde::de::DeserializeOwned>(
     not_found_is_empty: bool,
     map: impl FnOnce(Resp) -> Vec<Emote>,
 ) -> anyhow::Result<Vec<Emote>> {
-    fetch_cached_with(client, url, not_found_is_empty, map, || {}).await
+    let payload =
+        fetch_cached_payload(client, url, not_found_is_empty, |body| (map(body), None)).await?;
+    Ok(payload.emotes)
 }
 
-pub(crate) async fn fetch_cached_with<Resp: serde::de::DeserializeOwned>(
+/// Same as [`fetch_cached`], but also caches and returns optional
+/// [`SeventvChannelMeta`] atomically alongside the emote list.
+pub(crate) async fn fetch_cached_payload<Resp: serde::de::DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     not_found_is_empty: bool,
-    map: impl FnOnce(Resp) -> Vec<Emote>,
-    on_not_found: impl FnOnce(),
-) -> anyhow::Result<Vec<Emote>> {
-    fetch_single_flight_with(
-        url,
-        || async move {
-            let resp = client.get(url).send().await?;
-            if not_found_is_empty && resp.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(FetchOutcome::NotFound);
-            }
-            let body: Resp = resp.error_for_status()?.json().await?;
-            Ok(FetchOutcome::Loaded(map(body)))
-        },
-        on_not_found,
-    )
+    map: impl FnOnce(Resp) -> (Vec<Emote>, Option<SeventvChannelMeta>),
+) -> anyhow::Result<CachedPayload> {
+    fetch_single_flight(url, || async move {
+        let resp = client.get(url).send().await?;
+        if not_found_is_empty && resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(FetchOutcome::NotFound);
+        }
+        let body: Resp = resp.error_for_status()?.json().await?;
+        let (emotes, meta) = map(body);
+        Ok(FetchOutcome::Loaded { emotes, meta })
+    })
     .await
 }
 
@@ -335,16 +376,15 @@ mod tests {
             let started = Arc::clone(&started);
             let release = Arc::clone(&release);
             tokio::spawn(async move {
-                fetch_single_flight_with(
-                    url,
-                    move || async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        started.notify_one();
-                        release.notified().await;
-                        Ok(FetchOutcome::Loaded(vec![test_emote("LeaderEmote")]))
-                    },
-                    || {},
-                )
+                fetch_single_flight(url, move || async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(FetchOutcome::Loaded {
+                        emotes: vec![test_emote("LeaderEmote")],
+                        meta: None,
+                    })
+                })
                 .await
                 .unwrap()
             })
@@ -357,14 +397,13 @@ mod tests {
         // and parks on the leader's OnceCell, then cancel/drop it mid-flight.
         {
             let calls_w = Arc::clone(&calls);
-            let secondary = fetch_single_flight_with(
-                url,
-                move || async move {
-                    calls_w.fetch_add(1, Ordering::SeqCst);
-                    Ok(FetchOutcome::Loaded(vec![test_emote("SecondaryEmote")]))
-                },
-                || {},
-            );
+            let secondary = fetch_single_flight(url, move || async move {
+                calls_w.fetch_add(1, Ordering::SeqCst);
+                Ok(FetchOutcome::Loaded {
+                    emotes: vec![test_emote("SecondaryEmote")],
+                    meta: None,
+                })
+            });
             tokio::pin!(secondary);
             std::future::poll_fn(|cx| {
                 assert!(secondary.as_mut().poll(cx).is_pending());
@@ -377,14 +416,13 @@ mod tests {
         // A third caller arriving after the secondary waiter was dropped MUST still
         // coalesce onto `leader` rather than triggering a duplicate fetch.
         let calls_third = Arc::clone(&calls);
-        let third = fetch_single_flight_with(
-            url,
-            move || async move {
-                calls_third.fetch_add(1, Ordering::SeqCst);
-                Ok(FetchOutcome::Loaded(vec![test_emote("DuplicateEmote")]))
-            },
-            || {},
-        );
+        let third = fetch_single_flight(url, move || async move {
+            calls_third.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchOutcome::Loaded {
+                emotes: vec![test_emote("DuplicateEmote")],
+                meta: None,
+            })
+        });
         tokio::pin!(third);
         std::future::poll_fn(|cx| {
             assert!(
@@ -398,8 +436,8 @@ mod tests {
         release.notify_one();
 
         let (r1, r3) = tokio::join!(leader, third);
-        assert_eq!(r1.unwrap()[0].name, "LeaderEmote");
-        assert_eq!(r3.unwrap()[0].name, "LeaderEmote");
+        assert_eq!(r1.unwrap().emotes[0].name, "LeaderEmote");
+        assert_eq!(r3.unwrap().emotes[0].name, "LeaderEmote");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -420,19 +458,32 @@ mod tests {
         let release_a = Arc::new(tokio::sync::Notify::new());
         let release_b = Arc::new(tokio::sync::Notify::new());
 
+        let meta_a = SeventvChannelMeta {
+            emote_set_id: Some("set_a".into()),
+            emote_set_name: Some("Set A".into()),
+            user_id: Some("user_a".into()),
+            cache_url: url_a.into(),
+        };
+        let meta_b = SeventvChannelMeta {
+            emote_set_id: Some("set_b".into()),
+            emote_set_name: Some("Set B".into()),
+            user_id: Some("user_b".into()),
+            cache_url: url_b.into(),
+        };
+
         let fetch_a = {
             let started_a = Arc::clone(&started_a);
             let release_a = Arc::clone(&release_a);
+            let meta_a = meta_a.clone();
             tokio::spawn(async move {
-                fetch_single_flight_with(
-                    url_a,
-                    move || async move {
-                        started_a.notify_one();
-                        release_a.notified().await;
-                        Ok(FetchOutcome::Loaded(vec![test_emote("StaleA")]))
-                    },
-                    || {},
-                )
+                fetch_single_flight(url_a, move || async move {
+                    started_a.notify_one();
+                    release_a.notified().await;
+                    Ok(FetchOutcome::Loaded {
+                        emotes: vec![test_emote("StaleA")],
+                        meta: Some(meta_a),
+                    })
+                })
                 .await
                 .unwrap()
             })
@@ -441,16 +492,16 @@ mod tests {
         let fetch_b = {
             let started_b = Arc::clone(&started_b);
             let release_b = Arc::clone(&release_b);
+            let meta_b = meta_b.clone();
             tokio::spawn(async move {
-                fetch_single_flight_with(
-                    url_b,
-                    move || async move {
-                        started_b.notify_one();
-                        release_b.notified().await;
-                        Ok(FetchOutcome::Loaded(vec![test_emote("FreshB")]))
-                    },
-                    || {},
-                )
+                fetch_single_flight(url_b, move || async move {
+                    started_b.notify_one();
+                    release_b.notified().await;
+                    Ok(FetchOutcome::Loaded {
+                        emotes: vec![test_emote("FreshB")],
+                        meta: Some(meta_b),
+                    })
+                })
                 .await
                 .unwrap()
             })
@@ -466,19 +517,73 @@ mod tests {
         release_a.notify_one();
         release_b.notify_one();
         let (res_a, res_b) = tokio::join!(fetch_a, fetch_b);
-        assert_eq!(res_a.unwrap()[0].name, "StaleA");
-        assert_eq!(res_b.unwrap()[0].name, "FreshB");
+        assert_eq!(res_a.unwrap().emotes[0].name, "StaleA");
+        assert_eq!(res_b.unwrap().emotes[0].name, "FreshB");
 
-        // `url_a` was invalidated mid-flight -> must NOT be cached.
+        // `url_a` was invalidated mid-flight -> NEITHER emotes NOR metadata may be cached.
         assert!(
             cache_get(url_a).is_none(),
             "invalidated URL must not repopulate cache with stale in-flight data"
         );
-        // `url_b` was NOT invalidated -> MUST still be cached!
-        let cached_b = cache_get(url_b).expect("unrelated concurrent fetch must still be cached");
-        assert_eq!(cached_b[0].name, "FreshB");
+        assert!(
+            cache_get_meta(url_a).is_none(),
+            "invalidated URL must not repopulate metadata with stale in-flight data"
+        );
+        // `url_b` was NOT invalidated -> BOTH emotes AND metadata MUST still be cached!
+        let cached_b = cache_get_payload(url_b).expect("unrelated concurrent fetch must be cached");
+        assert_eq!(cached_b.emotes[0].name, "FreshB");
+        assert_eq!(cached_b.meta, Some(meta_b));
 
         invalidate_url(url_a);
         invalidate_url(url_b);
+    }
+
+    #[test]
+    fn unified_cache_evicts_and_expires_emotes_and_meta_atomically() {
+        let mut state = CacheState::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+
+        let payload = |id: &str, url: &str| CachedPayload {
+            emotes: vec![test_emote(id)],
+            meta: Some(SeventvChannelMeta {
+                emote_set_id: Some(format!("set_{id}")),
+                emote_set_name: Some(format!("Set {id}")),
+                user_id: Some(format!("user_{id}")),
+                cache_url: url.into(),
+            }),
+        };
+
+        state.put_at("u1", payload("1", "u1"), t0, 2);
+        state.put_at("u2", payload("2", "u2"), t1, 2);
+        // Inserting a 3rd entry evicts the oldest ("u1") — both emotes & meta together.
+        state.put_at("u3", payload("3", "u3"), t2, 2);
+        assert!(state.get_at("u1", t2).is_none());
+        assert_eq!(
+            state
+                .get_at("u2", t2)
+                .unwrap()
+                .meta
+                .unwrap()
+                .emote_set_id
+                .as_deref(),
+            Some("set_2")
+        );
+        assert_eq!(
+            state
+                .get_at("u3", t2)
+                .unwrap()
+                .meta
+                .unwrap()
+                .emote_set_id
+                .as_deref(),
+            Some("set_3")
+        );
+
+        // Past TTL: both emotes and metadata expire simultaneously.
+        let expired = t2 + CACHE_TTL;
+        assert!(state.get_at("u2", expired).is_none());
+        assert!(state.get_at("u3", expired).is_none());
     }
 }

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::DonationTokens;
 
@@ -48,6 +48,21 @@ fn persist(map: &TokenMap) {
     }
 }
 
+/// Offloads blocking OS-keyring persistence onto the background blocking pool,
+/// serializing writes and re-reading the latest in-memory cache snapshot so
+/// rapid edits can never overwrite newer tokens with an older snapshot.
+fn persist_async() {
+    crate::bridge::runtime().spawn_blocking(|| {
+        static PERSIST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = PERSIST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot = cache().read().unwrap_or_else(|e| e.into_inner()).clone();
+        persist(&snapshot);
+    });
+}
+
 /// Generates a fresh, opaque non-secret key for linking a [`crate::tabs::TabConfig`]
 /// to its encrypted token entry.
 pub fn generate_key() -> String {
@@ -76,28 +91,28 @@ pub fn get_tokens(key: Option<&str>) -> DonationTokens {
     };
     cache()
         .read()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(key)
         .cloned()
         .unwrap_or_default()
 }
 
-/// Saves or clears donation tokens for `key`, persisting immediately to the OS keyring.
+/// Saves or clears donation tokens for `key`, updating the in-memory cache
+/// immediately and persisting asynchronously to the OS keyring.
 pub fn set_tokens(key: &str, mut tokens: DonationTokens) {
     if key.trim().is_empty() {
         return;
     }
     tokens.normalize();
-    let snapshot = {
-        let mut map = cache().write().unwrap();
+    {
+        let mut map = cache().write().unwrap_or_else(|e| e.into_inner());
         if tokens.is_empty() {
             map.remove(key);
         } else {
             map.insert(key.to_string(), tokens);
         }
-        map.clone()
-    };
-    persist(&snapshot);
+    }
+    persist_async();
 }
 
 /// Removes the secret entry for `key` (called when a tab is closed and no other
@@ -106,14 +121,13 @@ pub fn remove_key(key: &str) {
     if key.trim().is_empty() {
         return;
     }
-    let snapshot = {
-        let mut map = cache().write().unwrap();
+    {
+        let mut map = cache().write().unwrap_or_else(|e| e.into_inner());
         if map.remove(key).is_none() {
             return;
         }
-        map.clone()
-    };
-    persist(&snapshot);
+    }
+    persist_async();
 }
 
 #[cfg(test)]

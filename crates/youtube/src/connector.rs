@@ -170,7 +170,6 @@ async fn run(source: String, tx: ChatSink) -> anyhow::Result<()> {
             Ok(Outcome::Stopped) => return Ok(()),
             Err(err) => {
                 tracing::warn!("youtube live chat error for {source}: {err:#}");
-                InnertubeContext::invalidate().await;
                 let held = if went_live {
                     started.elapsed()
                 } else {
@@ -205,9 +204,16 @@ async fn watch_live_chat(
     let ctx = InnertubeContext::shared().await?;
 
     // `next` gives the initial continuation + live metadata.
-    let next = ctx
+    let next = match ctx
         .post(NEXT_URL, video_id, json!({ "videoId": video_id }))
-        .await?;
+        .await
+    {
+        Ok(next) => next,
+        Err(err) => {
+            InnertubeContext::invalidate_if_rejected(&ctx, &err).await;
+            return Err(err);
+        }
+    };
 
     let live_chat_renderer =
         &next["contents"]["twoColumnWatchNextResults"]["conversationBar"]["liveChatRenderer"];
@@ -341,6 +347,9 @@ async fn watch_live_chat(
 
     let outcome = poll_live_chat(source, video_id, &ctx, continuation, tx).await;
     viewer_tasks.shutdown().await;
+    if let Err(err) = &outcome {
+        InnertubeContext::invalidate_if_rejected(&ctx, err).await;
+    }
     outcome
 }
 
