@@ -3,6 +3,41 @@
 Each `## vX.Y.Z` section becomes the GitHub release notes for that version
 (extracted by `.github/workflows/ci.yml` when it auto-publishes a release).
 
+## v1.0.0
+
+**TL;DR:** Backseater's first 1.0 beta! Bigger, cleaner chat GIFs, better YouTube memberships & readable Super Chats, smarter Twitch gift-sub grouping, Ad Break filters, OBS overlay line spacing, emotes inside replies, live title/category update notices, plus a massive 3-phase speed, stability, and architecture overhaul.
+
+### Added / Improved
+
+- **Larger GIFs on their own line:** GIFs in chat now appear on their own line underneath the chatter's name at a larger, easier-to-see size (`120px`) instead of being squeezed inline with text.
+- **Ad Break event filter:** Twitch ad breaks now have their own **Ad Break** event category, so you can show/hide them and toggle their alert sound independently in your event settings.
+- **OBS overlay line spacing:** Added a message-spacing control in **Overlay settings** so you can dial in how much breathing room sits between lines on your OBS browser source.
+- **Emotes in reply previews:** Replies on Kick (and third-party emotes in Twitch replies) now render actual emote images in the reply banner instead of raw `[emote:...]` text.
+- **Live stream title & category notices:** When a Twitch or Kick stream changes its title or category while live, a platform-badged notice pops into chat and refreshes the live stream info automatically (with improved YouTube live watch links too).
+- **Clearer YouTube memberships:** YouTube member milestones now clearly say how long someone has been a member (or that they just joined), show the membership tier in parentheses, and display their attached comment underneath.
+- **Cleaner single-sub gifts in Events:** When a Twitch gift batch is just 1 sub, the Events panel now displays it as a normal gift naming the recipient instead of a 1-sub bundle.
+
+### Fixed
+
+- **Twitch gift-bomb collapsing:** Mass gift subs now collapse cleanly into a single grouped event in chat and OBS overlays even when Twitch delivers individual recipient lines before the summary arrives.
+- **Readable YouTube Super Chats & message text:** Fixed text contrast bugs that could make YouTube Super Chat cards and message bodies hard to read.
+- **Rock-solid connections & reconnects:** Fixed dozens of edge cases across Twitch, Kick, YouTube, 7TV, and StreamElements — including stopping repeated 403 retries on mod-only Twitch EventSub topics, non-blocking EventSub session handoffs, preserving badges on reconnect, resolving 3rd-party emotes on pinned/suspicious Twitch messages and YouTube events, fixing YouTube mod-status checks and spurious context resets, protecting Kick realtime control signals under load, and keeping donation feeds attached to OBS overlays across reconnects.
+- **Safer login, settings & Windows file saving:** Hardened OAuth login (dual-stack IPv4/IPv6 loopback listener, stricter state validation, non-blocking token refresh), added Windows file-lock retries on atomic saves, prevented flush deadlocks, serialized keyring writes, resynced lagged OBS overlay clients, fixed a startup blocklist race, and ensured alert sounds/toasts resume if an update restart fails.
+- **Smarter chat command parsing:** Fixed whitespace and multi-word argument edge cases in `/commands`.
+
+### Performance & Polish
+
+- **Smoother busy chats & lower CPU/GPU usage:** Off-screen animated emotes stop waking the renderer, tooltips are built only when you actually hover, and text selection, date dividers, pinned banners, and expanded gift lists skip redundant per-frame work.
+- **Faster image & emote caching:** Image decoding and disk caching now run in parallel, memory trims dynamically, disk caches prune incrementally in 32 MiB steps, and emote/mention/link matching and autocomplete run with near-zero extra allocations.
+- **Snappier panels, Whispers & OBS overlays:** Virtualized the Whispers feed, extracted cached Events and Mentions panel views so they don't rebuild on every unrelated message, made divider dragging lighter, cached OS fonts and LAN IP detection, pre-serialized overlay history outside locks, and added O(1) duplicate checks.
+- **Lighter platform connectors:** Switched Kick realtime decoding to zero-DOM typed parsing, cached YouTube channel IDs and native emoji maps, added bounded parallel Twitch Helix lookups, and jittered reconnect backoffs so reconnects stay gentle.
+
+### Under the Hood
+
+- **Modular codebase architecture:** Broke apart oversized files (`main.rs`, `controller.rs`, `channel_store.rs`, `ChatView`) into focused submodules (`app/*`, `controller/*`, `channel_store/*`, `chatview/{events_panel,mentions_panel}.rs`), making the codebase much easier to navigate and maintain.
+- **Unified rendering & shared UI helpers:** Consolidated row/token rendering onto a single `RowDelegate` (removing 10 duplicate dispatch enums), unified popup positioning/dismissal, centralized palette colors and theme swatches, and extracted shared poll/prediction/donation UI components.
+- **Leaner dependencies & safer concurrency:** Removed unused legacy YouTube gRPC code and dead dependencies (`prost`, `http-body-util`, etc.), shared core/Twitch/WebSocket keepalive utilities, fixed `RuntimeSnapshot` drift, and replaced bare mutex `.unwrap()` calls with poison recovery.
+
 ## v0.9.9
 
 **TL;DR:** Built-in OBS chat overlays — any tab can now host its own local browser-source overlay with independent platform/bot filters, auto-fade, and live appearance controls.
