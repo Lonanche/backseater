@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -9,15 +9,41 @@
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <header>
-      <a class="brand" href="/"><img src="/icon.png" alt="" />Backseater</a>
-      <nav>
-        <a href="https://github.com/Lonanche/backseater">GitHub</a>
-        <a href="/privacy">Privacy</a>
-      </nav>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/">
+          <img src="/icon.png" alt="" width="30" height="30" />
+          <span>Backseater</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="/">Home</a>
+          <a href="https://github.com/Lonanche/backseater">GitHub</a>
+          <a href="/privacy">Privacy</a>
+        </nav>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            id="site-theme-toggle"
+            aria-label="Toggle light and dark theme"
+            title="Toggle page theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-sm" href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Setup.exe">
+            Download
+          </a>
+        </div>
+      </div>
     </header>
 
-    <main>
+    <main class="prose-container">
       <h1>Privacy policy</h1>
       <p class="note">Effective 9 November 2026.</p>
 
@@ -47,7 +73,7 @@
       <p>
         Chat messages are kept in memory while the app runs and are not saved to disk. Logging out
         deletes that login from your computer. Settings stay in the app's folder under
-        <code>%APPDATA%ackseater</code> until you delete it.
+        <code>%APPDATA%\backseater</code> until you delete it.
       </p>
 
       <h2>What the app connects to</h2>
@@ -123,7 +149,9 @@
       <h2>This website</h2>
       <p>
         This site sets no cookies and uses no analytics. It is hosted on Cloudflare, which
-        processes standard request data such as IP addresses to deliver and protect the site.
+        processes standard request data such as IP addresses to deliver and protect the site. The
+        home page queries GitHub's public releases API to display the latest stable version number
+        and download link.
       </p>
 
       <h2>Children</h2>
@@ -139,9 +167,23 @@
       </p>
     </main>
 
-    <footer>
-      Backseater is an independent project and is not affiliated with or endorsed by Twitch, Kick,
-      YouTube, Google or TikTok. &middot; <a href="/">Home</a>
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="/icon.png" alt="" width="22" height="22" />
+          <span>Backseater</span>
+        </div>
+        <p class="footer-disclaimer">
+          Backseater is an independent project and is not affiliated with or endorsed by Twitch, Kick,
+          YouTube, Google or TikTok.
+        </p>
+        <div class="footer-links">
+          <a href="/">Home</a>
+          <a href="https://github.com/Lonanche/backseater">GitHub</a>
+        </div>
+      </div>
     </footer>
+
+    <script src="/app.js" defer></script>
   </body>
 </html>

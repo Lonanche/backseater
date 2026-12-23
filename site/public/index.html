@@ -1,81 +1,881 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Backseater — one chat window for Twitch, Kick, YouTube and TikTok</title>
+    <title>Backseater — Multi-platform live chat client for Twitch, Kick, YouTube &amp; TikTok</title>
     <meta
       name="description"
-      content="Backseater is a free, open-source Windows chat client that merges Twitch, Kick, YouTube and TikTok LIVE chat into one feed."
+      content="Backseater is a free, open-source Windows chat client that merges Twitch, Kick, YouTube, and TikTok LIVE chat into one fast window with 7TV/BTTV/FFZ emotes, moderation tools, split panes, and built-in OBS overlays."
     />
+    <meta property="og:title" content="Backseater — One chat window for every stream" />
+    <meta
+      property="og:description"
+      content="Merge Twitch, Kick, YouTube, and TikTok LIVE chat into a single native desktop client with emotes, moderation tools, split panes, and built-in OBS chat overlays."
+    />
+    <meta property="og:type" content="website" />
     <link rel="icon" href="/icon.png" />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <header>
-      <a class="brand" href="/"><img src="/icon.png" alt="" />Backseater</a>
-      <nav>
-        <a href="https://github.com/Lonanche/backseater">GitHub</a>
-        <a href="/privacy">Privacy</a>
-      </nav>
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="/">
+          <img src="/icon.png" alt="" width="30" height="30" />
+          <span>Backseater</span>
+        </a>
+        <nav class="site-nav" aria-label="Primary">
+          <a href="#preview">Look</a>
+          <a href="#platforms">Platforms</a>
+          <a href="#features">Features</a>
+          <a href="#overlay">OBS Overlay</a>
+          <a href="https://github.com/Lonanche/backseater">GitHub</a>
+          <a href="/privacy">Privacy</a>
+        </nav>
+        <div class="header-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            id="site-theme-toggle"
+            aria-label="Toggle light and dark theme"
+            title="Toggle page theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+            </svg>
+          </button>
+          <a class="btn btn-primary btn-sm" data-download-setup href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Setup.exe">
+            Download
+          </a>
+        </div>
+      </div>
     </header>
 
     <main>
+      <!-- Hero -->
       <section class="hero">
-        <img src="/icon.png" alt="Backseater icon" />
-        <h1>One chat window for every stream</h1>
-        <p class="lead">
-          Backseater is a free, open-source desktop chat client. Each tab merges Twitch, Kick,
-          YouTube and TikTok LIVE chat into a single feed.
-        </p>
-        <a class="button" href="https://github.com/Lonanche/backseater/releases/latest"
-          >Download for Windows</a
-        >
-        <a class="button secondary" href="https://github.com/Lonanche/backseater">Source code</a>
-        <p class="note">Windows 10 and 11. MIT licensed.</p>
+        <div class="container hero-inner">
+          <div class="eyebrow">
+            <span class="eyebrow-dot" aria-hidden="true"></span>
+            <span>Free &amp; Open Source &middot; Windows 10 &amp; 11 &middot; No Account Needed</span>
+          </div>
+          <h1>One chat window for every stream.</h1>
+          <p class="lead">
+            Backseater merges <strong>Twitch</strong>, <strong>Kick</strong>, <strong>YouTube</strong>,
+            and <strong>TikTok LIVE</strong> into one fast, lightweight desktop app — with
+            7TV/BTTV/FFZ emotes, moderation tools, split panes, and built-in OBS overlays.
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary btn-lg" data-download-setup href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Setup.exe">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>Download for Windows <span class="btn-ver" data-release-version>v0.9.9</span></span>
+            </a>
+            <a class="btn btn-secondary btn-lg" href="https://github.com/Lonanche/backseater">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true">
+                <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1-.02-1.96-3.2.7-3.87-1.54-3.87-1.54-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.23-1.28-5.23-5.68 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11.03 11.03 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.58.24 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+              </svg>
+              <span>Source on GitHub</span>
+            </a>
+          </div>
+          <p class="hero-note">
+            Latest stable: <a data-release-link href="https://github.com/Lonanche/backseater/releases/latest"><strong data-release-version>v0.9.9</strong></a>
+            &middot; <a data-download-portable href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Portable.zip">Portable .zip</a>
+            &middot; MIT licensed &middot; Zero telemetry
+          </p>
+        </div>
       </section>
 
-      <h2>What it does</h2>
-      <ul class="grid">
-        <li>
-          <strong>Merged chat</strong>
-          <span>Follow the same streamer on several platforms in one tab, each message tagged with its platform.</span>
-        </li>
-        <li>
-          <strong>Chat and moderate</strong>
-          <span>Log in with Twitch, Kick or YouTube to send messages, delete messages, and time out or ban users.</span>
-        </li>
-        <li>
-          <strong>Emotes and badges</strong>
-          <span>Native emotes plus 7TV, BTTV and FFZ, with animated emotes, subscriber badges and name paints.</span>
-        </li>
-        <li>
-          <strong>Events</strong>
-          <span>Subs, gifts, raids, Super Chats and channel-point redemptions show as highlighted rows.</span>
-        </li>
-        <li>
-          <strong>Made for long sessions</strong>
-          <span>Tabs, pop-out windows, mentions, search, highlights, ignores, themes and a streamer mode.</span>
-        </li>
-        <li>
-          <strong>Private by default</strong>
-          <span>No account with us, no analytics. Reading chat needs no login, and logins stay on your PC.</span>
-        </li>
-      </ul>
+      <!-- Interactive Live App Showcase -->
+      <section class="showcase-section" id="preview" aria-label="Interactive Backseater preview">
+        <div class="container">
+          <div class="preview-toolbar">
+            <div class="preview-toolbar-group" role="group" aria-label="App theme">
+              <span class="toolbar-label">Theme</span>
+              <button type="button" class="pill-toggle active" data-app-theme="dark">Dark</button>
+              <button type="button" class="pill-toggle" data-app-theme="light">Light</button>
+              <button type="button" class="pill-toggle" data-app-theme="midnight">Custom</button>
+            </div>
+            <div class="preview-toolbar-group" role="group" aria-label="App features">
+              <span class="toolbar-label">Layout &amp; features</span>
+              <button type="button" class="pill-toggle active" id="toggle-events" aria-pressed="true">Events Panel</button>
+              <button type="button" class="pill-toggle" id="toggle-split" aria-pressed="false">Split Chat</button>
+              <button type="button" class="pill-toggle active" id="toggle-mod" aria-pressed="true">Mod Strip</button>
+              <button type="button" class="pill-toggle" id="toggle-streamer" aria-pressed="false">Streamer Mode</button>
+              <button type="button" class="pill-toggle active" id="toggle-live" aria-pressed="true">Live Feed</button>
+            </div>
+          </div>
 
-      <h2>Logging in</h2>
-      <p>
-        Reading chat works without any account. Logging in is optional and only needed to send
-        messages or moderate. Logins are stored in Windows Credential Manager on your computer.
-        The <a href="/privacy">privacy policy</a> explains exactly what the app accesses,
-        including its use of YouTube API Services.
-      </p>
+          <div class="app-window-frame">
+            <div
+              class="app-window"
+              id="app-window"
+              data-app-theme="dark"
+              data-events="true"
+              data-split="false"
+              data-mod="true"
+              data-streamer="false"
+            >
+              <!-- Custom Title Bar (matches chrome.rs::render_title_bar) -->
+              <div class="app-titlebar">
+                <div class="app-titlebar-left">
+                  <span class="app-title">Backseater</span>
+                </div>
+                <div class="app-titlebar-right">
+                  <span class="login-pill" title="Twitch: trausi">
+                    <img src="/assets/twitch.png" alt="Twitch" width="15" height="15" />
+                    <span>trausi</span>
+                  </span>
+                  <span class="login-pill" title="Kick: trausi">
+                    <img src="/assets/kick.png" alt="Kick" width="15" height="15" />
+                    <span>trausi</span>
+                  </span>
+                  <span class="login-pill muted" title="Log in to YouTube">
+                    <img src="/assets/youtube.png" alt="YouTube" width="15" height="15" />
+                    <span class="dot-hollow">○</span>
+                  </span>
+                  <span class="titlebar-gear" title="Settings" aria-hidden="true">⚙</span>
+                  <div class="win-controls" aria-hidden="true">
+                    <span>─</span>
+                    <span>▢</span>
+                    <span class="win-close">✕</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Tab Strip (matches chrome.rs::tab_strip: Mentions, Whispers, Tabs, +) -->
+              <div class="app-tabstrip" role="tablist" aria-label="Chat tabs">
+                <button type="button" class="app-tab unread" role="tab" aria-selected="false" data-tab="mentions" id="tab-mentions">
+                  <span>@ Mentions</span>
+                </button>
+                <button type="button" class="app-tab" role="tab" aria-selected="false" data-tab="whispers">
+                  <span>✉ Whispers</span>
+                </button>
+                <button type="button" class="app-tab active" role="tab" aria-selected="true" data-tab="main">
+                  <span class="tab-live-dot">●</span>
+                  <span>Main Stream</span>
+                </button>
+                <button type="button" class="app-tab" role="tab" aria-selected="false" data-tab="costream">
+                  <span class="tab-live-dot">●</span>
+                  <span>Co-Stream</span>
+                </button>
+                <span class="tab-add" title="New tab (Ctrl+T)" aria-hidden="true">+</span>
+              </div>
+
+              <!-- Streamer Mode Banner (matches chrome.rs::streamer_banner) -->
+              <div class="app-streamer-banner" id="streamer-banner" hidden>
+                <span class="banner-text">🕶 Streamer mode is on — streaming software detected</span>
+                <div class="banner-actions">
+                  <button type="button" class="banner-btn" id="streamer-banner-off">Turn off</button>
+                  <button type="button" class="banner-x" id="streamer-banner-dismiss" aria-label="Dismiss banner">✕</button>
+                </div>
+              </div>
+
+              <!-- Live Status Bar (matches bars.rs::render_status_bar) -->
+              <div class="app-statusbar" id="app-statusbar">
+                <div class="status-seg">
+                  <img src="/assets/twitch.png" alt="Twitch" width="15" height="15" />
+                  <strong>trausi</strong>
+                  <span class="status-dot"></span>
+                  <span class="status-muted"><span id="count-twitch">4,218</span> viewers</span>
+                </div>
+                <div class="status-seg">
+                  <img src="/assets/kick.png" alt="Kick" width="15" height="15" />
+                  <strong>trausi</strong>
+                  <span class="status-dot"></span>
+                  <span class="status-muted"><span id="count-kick">1,840</span> viewers</span>
+                </div>
+                <div class="status-seg">
+                  <img src="/assets/youtube.png" alt="YouTube" width="15" height="15" />
+                  <strong>Trausi</strong>
+                  <span class="status-dot"></span>
+                  <span class="status-muted"><span id="count-yt">912</span> viewers</span>
+                </div>
+                <div class="status-seg">
+                  <img src="/assets/tiktok.svg" alt="TikTok" width="15" height="15" />
+                  <strong>@trausi</strong>
+                  <span class="status-dot"></span>
+                  <span class="status-muted"><span id="count-tt">364</span> viewers</span>
+                </div>
+                <div class="status-seg">
+                  <strong>Total</strong>
+                  <span class="status-muted"><span id="count-total">7,334</span> viewers</span>
+                </div>
+                <span class="status-spacer"></span>
+                <span class="status-viewers-btn" title="Viewer list (mods only — Twitch restriction)" aria-hidden="true">👥</span>
+              </div>
+
+              <!-- Activity Strip (matches activity.rs::render_activity_strip) -->
+              <div class="app-activity-wrap" id="app-activity-wrap">
+                <div class="app-activity-strip">
+                  <button type="button" class="activity-pill" data-activity="hypetrain" aria-expanded="false">
+                    <span class="act-dot" style="background: #a06bff"></span>
+                    <span>Hype Train Lv.3 · 2:14</span>
+                    <span class="act-caret">▸</span>
+                  </button>
+                  <button type="button" class="activity-pill active" data-activity="poll" aria-expanded="true">
+                    <span class="act-dot" style="background: #a06bff"></span>
+                    <span>Poll · Next map for game 3? · 0:42</span>
+                    <span class="act-caret">▾</span>
+                  </button>
+                  <button type="button" class="activity-pill" data-activity="shared" aria-expanded="false">
+                    <span class="act-dot" style="background: #a06bff"></span>
+                    <span>Shared Chat · 2</span>
+                    <span class="act-caret">▸</span>
+                  </button>
+                </div>
+
+                <!-- Expandable Activity Card -->
+                <div class="activity-card-slot" id="activity-card-slot">
+                  <div class="activity-card" id="activity-card"></div>
+                </div>
+              </div>
+
+              <!-- Layout Grid (matches layout.rs::render_layout_grid — dynamically arranged by state.layout!) -->
+              <div class="app-grid" id="app-grid"></div>
+
+              <!-- Detached Panel Templates (reparented live into #app-grid by layout engine) -->
+              <div id="panel-pool" hidden>
+                <!-- Primary Chat Cell -->
+                <div class="panel-cell" id="cell-chat" data-panel="chat">
+                  <div class="panel-hdr" id="chat-panel-hdr">
+                    <div class="panel-hdr-left">
+                      <span class="panel-hdr-label">Chat</span>
+                      <span class="panel-hdr-filter" id="chat-filter-summary" hidden></span>
+                    </div>
+                    <div class="panel-hdr-ctrls">
+                      <button type="button" class="hdr-btn" data-open-filter="primary" title="Chat filters" aria-label="Chat filters">
+                        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+                      </button>
+                      <button type="button" class="hdr-btn" data-move-panel="chat" data-move-dir="left" title="Move left" aria-label="Move Chat left">◀</button>
+                      <button type="button" class="hdr-btn" data-move-panel="chat" data-move-dir="up" title="Move up" aria-label="Move Chat up">▲</button>
+                      <button type="button" class="hdr-btn" data-move-panel="chat" data-move-dir="down" title="Move down" aria-label="Move Chat down">▼</button>
+                      <button type="button" class="hdr-btn" data-move-panel="chat" data-move-dir="right" title="Move right" aria-label="Move Chat right">▶</button>
+                    </div>
+                  </div>
+
+                  <!-- Single-panel Active Filter Bar (matches layout.rs::render_active_filter_bar) -->
+                  <div class="active-filter-bar" id="active-filter-bar" hidden>
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--w-accent); flex: none"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+                    <span class="active-filter-text" id="active-filter-text">Filtered:</span>
+                    <button type="button" class="active-filter-edit" data-open-filter="primary">Edit</button>
+                    <button type="button" class="active-filter-clear" id="active-filter-clear" title="Clear filter" aria-label="Clear filter">✕</button>
+                  </div>
+
+                  <!-- Chat Log Region -->
+                  <div class="app-log-pane" id="app-log-pane">
+                    <div class="pin-overlay" id="pin-overlay">
+                      <div class="app-pin-banner" id="app-pin-banner">
+                        <div class="pin-top">
+                          <div class="pin-by">
+                            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+                            <span>Pinned by <strong>mod_alex</strong></span>
+                          </div>
+                          <div class="pin-ctrls">
+                            <button type="button" class="pin-unpin-btn" id="pin-unpin-btn">Unpin</button>
+                            <button type="button" class="pin-close" id="pin-close" title="Collapse — the pin chip brings it back" aria-label="Collapse pin">✕</button>
+                          </div>
+                        </div>
+                        <div class="pin-msg-line">
+                          <img src="/assets/twitch.png" alt="Twitch" width="14" height="14" class="plat-icon" />
+                          <span class="c-time">14:19</span>
+                          <img src="/assets/badges/twitch-moderator.png" alt="Moderator" title="Moderator" width="16" height="16" class="c-badge-img" />
+                          <span class="pin-author" style="color: #57d98a">mod_alex:</span>
+                          <span>!bracket for tonight's tournament standings — drops are enabled on Twitch!</span>
+                        </div>
+                      </div>
+                      <button type="button" class="pin-restore-chip" id="pin-restore-chip" hidden title="Show the pinned message">
+                        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+                      </button>
+                    </div>
+
+                    <div class="pause-pill" id="pause-pill" hidden>⏸ Chat paused</div>
+                    <div class="chat-log" id="chat-log" aria-live="polite"></div>
+                  </div>
+
+                  <!-- Reply Bar -->
+                  <div class="reply-bar-wrap" id="reply-bar-wrap" hidden>
+                    <div class="reply-bar">
+                      <span class="reply-bar-lead">↪ Replying to <strong id="reply-bar-user">mira_k</strong>:</span>
+                      <span class="reply-bar-text" id="reply-bar-text">...</span>
+                      <button type="button" class="reply-bar-close" id="reply-bar-close" aria-label="Cancel reply">✕</button>
+                    </div>
+                  </div>
+
+                  <!-- Composer Bar -->
+                  <form class="app-composer" id="app-composer" autocomplete="off">
+                    <div class="composer-box">
+                      <button
+                        type="button"
+                        class="send-target"
+                        id="send-target"
+                        title="Sending to Twitch (click to switch)"
+                        data-target="twitch"
+                      >
+                        <img src="/assets/twitch.png" alt="Twitch" width="16" height="16" id="send-target-icon" />
+                        <img src="/assets/kick.png" alt="Kick" width="16" height="16" id="send-target-icon-2" hidden />
+                      </button>
+                      <input
+                        type="text"
+                        id="composer-input"
+                        class="composer-input"
+                        placeholder="Send a message to Twitch"
+                        aria-label="Send a demo chat message"
+                      />
+                      <span class="composer-emote-btn" title="Emote picker (7TV, BTTV, FFZ)" aria-hidden="true">☺</span>
+                    </div>
+                    <div class="composer-right">
+                      <span class="composer-tools-btn" title="Stream Tools — Polls, Predictions, Redemptions" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+                        <span>Tools</span>
+                      </span>
+                      <button type="button" class="composer-icon-btn" id="composer-filter-btn" data-open-filter="primary" hidden title="Chat filters" aria-label="Chat filters">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+                      </button>
+                      <button type="button" class="composer-icon-btn" id="composer-split-btn" title="Split chat" aria-label="Toggle split chat">
+                        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <!-- Split Chat Cell -->
+                <div class="panel-cell" id="cell-split" data-panel="split">
+                  <div class="panel-hdr">
+                    <div class="panel-hdr-left">
+                      <span class="panel-hdr-label">Chat 2</span>
+                      <span class="panel-hdr-filter" id="split-filter-summary">· Mods, VIPs</span>
+                    </div>
+                    <div class="panel-hdr-ctrls">
+                      <button type="button" class="hdr-btn active" data-open-filter="split" title="Chat 2 filters" aria-label="Chat 2 filters">
+                        <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" y1="4" x2="14" y2="4"/><line x1="10" y1="4" x2="3" y2="4"/><line x1="21" y1="12" x2="12" y2="12"/><line x1="8" y1="12" x2="3" y2="12"/><line x1="21" y1="20" x2="16" y2="20"/><line x1="12" y1="20" x2="3" y2="20"/><line x1="14" y1="2" x2="14" y2="6"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="16" y1="18" x2="16" y2="22"/></svg>
+                      </button>
+                      <button type="button" class="hdr-btn" data-move-panel="split" data-move-dir="left" title="Move left" aria-label="Move Chat 2 left">◀</button>
+                      <button type="button" class="hdr-btn" data-move-panel="split" data-move-dir="up" title="Move up" aria-label="Move Chat 2 up">▲</button>
+                      <button type="button" class="hdr-btn" data-move-panel="split" data-move-dir="down" title="Move down" aria-label="Move Chat 2 down">▼</button>
+                      <button type="button" class="hdr-btn" data-move-panel="split" data-move-dir="right" title="Move right" aria-label="Move Chat 2 right">▶</button>
+                      <button type="button" class="hdr-btn" data-remove-panel="split" title="Close split chat" aria-label="Close split chat">✕</button>
+                    </div>
+                  </div>
+                  <div class="chat-log split-chat-log" id="split-chat-log"></div>
+                </div>
+
+                <!-- Events Cell -->
+                <aside class="panel-cell" id="cell-events" data-panel="events" aria-label="Events panel">
+                  <div class="panel-hdr">
+                    <div class="panel-hdr-left">
+                      <span class="panel-hdr-label">Events</span>
+                      <span class="don-status-pill" title="StreamElements connected"><span class="don-dot"></span>SE</span>
+                      <span class="don-status-pill" title="Streamlabs connected"><span class="don-dot"></span>SL</span>
+                    </div>
+                    <div class="panel-hdr-ctrls">
+                      <button type="button" class="hdr-btn" data-move-panel="events" data-move-dir="left" title="Move left" aria-label="Move Events left">◀</button>
+                      <button type="button" class="hdr-btn" data-move-panel="events" data-move-dir="up" title="Move up" aria-label="Move Events up">▲</button>
+                      <button type="button" class="hdr-btn" data-move-panel="events" data-move-dir="down" title="Move down" aria-label="Move Events down">▼</button>
+                      <button type="button" class="hdr-btn" data-move-panel="events" data-move-dir="right" title="Move right" aria-label="Move Events right">▶</button>
+                      <button type="button" class="hdr-btn" data-remove-panel="events" title="Remove panel" aria-label="Remove Events panel">✕</button>
+                    </div>
+                  </div>
+                  <div class="events-list" id="events-list">
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #25f4ee"></span>
+                      <img src="/assets/tiktok.svg" alt="TikTok" width="13" height="13" class="ev-plat" />
+                      <span class="ev-t">14:12</span>
+                      <div class="ev-body">
+                        <strong>@sara.live</strong> <span class="ev-detail">sent Galaxy ×1</span>
+                      </div>
+                    </div>
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #ff8a3d"></span>
+                      <img src="/assets/kick.png" alt="Kick" width="13" height="13" class="ev-plat" />
+                      <span class="ev-t">14:15</span>
+                      <div class="ev-body">
+                        <strong>drax_tv</strong> <span class="ev-detail">hosted with 142 viewers</span>
+                      </div>
+                    </div>
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #ffb340"></span>
+                      <img src="/assets/youtube.png" alt="YouTube" width="13" height="13" class="ev-plat" />
+                      <span class="ev-t">14:18</span>
+                      <div class="ev-body">
+                        <div><strong>MiloTech</strong> <span class="ev-detail">Super Chat</span> <span class="sc-amount">$20.00</span></div>
+                        <div class="ev-quote" style="border-left-color: #ffb340; background: rgba(255, 179, 64, 0.08)">Watching from YouTube — audio sounds super crisp today</div>
+                      </div>
+                    </div>
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #a06bff"></span>
+                      <img src="/assets/twitch.png" alt="Twitch" width="13" height="13" class="ev-plat" />
+                      <span class="ev-t">14:19</span>
+                      <div class="ev-body">
+                        <div><strong>mira_k</strong> <span class="ev-detail">resubscribed (18 months)</span></div>
+                        <div class="ev-quote" style="border-left-color: #a06bff; background: rgba(160, 107, 255, 0.08)">Let’s keep the Hype Train rolling!</div>
+                      </div>
+                    </div>
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #10b981"></span>
+                      <span class="don-badge">SE</span>
+                      <span class="ev-t">14:20</span>
+                      <div class="ev-body">
+                        <div class="ev-don-line">
+                          <strong>nova_plays</strong>
+                          <span class="don-amount">$15.00</span>
+                          <span class="ev-muted">StreamElements</span>
+                        </div>
+                        <div class="ev-quote" style="border-left-color: #10b981; background: rgba(16, 185, 129, 0.08)">That clutch on B site was actually insane, GG!</div>
+                      </div>
+                    </div>
+                    <div class="ev-compact">
+                      <span class="ev-dot" style="background: #2ecc71"></span>
+                      <img src="/assets/twitch.png" alt="Twitch" width="13" height="13" class="ev-plat" />
+                      <span class="ev-t">14:21</span>
+                      <div class="ev-body">
+                        <div>
+                          <strong>kaizen_gg</strong>
+                          <span class="ev-detail">gifted 10 Tier 1 subs</span>
+                          <button type="button" class="gift-expand-btn" id="gift-expand-btn">▸ show</button>
+                        </div>
+                        <div class="gift-recipients" id="gift-recipients" hidden>→ mira_k, riven_x, pixel_fox, cobalt_9, kairo_99, dante_r, luna_v, nyx_fps, vox_gg, sora_k</div>
+                      </div>
+                    </div>
+                  </div>
+                </aside>
+              </div>
+
+              <!-- Chat Filters Popover (matches chatview/popups.rs::render_filter_popup) -->
+              <div class="filter-popup" id="filter-popup" hidden role="dialog" aria-label="Chat filters"></div>
+
+              <!-- Native-style Usercard Child Window (matches chatview/card.rs + usercard.rs) -->
+              <div class="usercard-window" id="usercard-popover" hidden role="dialog" aria-label="Usercard">
+                <div class="uc-titlebar">
+                  <span class="uc-win-title" id="uc-win-title">mira_k's Usercard</span>
+                  <button type="button" class="uc-win-close" id="uc-close" aria-label="Close usercard">✕</button>
+                </div>
+                <div class="uc-body" id="uc-body"></div>
+              </div>
+            </div>
+          </div>
+
+          <p class="preview-hint">
+            Interactive preview &mdash; switch themes, toggle Events or Split Chat, hover any message to
+            reply, click usernames for usercards, expand gift recipients, or send a message.
+          </p>
+        </div>
+      </section>
+
+      <!-- 4 Platforms -->
+      <section class="section" id="platforms">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Four platforms, one window</span>
+            <h2>Read every stream anonymously. Log in only when you want to chat.</h2>
+            <p>
+              Each tab merges any combination of Twitch, Kick, YouTube, and TikTok channels into a single
+              live chat feed.
+            </p>
+          </div>
+
+          <div class="platforms-grid">
+            <article class="platform-card" data-platform="twitch">
+              <div class="platform-card-head">
+                <div class="platform-logo-box twitch">
+                  <img src="/assets/twitch.png" alt="Twitch" width="22" height="22" />
+                </div>
+                <div>
+                  <h3>Twitch</h3>
+                  <span class="platform-tag">Read &middot; Chat &middot; Moderate</span>
+                </div>
+              </div>
+              <p>
+                Full chat, emotes, events, polls, predictions, whispers, and moderation tools.
+              </p>
+              <div class="platform-foot">Choose permissions on login</div>
+            </article>
+
+            <article class="platform-card" data-platform="kick">
+              <div class="platform-card-head">
+                <div class="platform-logo-box kick">
+                  <img src="/assets/kick.png" alt="Kick" width="22" height="22" />
+                </div>
+                <div>
+                  <h3>Kick</h3>
+                  <span class="platform-tag">Read &middot; Chat &middot; Moderate</span>
+                </div>
+              </div>
+              <p>
+                Live chat, badges, pinned messages, subs, gifts, hosts, and moderation.
+              </p>
+              <div class="platform-foot">Read without logging in</div>
+            </article>
+
+            <article class="platform-card" data-platform="youtube">
+              <div class="platform-card-head">
+                <div class="platform-logo-box youtube">
+                  <img src="/assets/youtube.png" alt="YouTube" width="22" height="22" />
+                </div>
+                <div>
+                  <h3>YouTube</h3>
+                  <span class="platform-tag">Read &middot; Chat &middot; Moderate</span>
+                </div>
+              </div>
+              <p>
+                Full live chat, Super Chats, memberships, and custom emojis — no login needed to read.
+              </p>
+              <div class="platform-foot">Google login adds chat &amp; mod</div>
+            </article>
+
+            <article class="platform-card" data-platform="tiktok">
+              <div class="platform-card-head">
+                <div class="platform-logo-box tiktok">
+                  <img src="/assets/tiktok.svg" alt="TikTok LIVE" width="22" height="22" />
+                </div>
+                <div>
+                  <h3>TikTok LIVE</h3>
+                  <span class="platform-tag">Read-only</span>
+                </div>
+              </div>
+              <p>
+                Join by <code>@username</code> or stream link for live chat, gifts, and viewer counts.
+              </p>
+              <div class="platform-foot">No login required</div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Feature Deep Dives -->
+      <section class="section section-alt" id="features">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Built for real streams</span>
+            <h2>Everything a serious chat client needs, without the bloat.</h2>
+          </div>
+
+          <!-- Deep Dive 1: OBS Chat Overlays -->
+          <div class="feature-split" id="overlay">
+            <div class="feature-copy">
+              <span class="feature-badge">Built-in OBS Browser Source</span>
+              <h3>Per-tab OBS overlays, ready for single or dual-PC setups.</h3>
+              <p>
+                Right-click any tab to host a local browser-source overlay straight from Backseater — no
+                third-party website needed, no watermarks, and instant sync when a mod deletes or times out
+                a message.
+              </p>
+              <ul class="feature-bullets">
+                <li>Independent platform filters, bot hiding, and <code>!command</code> hiding</li>
+                <li>Max message cap, auto-fade delay, line spacing, newest-on-top, and custom styling</li>
+                <li>Optional LAN mode so a second streaming PC can pull directly from your gaming PC</li>
+              </ul>
+              <div class="url-example-bar">
+                <span class="url-example-label">Example local URL</span>
+                <code>http://127.0.0.1:38280/overlay/main</code>
+              </div>
+            </div>
+
+            <div class="feature-visual">
+              <div class="obs-demo-card">
+                <div class="obs-demo-controls">
+                  <label class="obs-toggle">
+                    <input type="checkbox" id="obs-hide-bots" checked />
+                    <span>Hide bots</span>
+                  </label>
+                  <label class="obs-toggle">
+                    <input type="checkbox" id="obs-hide-cmds" checked />
+                    <span>Hide !cmds</span>
+                  </label>
+                  <label class="obs-toggle">
+                    <input type="checkbox" id="obs-show-events" checked />
+                    <span>Events</span>
+                  </label>
+                  <label class="obs-toggle">
+                    <input type="checkbox" id="obs-outline" checked />
+                    <span>Outline</span>
+                  </label>
+                  <label class="obs-toggle">
+                    <input type="checkbox" id="obs-top-down" />
+                    <span>Top-down</span>
+                  </label>
+                </div>
+
+                <div class="obs-scene">
+                  <div class="obs-scene-badge">OBS Browser Source &middot; Live Preview</div>
+                  <div class="obs-chat outline" id="obs-chat">
+                    <div class="obs-row obs-is-bot" hidden>
+                      <img src="/assets/twitch.png" alt="" class="obs-plat" />
+                      <span class="obs-user" style="color: #8b949e">StreamElements</span><span class="obs-sep">:</span>
+                      <span>Check out the Discord at discord.gg/trausi</span>
+                    </div>
+                    <div class="obs-row obs-is-cmd" hidden>
+                      <img src="/assets/kick.png" alt="" class="obs-plat" />
+                      <span class="obs-user" style="color: #53fc18">pixel_fox</span><span class="obs-sep">:</span>
+                      <span>!bracket</span>
+                    </div>
+                    <div class="obs-row">
+                      <img src="/assets/twitch.png" alt="" class="obs-plat" />
+                      <img src="/assets/badges/twitch-vip.png" alt="" class="obs-badge" />
+                      <img src="/assets/badges/twitch-subscriber.png" alt="" class="obs-badge" />
+                      <span class="obs-user obs-paint">mira_k</span><span class="obs-sep">:</span>
+                      <span>That smoke lineup was clean as hell <img src="/assets/emotes/EZ.webp" alt="EZ" class="obs-emote" /><img src="/assets/emotes/Clap.webp" alt="Clap" class="obs-emote" /></span>
+                    </div>
+                    <div class="obs-row obs-is-event">
+                      <span class="obs-ev-text">💜 kaizen_gg gifted 10 Tier 1 subs!</span>
+                    </div>
+                    <div class="obs-row">
+                      <img src="/assets/youtube.png" alt="" class="obs-plat" />
+                      <span class="obs-user" style="color: #ff7f50">MiloTech</span><span class="obs-sep">:</span>
+                      <span>Watching from YouTube, zero lag on 1440p 🙌</span>
+                    </div>
+                    <div class="obs-row obs-first">
+                      <img src="/assets/kick.png" alt="" class="obs-plat" />
+                      <img src="/assets/badges/kick-sub.webp" alt="" class="obs-badge" />
+                      <span class="obs-user" style="color: #3ecfb2">kairo_99</span><span class="obs-sep">:</span>
+                      <span>First time catching the stream live! <img src="/assets/emotes/peepoHappy.webp" alt="peepoHappy" class="obs-emote" /></span>
+                    </div>
+                    <div class="obs-row">
+                      <img src="/assets/tiktok.svg" alt="" class="obs-plat" />
+                      <span class="obs-user" style="color: #25f4ee">@sara.live</span><span class="obs-sep">:</span>
+                      <span>let's gooo run it back 🔥 <img src="/assets/emotes/PartyParrot.webp" alt="PartyParrot" class="obs-emote" /></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Deep Dive 2: Moderation & Broadcaster Stream Tools -->
+          <div class="feature-split reverse">
+            <div class="feature-copy">
+              <span class="feature-badge">Moderation &amp; Stream Tools</span>
+              <h3>Act in one click. Keep your chat clean across platforms.</h3>
+              <p>
+                Moderate Twitch, Kick, and YouTube from the same log without switching browser tabs.
+                Customize per-message action buttons, triage AutoMod right inside chat, and run Polls or
+                Predictions without opening a dashboard.
+              </p>
+              <ul class="feature-bullets">
+                <li>Editable per-row mod buttons: delete, ban, custom <code>/timeout</code> durations, <code>/warn</code>, or bot commands like <code>!so {user}</code></li>
+                <li>Live Twitch mod logs (who timed out or banned whom), AutoMod Allow/Deny right in chat, and Suspicious User (<code>MONITORED</code> / <code>RESTRICTED</code>) warnings</li>
+                <li>Broadcaster Stream Tools for Polls, Predictions, Channel Points redemptions, <code>/title</code>, <code>/game</code>, <code>/marker</code>, and <code>/clip</code></li>
+              </ul>
+            </div>
+
+            <div class="feature-visual">
+              <div class="mini-panel">
+                <div class="mini-panel-head">
+                  <span>Moderation &amp; AutoMod</span>
+                  <span class="mini-tag">Twitch · Kick · YouTube</span>
+                </div>
+
+                <div class="mini-row">
+                  <div class="mini-mod-strip" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                  </div>
+                  <img src="/assets/twitch.png" alt="" width="13" height="13" />
+                  <span class="mini-time">14:24</span>
+                  <strong style="color: #f28b8b">sketchy_alt</strong>
+                  <span class="mini-struck">free skins at totally-real-link.example</span>
+                </div>
+
+                <div class="mini-row mini-automod">
+                  <div class="automod-hdr">⛨ AutoMod held a message from <span>tilted_viewer</span> (aggression):</div>
+                  <div class="automod-body">what is this matchmaking honestly feels rigged lol</div>
+                  <div class="mini-automod-actions">
+                    <span class="am-btn allow">✔ Allow</span>
+                    <span class="am-btn deny">✖ Deny</span>
+                  </div>
+                </div>
+
+                <div class="mini-row mini-suspicious">
+                  <div class="mini-sus-head">
+                    <img src="/assets/twitch.png" alt="" width="13" height="13" />
+                    <strong style="color: #e8946a">new_acct_44</strong>
+                    <span>hey everyone</span>
+                    <span class="mini-pill orange">MONITORED · likely ban evader</span>
+                  </div>
+                </div>
+
+                <div class="mini-row mini-notice">
+                  <span>🛡 <strong>mod_alex</strong> timed out <strong>sketchy_alt</strong> for 10m: spam link</span>
+                </div>
+
+                <div class="mini-scopes">
+                  <span class="scope-label">Twitch permissions:</span>
+                  <span class="scope-chip">Chat only</span>
+                  <span class="scope-chip">Basic mod</span>
+                  <span class="scope-chip active">Full mod</span>
+                  <span class="scope-chip">Broadcaster</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Deep Dive 3: Split Panes, Donations & Emotes -->
+          <div class="feature-split">
+            <div class="feature-copy">
+              <span class="feature-badge">Layouts, Donations &amp; Emotes</span>
+              <h3>Split panes, live tips, and every emote — running at 60+ fps.</h3>
+              <p>
+                Split any tab into two independently filtered panes, drag dividers to fit your monitor,
+                or pop tabs out into their own windows that stay completely in sync with your main chat.
+              </p>
+              <ul class="feature-bullets">
+                <li><strong>Split Chat Filters:</strong> keep full chat on one side and Mods, VIPs, Subs, Mentions, or Events on the other</li>
+                <li><strong>Live Donations:</strong> connect Streamlabs and StreamElements per tab so tips show right inside chat</li>
+                <li><strong>7TV, BTTV &amp; FFZ:</strong> animated emotes at full speed, live mid-stream 7TV emote updates, name paints &amp; badges</li>
+              </ul>
+            </div>
+
+            <div class="feature-visual">
+              <div class="mini-panel">
+                <div class="mini-panel-head">
+                  <span>Built to stay fast</span>
+                  <span class="mini-tag green">Rust + GPUI</span>
+                </div>
+
+                <div class="engine-grid">
+                  <div class="engine-stat">
+                    <strong>Smooth in busy chats</strong>
+                    <span>Stays responsive and stutter-free even when thousands of viewers spam emotes at once.</span>
+                  </div>
+                  <div class="engine-stat">
+                    <strong>Light on CPU &amp; RAM</strong>
+                    <span>Off-screen animated emotes pause automatically, and cached emotes stay lean on memory.</span>
+                  </div>
+                  <div class="engine-stat">
+                    <strong>Fast multi-tab setup</strong>
+                    <span>Keep dozens of channels open across tabs and pop-out windows without slowing down.</span>
+                  </div>
+                  <div class="engine-stat">
+                    <strong>Instant Ctrl+F search</strong>
+                    <span>Search your tab's chat history in real time — click any result to jump right to it.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Creature Comforts Grid -->
+      <section class="section">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Details that matter</span>
+            <h2>Made for long streams and fast chats.</h2>
+          </div>
+
+          <div class="comforts-grid">
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">🪟</div>
+              <h3>Tabs &amp; Pop-out Windows</h3>
+              <p>Drag to reorder tabs, pick up right where you left off on launch, and pop any tab or Mentions feed into its own window.</p>
+            </article>
+
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">🎨</div>
+              <h3>Dark, Light &amp; Custom Themes</h3>
+              <p>Pick any font installed on your PC, build your own color theme live, and keep dark usernames easy to read automatically.</p>
+            </article>
+
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">🕶</div>
+              <h3>Auto Streamer Mode</h3>
+              <p>Automatically detects OBS, Streamlabs, XSplit, vMix, and PRISM to hide usercard avatars and pause desktop notifications.</p>
+            </article>
+
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">🔔</div>
+              <h3>Custom Sounds &amp; Alerts</h3>
+              <p>Use your own <code>.wav</code>, <code>.mp3</code>, or <code>.ogg</code> sounds with per-event volume sliders and Windows desktop notifications.</p>
+            </article>
+
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">🧵</div>
+              <h3>Reply Threads &amp; Link Previews</h3>
+              <p>Click any reply header to view the full conversation chain, and hover YouTube, Twitch, or Kick links for instant title &amp; thumbnail previews.</p>
+            </article>
+
+            <article class="comfort-card">
+              <div class="comfort-icon" aria-hidden="true">⏸</div>
+              <h3>Pause on Hover &amp; Smart Filters</h3>
+              <p>Freeze fast chat simply by hovering over it, highlight keywords or users, and hide or dim messages by word, user, or platform.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Privacy & Login Trust Block -->
+      <section class="section section-alt">
+        <div class="container">
+          <div class="trust-box">
+            <div class="trust-copy">
+              <span class="section-kicker">Private by default</span>
+              <h2>No Backseater account. No tracking. Your logins stay on your PC.</h2>
+              <p>
+                Reading chat on Twitch, Kick, YouTube, and TikTok works anonymously with zero setup.
+                Logging in is completely optional — only needed to send messages or moderate — and your
+                logins stay safely stored in <strong>Windows Credential Manager</strong> on your PC, never
+                sent to a third-party server.
+              </p>
+              <div class="trust-links">
+                <a class="btn btn-primary" data-download-setup href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Setup.exe">
+                  Download for Windows <span class="btn-ver" data-release-version>v0.9.9</span>
+                </a>
+                <a class="btn btn-secondary" href="/privacy">Read privacy policy</a>
+              </div>
+            </div>
+            <ul class="trust-list">
+              <li>
+                <span class="check" aria-hidden="true">✓</span>
+                <span>Zero analytics, telemetry, or ads — in the app and on this website</span>
+              </li>
+              <li>
+                <span class="check" aria-hidden="true">✓</span>
+                <span>Connects directly from your PC to the chat platforms you use</span>
+              </li>
+              <li>
+                <span class="check" aria-hidden="true">✓</span>
+                <span>Logins saved locally in Windows Credential Manager</span>
+              </li>
+              <li>
+                <span class="check" aria-hidden="true">✓</span>
+                <span>100% free &amp; open source under the MIT License</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
     </main>
 
-    <footer>
-      Backseater is an independent project and is not affiliated with or endorsed by Twitch, Kick,
-      YouTube, Google or TikTok. &middot; <a href="/privacy">Privacy policy</a> &middot;
-      <a href="https://github.com/Lonanche/backseater/issues">Report a problem</a>
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img src="/icon.png" alt="" width="22" height="22" />
+          <span>Backseater</span>
+        </div>
+        <p class="footer-disclaimer">
+          Backseater is an independent open-source project inspired by Chatterino2 &amp; Mergerino, and is
+          not affiliated with or endorsed by Twitch, Kick, YouTube, Google, or TikTok.
+        </p>
+        <div class="footer-links">
+          <a data-download-setup href="https://github.com/Lonanche/backseater/releases/latest/download/Backseater-win-Setup.exe">Download</a>
+          <a href="https://github.com/Lonanche/backseater/releases">Releases</a>
+          <a href="https://github.com/Lonanche/backseater">GitHub</a>
+          <a href="/privacy">Privacy policy</a>
+          <a href="https://github.com/Lonanche/backseater/issues">Report a problem</a>
+        </div>
+      </div>
     </footer>
+
+    <script src="/app.js" defer></script>
   </body>
 </html>
