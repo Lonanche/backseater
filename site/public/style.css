@@ -2124,10 +2124,13 @@ h1 {
   padding: 4px 8px 8px;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
   gap: 6px;
   scrollbar-width: thin;
   scrollbar-color: var(--w-border) transparent;
+}
+
+.events-list > :first-child {
+  margin-top: auto;
 }
 
 .ev-compact {
@@ -3081,14 +3084,19 @@ h1 {
     height: auto;
   }
 
+  .app-col,
+  .panel-cell {
+    flex: none !important;
+    width: 100%;
+  }
+
   .app-log-pane {
-    height: 340px;
+    height: 360px;
   }
 
   .col-divider {
     width: 100%;
     height: 5px;
-    cursor: row-resize;
   }
 
   .col-divider::after {
@@ -3100,8 +3108,8 @@ h1 {
     height: 1px;
   }
 
-  #cell-events,
-  #cell-split {
+  #cell-events .events-list,
+  #cell-split .split-chat-log {
     max-height: 220px;
   }
 
@@ -3111,8 +3119,206 @@ h1 {
 }
 
 @media (max-width: 680px) {
+  .container {
+    padding: 0 14px;
+  }
+
   .site-nav {
     display: none;
+  }
+
+  .hero {
+    padding: 36px 0 22px;
+  }
+
+  .eyebrow {
+    font-size: 0.74rem;
+    padding: 4px 10px;
+  }
+
+  .hero-cta {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .hero-cta .btn {
+    width: 100%;
+  }
+
+  .showcase-section {
+    padding: 8px 0 56px;
+  }
+
+  /* Compact single-row scrollable preview controls on phones */
+  .preview-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .preview-toolbar-group {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .preview-toolbar-group::-webkit-scrollbar,
+  .app-tabstrip::-webkit-scrollbar,
+  .app-statusbar::-webkit-scrollbar,
+  .app-activity-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .toolbar-label {
+    flex: none;
+    font-size: 0.72rem;
+  }
+
+  .pill-toggle {
+    flex: none;
+    font-size: 0.78rem;
+    padding: 4px 10px;
+  }
+
+  /* Tighter, cleaner app window chrome for phone widths */
+  .app-window {
+    font-size: 13px;
+  }
+
+  .app-titlebar {
+    height: 30px;
+    padding: 0 8px 0 10px;
+  }
+
+  .app-titlebar-right .login-pill span,
+  .win-controls,
+  .composer-tools-btn,
+  .status-viewers-btn,
+  [data-move-panel] {
+    display: none;
+  }
+
+  .app-tabstrip {
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .app-tab {
+    font-size: 12px;
+    padding: 0 8px;
+  }
+
+  .app-statusbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 12px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .status-seg {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .app-activity-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 4px 10px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .activity-pill {
+    flex: none;
+    white-space: nowrap;
+    font-size: 11px;
+    padding: 2px 8px;
+  }
+
+  .activity-card-slot {
+    padding: 2px 8px 8px;
+  }
+
+  .activity-card {
+    padding: 8px 10px;
+  }
+
+  .app-log-pane {
+    height: 330px;
+  }
+
+  .chat-row {
+    padding: 3px 8px;
+  }
+
+  /* Stack corner pills below message text on narrow phones so text never squishes */
+  .row-flex {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .corner-pill {
+    align-self: flex-start;
+    margin-top: 1px;
+  }
+
+  .pin-msg-line {
+    font-size: 12.5px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .usercard-window {
+    left: 8px;
+    right: 8px;
+    top: 34px;
+    bottom: 8px;
+    width: auto;
+  }
+
+  .uc-body {
+    padding: 10px;
+    gap: 9px;
+  }
+
+  .uc-avatar-box {
+    width: 48px;
+    height: 48px;
+    font-size: 16px;
+  }
+
+  .uc-display-name {
+    font-size: 15px;
+  }
+
+  .filter-popup {
+    width: min(236px, calc(100% - 16px));
+  }
+
+  .app-composer {
+    padding: 5px 6px;
+  }
+
+  .composer-input {
+    font-size: 12.5px;
+  }
+
+  .section {
+    padding: 52px 0;
+  }
+
+  .feature-split + .feature-split {
+    margin-top: 48px;
+    padding-top: 48px;
   }
 
   .platforms-grid,
@@ -3121,17 +3327,34 @@ h1 {
     grid-template-columns: 1fr;
   }
 
-  .app-titlebar-right .login-pill span,
-  .win-controls,
-  .composer-tools-btn {
-    display: none;
+  .url-example-bar {
+    display: flex;
+    width: 100%;
+  }
+
+  .url-example-bar code {
+    overflow-wrap: anywhere;
+  }
+
+  .obs-demo-controls {
+    gap: 8px 12px;
+    padding: 10px 12px;
+  }
+
+  .obs-scene {
+    min-height: 220px;
+    padding: 12px;
+  }
+
+  .obs-chat {
+    font-size: 13px;
+  }
+
+  .mini-panel {
+    font-size: 12px;
   }
 
   .trust-box {
-    padding: 24px;
-  }
-
-  .hero {
-    padding-top: 44px;
+    padding: 22px;
   }
 }

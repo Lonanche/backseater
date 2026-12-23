@@ -198,27 +198,31 @@
     hideEvents: false,
   });
 
+  const isCompactViewport = window.matchMedia('(max-width: 680px)').matches;
+
   const state = {
     tab: 'main',
     appTheme: 'dark',
-    layout: [
-      { share: 0.62, panels: [{ kind: 'chat', share: 1 }] },
-      { share: 0.38, panels: [{ kind: 'events', share: 1 }] },
-    ],
+    layout: isCompactViewport
+      ? [{ share: 1, panels: [{ kind: 'chat', share: 1 }] }]
+      : [
+          { share: 0.62, panels: [{ kind: 'chat', share: 1 }] },
+          { share: 0.38, panels: [{ kind: 'events', share: 1 }] },
+        ],
     filters: {
       primary: defaultFilter(),
       split: { ...defaultFilter(), onlyModerators: true, onlyVips: true },
     },
     openFilterPane: null, // 'primary' | 'split' | null
-    mod: true,
+    mod: !isCompactViewport,
     streamer: false,
     streamerBannerDismissed: false,
     live: true,
     paused: false,
-    activeActivity: 'poll',
+    activeActivity: isCompactViewport ? null : 'poll',
     pollVoted: null,
     pollVotes: [62, 27, 11],
-    pinCollapsed: false,
+    pinCollapsed: isCompactViewport,
     pinRemoved: false,
     automodState: 'pending',
     sendTarget: 'twitch',
