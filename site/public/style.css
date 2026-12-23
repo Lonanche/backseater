@@ -3020,7 +3020,8 @@ h1 {
 .footer-links {
   display: flex;
   flex-wrap: wrap;
-  gap: 16px;
+  align-items: center;
+  gap: 14px 16px;
 }
 
 .footer-links a {
@@ -3029,6 +3030,25 @@ h1 {
 
 .footer-links a:hover {
   color: var(--text);
+}
+
+.social-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.social-link:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-raised);
+  text-decoration: none;
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
