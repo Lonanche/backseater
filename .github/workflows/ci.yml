@@ -24,7 +24,19 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'CLAUDE.md'
+      - 'LICENSE'
   pull_request:
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - 'README.md'
+      - 'CLAUDE.md'
+      - 'LICENSE'
   # GitHub evicts caches unused for 7 days, and releases are often further
   # apart than that. A twice-weekly run touches the validation and release
   # caches so a release push starts warm. Scheduled runs never publish.
