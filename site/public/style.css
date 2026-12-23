@@ -2988,18 +2988,18 @@ h1 {
 
 /* ── Footer ────────────────────────────────────────────────────────────── */
 .site-footer {
-  padding: 32px 0 44px;
+  padding: 28px 0 36px;
   border-top: 1px solid var(--border);
   color: var(--muted);
   font-size: 0.88rem;
 }
 
-.footer-inner {
+.footer-top {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 14px 24px;
+  gap: 12px 24px;
 }
 
 .footer-brand {
@@ -3010,18 +3010,40 @@ h1 {
   color: var(--text);
 }
 
-.footer-disclaimer {
-  margin: 0;
-  flex: 1 1 360px;
+.footer-by {
+  font-weight: 400;
   color: var(--subtle);
-  font-size: 0.84rem;
+}
+
+.footer-socials {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 2px;
+}
+
+.footer-socials a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--muted);
+  transition: color 0.15s, background 0.15s, opacity 0.15s;
+}
+
+.footer-socials a:hover {
+  color: var(--text);
+  background: var(--surface-raised);
+  text-decoration: none;
 }
 
 .footer-links {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 14px 16px;
+  gap: 18px;
 }
 
 .footer-links a {
@@ -3032,23 +3054,10 @@ h1 {
   color: var(--text);
 }
 
-.social-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  font-size: 0.84rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.social-link:hover {
-  border-color: var(--border-strong);
-  background: var(--surface-raised);
-  text-decoration: none;
+.footer-disclaimer {
+  margin: 12px 0 0;
+  color: var(--subtle);
+  font-size: 0.78rem;
 }
 
 /* ── Responsive ────────────────────────────────────────────────────────── */
